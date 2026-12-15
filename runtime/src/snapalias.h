@@ -8,19 +8,17 @@
 #define S2A_SNAPALIAS_H
 #include <stdint.h>
 #include <sys/mman.h>
-#include <mach/mach.h>
+#include "snap_plat.h"   // 建 / 放别名：snap_plat_alias_ro / snap_plat_alias_free（苹果 vm_remap，Linux mremap）
 
-typedef struct { vm_address_t al; uint64_t lo, n; } snap_alias;
+typedef struct { uintptr_t al; uint64_t lo, n; } snap_alias;
 
 // [a, a + n) 建只读别名（a、n 按宿主页对齐）；成功回别名里 a 处的指针，失败回 NULL
 static inline const uint8_t *snap_alias_map(snap_alias *s, uint64_t a, uint64_t n) {
-    vm_address_t al = 0; vm_prot_t cur = 0, max = 0;
     s->al = 0; s->lo = s->n = 0;
-    if (vm_remap(mach_task_self(), &al, (vm_size_t)n, 0, VM_FLAGS_ANYWHERE, mach_task_self(), (vm_address_t)a, FALSE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS) return NULL;
-    if (!(max & VM_PROT_READ) || mprotect((void *)al, (size_t)n, PROT_READ)) { vm_deallocate(mach_task_self(), al, (vm_size_t)n); return NULL; }
-    s->al = al; s->lo = a; s->n = n; return (const uint8_t *)al;
+    const uint8_t *al = snap_plat_alias_ro(a, n); if (!al) return NULL;
+    s->al = (uintptr_t)al; s->lo = a; s->n = n; return al;
 }
-static inline void snap_alias_unmap(snap_alias *s) { if (s->al) vm_deallocate(mach_task_self(), s->al, (vm_size_t)s->n); s->al = 0; s->lo = s->n = 0; }
+static inline void snap_alias_unmap(snap_alias *s) { if (s->al) snap_plat_alias_free((const uint8_t *)s->al, s->n); s->al = 0; s->lo = s->n = 0; }
 
 // 扫描用的滑动块：回 pa 那一页在别名里的指针。当前块不含它就换块：块按 blk 对齐、截在 [rlo, rhi) 里（rlo / rhi / blk 按页对齐）
 static inline const uint8_t *snap_alias_at(snap_alias *s, uint64_t pa, uint64_t pg, uint64_t rlo, uint64_t rhi, uint64_t blk) {

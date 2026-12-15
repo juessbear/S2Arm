@@ -17,10 +17,14 @@ flags=[a.cc,'-std=gnu11','-D_GNU_SOURCE','-DSNAP_PLAT_TEST','-pthread','-Wall','
 subprocess.run(flags+['-c',str(pathlib.Path(__file__).with_name('snap_plat_test.c')),'-o',str(out/'t.o')],check=True)
 subprocess.run(flags+['-Wno-error','-c',str(lz4/'lz4.c'),'-o',str(out/'lz4.o')],check=True)
 exe=out/'snap_plat_test';subprocess.run(flags+[str(out/'t.o'),str(out/'lz4.o'),'-o',str(exe)],check=True)
+# snapshot-syntax：snapshot.c 只经 snap_plat.h 调平台，在 Linux 上要能过语法检查。只把「漏改的苹果调用」那几类错当错（gcc 其余告警照打、不算败：源码按 clang 写）
+SYNTAX=[a.cc,'-std=gnu11','-D_GNU_SOURCE','-fsyntax-only','-Wno-attributes','-Werror=implicit-function-declaration','-Werror=int-conversion','-Werror=incompatible-pointer-types','-Werror=implicit-int']+ \
+    [f'-I{root/d}' for d in ('runtime/include','runtime/src','platform','android/native','android/native/runtime')]+[f'-I{lz4}',str(root/'runtime/src/snapshot.c')]
 results=[]
-for case in CASES:
-    try:r=subprocess.run([str(exe),case],capture_output=True,text=True,timeout=10);rc,so,se=r.returncode,r.stdout,r.stderr
-    except subprocess.TimeoutExpired:rc,so,se=-1,'','超时 10 秒'
+for case in CASES+['snapshot-syntax']:
+    try:r=subprocess.run(SYNTAX if case=='snapshot-syntax' else [str(exe),case],capture_output=True,text=True,timeout=120 if case=='snapshot-syntax' else 10);rc,so,se=r.returncode,r.stdout,r.stderr
+    except subprocess.TimeoutExpired:rc,so,se=-1,'','超时'
+    if case=='snapshot-syntax' and rc==0 and se:print(se)
     passed=rc==0;results.append(dict(case=case,passed=passed,returncode=rc,stdout=so,stderr=se));print(case,'PASS' if passed else 'FAIL')
     if not passed:print(se)
 (out/'results.json').write_text(json.dumps(results,ensure_ascii=False,indent=2)+'\n')

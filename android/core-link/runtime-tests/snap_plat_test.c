@@ -2,6 +2,7 @@
 // Copyright 2026 S2Arm contributors
 // 即时存档平台接缝（runtime/src/snap_plat.h）Linux 段主机单测：argv[1] 选例，通过回 0，失败写原因到 stderr 回 1。
 #include "snap_plat.h"
+#include "snapfile.h"
 #include "imgpack.h"
 #include <errno.h>
 #include <limits.h>
@@ -191,18 +192,6 @@ static int t_probe(void) {
     return 0;
 }
 
-// 照抄 snapfile.h 的 snap_file_mark，只把 snap_file_extent 换成 snap_plat_file_extent（snapfile.h 的苹果实现在 Linux 上编不过，Task 4 接入后删掉这份副本）
-typedef struct { uint64_t nfile, next, bext; int fallback, err; } mark_stat;
-static void mark_loop(int fd, off_t foff, size_t np, uint64_t pg, char *vec, mark_stat *st, int broken) {
-    for (off_t o = foff, end = foff + (off_t)(np * pg); o < end; ) {
-        off_t len; int data = snap_plat_file_extent(fd, o, end - o, &len);
-        if (data < 0) { if (!st->fallback++) st->err = errno; data = 1; len = end - o; }
-        else if (data) { st->next++; st->bext += (uint64_t)len; }
-        if (data && !broken) for (off_t q = o & ~(off_t)(pg - 1); q < o + len; q += pg) { size_t i = (size_t)((uint64_t)(q - foff) / pg);
-            if (i < np && !(vec[i] & (SNAP_RES_INCORE | SNAP_RES_PAGED_OUT))) { vec[i] |= SNAP_RES_PAGED_OUT; st->nfile++; } }
-        o += len;
-    }
-}
 static int extent_run(int broken, char *marked, size_t np) {
     const uint64_t pg = SNAP_PLAT_UNIT;
     int fd = memfd_create("snap_plat_extent", 0);
@@ -215,8 +204,8 @@ static int extent_run(int broken, char *marked, size_t np) {
     for (size_t k = 0; k < sizeof zw / sizeof *zw; k++) if (pwrite(fd, buf, pg, (off_t)(zw[k] * pg)) != (ssize_t)pg) FAIL("extent-memfd：pwrite 失败 errno=%d", errno);
     if (fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)(30 * pg), (off_t)pg)) FAIL("extent-memfd：打洞失败 errno=%d", errno);
     free(buf);
-    char vec[48] = {0}; mark_stat st = {0};   // 全不驻留
-    mark_loop(fd, 0, np, pg, vec, &st, broken);
+    char vec[48] = {0}; snap_file_stat st = {0};   // 全不驻留
+    snap_file_mark(fd, 0, np, pg, vec, &st, NULL, broken);
     for (size_t i = 0; i < np; i++) marked[i] = !!(vec[i] & SNAP_RES_PAGED_OUT);
     close(fd);
     if (st.fallback) FAIL("extent-memfd：fallback=%d（err=%d），期望 0", st.fallback, st.err);

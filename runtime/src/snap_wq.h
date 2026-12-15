@@ -24,10 +24,10 @@ typedef struct {
     uint64_t free_ns, free_max, idle_ns; // 诊断：写盘线程放缓冲合计 / 最长一次、空等来货合计（纳秒）
 } snap_wq;
 static inline void *snap_wq_main(void *arg) {
-    snap_wq *q = arg; pthread_setname_np("s2a-存档写盘");
+    snap_wq *q = arg; snap_plat_thread_name("s2a-存档写盘");
     pthread_mutex_lock(&q->mu);
     for (;;) {
-        if (!q->head && !q->closed) { uint64_t i0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); while (!q->head && !q->closed) pthread_cond_wait(&q->cv_get, &q->mu); q->idle_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - i0; }
+        if (!q->head && !q->closed) { uint64_t i0 = snap_plat_now_ns(); while (!q->head && !q->closed) pthread_cond_wait(&q->cv_get, &q->mu); q->idle_ns += snap_plat_now_ns() - i0; }
         snap_wq_item *it = q->head; if (!it) break;   // 收尾了、队列也空了
         q->head = it->next; if (!q->head) q->tail = NULL;
         if (q->stop && atomic_load(q->stop)) q->err = 1;
@@ -35,7 +35,7 @@ static inline void *snap_wq_main(void *arg) {
         pthread_mutex_unlock(&q->mu);
         int e = 0;
         if (!drop) { if (q->delay) q->delay(it->n); e = snap_dw_put(q->dw, it->hdr, sizeof it->hdr) || snap_dw_put(q->dw, it->data, it->n); }
-        size_t n = it->n; { uint64_t f0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); free(it->data); free(it); uint64_t d = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - f0; q->free_ns += d; if (d > q->free_max) q->free_max = d; }
+        size_t n = it->n; { uint64_t f0 = snap_plat_now_ns(); free(it->data); free(it); uint64_t d = snap_plat_now_ns() - f0; q->free_ns += d; if (d > q->free_max) q->free_max = d; }
         pthread_mutex_lock(&q->mu);
         if (e) q->err = 1;
         q->queued -= n; q->done_bytes += n; q->pending--;
@@ -75,7 +75,7 @@ static inline int snap_wq_wait_below(snap_wq *q, size_t level, void (*tick)(void
     if (q->stop && atomic_load(q->stop)) q->err = 1;
     while ((q->queued > level || (!level && q->pending)) && !q->err) {
         if (q->stop && atomic_load(q->stop)) { q->err = 1; break; }
-        struct timespec ts = {0, 50 * 1000000}; pthread_cond_timedwait_relative_np(&q->cv_put, &q->mu, &ts);   // 定时醒：放弃标志没有人来叫
+        snap_plat_cond_wait_ns(&q->cv_put, &q->mu, 50000000);   // 定时醒（50 ms）：放弃标志没有人来叫
         if (q->done_bytes != seen || q->pending != seen_n) { seen = q->done_bytes; seen_n = q->pending; if (tick) { pthread_mutex_unlock(&q->mu); tick(); pthread_mutex_lock(&q->mu); } }
     }
     int e = q->err; pthread_mutex_unlock(&q->mu);

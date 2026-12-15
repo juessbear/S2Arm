@@ -6,10 +6,8 @@
 //   三、扫描前多核先判零、先算哈希（snap_prescan）。
 #ifndef S2A_SNAP_DW_H
 #define S2A_SNAP_DW_H
-#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <mach/mach.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,6 +16,7 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#include "snap_plat.h"   // 直写开关 / 计时 / 多核 / 安全读一字节：snap_plat_*
 #include "snapalias.h"
 
 // ---- 直写 ----
@@ -34,7 +33,7 @@ static inline int snap_dw_write_all(int fd, const uint8_t *p, size_t n) {
 }
 // 诊断：同上，记这一次写用了多久（iPad 上放开游戏后写盘偶尔掉到约 20 MB/s，要分清是 write 本身慢还是写盘线程没在写）
 static inline int snap_dw_write_timed(snap_dw *w, const uint8_t *p, size_t n) {
-    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); int e = snap_dw_write_all(w->fd, p, n); uint64_t d = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+    uint64_t t0 = snap_plat_now_ns(); int e = snap_dw_write_all(w->fd, p, n); uint64_t d = snap_plat_now_ns() - t0;
     w->w_ns += d; w->w_n++; if (d > w->w_max) w->w_max = d; if (d > 100000000ull) w->w_slow++;
     return e;
 }
@@ -43,7 +42,7 @@ static inline void snap_dw_begin(snap_dw *w, FILE *f, int want_direct) {
     memset(w, 0, sizeof *w); w->f = f; w->fd = -1;
     if (!want_direct || !f) return;
     void *b = NULL; if (posix_memalign(&b, SNAP_DW_PAGE, SNAP_DW_CAP)) return;
-    if (fflush(f) || fcntl(fileno(f), F_NOCACHE, 1) == -1) { free(b); return; }
+    if (fflush(f) || snap_plat_nocache(fileno(f), 1) == -1) { free(b); return; }
     w->fd = fileno(f); w->buf = b; w->direct = 1;
 }
 // 追加 n 字节：0 成、-1 败
@@ -65,7 +64,7 @@ static inline int snap_dw_end(snap_dw *w) {
     if (!w->direct) return w->err ? -1 : 0;
     size_t whole = w->n - w->n % SNAP_DW_PAGE; int e = w->err;
     if (!e && whole) e |= snap_dw_write_all(w->fd, w->buf, whole) != 0;
-    e |= fcntl(w->fd, F_NOCACHE, 0) == -1;
+    e |= snap_plat_nocache(w->fd, 0) == -1;
     if (!e && w->n > whole) e |= snap_dw_write_all(w->fd, w->buf + whole, w->n - whole) != 0;
     free(w->buf); w->buf = NULL; w->n = 0; w->direct = 0; w->err = e;
     return e ? -1 : 0;
@@ -81,24 +80,27 @@ static inline int snap_dw_end(snap_dw *w) {
 #define SNAP_PRE_WIN 4096u    // 一个窗口的页数（16 KiB 页 = 64 MB）：同 dump_mem 逐页循环里看门狗报进度的间隔
 #define SNAP_PRE_CHUNK 256u   // 一个线程一次领的页数（4 MB）
 #define SNAP_PRE_MIN 256u     // 窗口里要取回的不到这么多页就不起并行（不值）
-static inline int snap_pre_out(char v) { return (v & (MINCORE_INCORE | MINCORE_PAGED_OUT)) == MINCORE_PAGED_OUT; }
+static inline int snap_pre_out(char v) { return (v & (SNAP_RES_INCORE | SNAP_RES_PAGED_OUT)) == SNAP_RES_PAGED_OUT; }
+typedef struct { uint64_t lo, pg; const char *vec; size_t i0, i1; _Atomic int *stop; _Atomic size_t ok, att; } snap_pretouch_ctx;
+static inline void snap_pretouch_chunk(void *ctx, size_t c) {   // 第 c 块（SNAP_PRE_CHUNK 页）
+    snap_pretouch_ctx *x = ctx;
+    size_t a = x->i0 + c * SNAP_PRE_CHUNK, b = a + SNAP_PRE_CHUNK < x->i1 ? a + SNAP_PRE_CHUNK : x->i1, good = 0, t = 0;
+    for (size_t i = a; i < b; i++) {
+        if (!snap_pre_out(x->vec[i])) continue;
+        if (x->stop && atomic_load_explicit(x->stop, memory_order_relaxed)) break;
+        t++;
+        if (snap_plat_probe_read(x->lo + i * x->pg)) good++;
+    }
+    atomic_fetch_add(&x->ok, good); atomic_fetch_add(&x->att, t);
+}
 static inline size_t snap_pretouch(uint64_t lo, uint64_t pg, const char *vec, size_t i0, size_t i1, _Atomic int *stop, size_t *tried) {
     size_t n = 0; for (size_t i = i0; i < i1; i++) n += (size_t)snap_pre_out(vec[i]);
     if (tried) *tried = 0;
     if (n < SNAP_PRE_MIN) return 0;
-    size_t nchunk = (i1 - i0 + SNAP_PRE_CHUNK - 1) / SNAP_PRE_CHUNK; __block _Atomic size_t ok = 0, att = 0;
-    dispatch_apply(nchunk, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
-        size_t a = i0 + c * SNAP_PRE_CHUNK, b = a + SNAP_PRE_CHUNK < i1 ? a + SNAP_PRE_CHUNK : i1, good = 0, t = 0;
-        for (size_t i = a; i < b; i++) {
-            if (!snap_pre_out(vec[i])) continue;
-            if (stop && atomic_load_explicit(stop, memory_order_relaxed)) break;
-            uint8_t one = 0; vm_size_t got = 0; t++;
-            if (vm_read_overwrite(mach_task_self(), (vm_address_t)(lo + i * pg), 1, (vm_address_t)&one, &got) == KERN_SUCCESS && got == 1) good++;
-        }
-        atomic_fetch_add(&ok, good); atomic_fetch_add(&att, t);
-    });
-    if (tried) *tried = atomic_load(&att);
-    return atomic_load(&ok);
+    size_t nchunk = (i1 - i0 + SNAP_PRE_CHUNK - 1) / SNAP_PRE_CHUNK; snap_pretouch_ctx x = {lo, pg, vec, i0, i1, stop, 0, 0};
+    snap_plat_apply(nchunk, &x, snap_pretouch_chunk);
+    if (tried) *tried = atomic_load(&x.att);
+    return atomic_load(&x.ok);
 }
 // 不可读段（noread）：存档读游戏内存一律经只读别名、不给原页临时加读（snapalias.h），照原地址 vm_read_overwrite 回错、取不回
 //   （Mac 实测：PROT_NONE 页 kr = 1；同一页的只读别名 kr = 0、读到原值）。这类段先给窗口建只读别名、经别名读同一物理页，原页权限不动。
@@ -120,7 +122,7 @@ static inline size_t snap_win_want(char *wv, const char *vec, size_t i0, size_t 
     size_t n = 0;
     for (size_t i = i0; i < i1; i++) {
         char v = vec[i]; uint64_t pa = lo + i * pg;
-        if (v & (MINCORE_INCORE | MINCORE_PAGED_OUT)) {
+        if (v & (SNAP_RES_INCORE | SNAP_RES_PAGED_OUT)) {
             if (noread && released && released(pa)) v = 0;
             else for (int r = 0; r < ns; r++) if (pa >= sb[r] && pa < sb[r] + sn[r]) { v = 0; break; }
         } else v = 0;
@@ -136,20 +138,24 @@ static inline size_t snap_win_want(char *wv, const char *vec, size_t i0, size_t 
 //   逐页循环照旧单线程、顺序不变（去重表先到先得、段的拼法都不变），只是判零和哈希改成查表——写出的快照与不做时相同。
 //   vec：要看的页（snap_win_want 的结果，按 i0 起的绝对下标读）；cls[k]（第 i0 + k 页）：0 没算（不用看的页 / 被叫停）→ 逐页循环自己算；1 全零；
 //   2 非零，hs[k] 是它的哈希（want_hash = 0 时不算）。al：第 i0 页在别名里的指针。窗口里要看的页不到门槛不起并行，回 0（cls 全 0）；起了回要看的页数
+typedef struct { const uint8_t *al; uint64_t pg; const char *vec; size_t i0, n; int want_hash; int (*zero)(const uint8_t *); uint64_t (*hash)(const uint8_t *); uint8_t *cls; uint64_t *hs; _Atomic int *stop; } snap_prescan_ctx;
+static inline void snap_prescan_chunk(void *ctx, size_t c) {   // 第 c 块（SNAP_PRE_CHUNK 页，按窗口内下标 k）
+    snap_prescan_ctx *x = ctx;
+    size_t a = c * SNAP_PRE_CHUNK, b = a + SNAP_PRE_CHUNK < x->n ? a + SNAP_PRE_CHUNK : x->n;
+    for (size_t k = a; k < b; k++) {
+        if (!(x->vec[x->i0 + k] & (SNAP_RES_INCORE | SNAP_RES_PAGED_OUT))) continue;
+        if (x->stop && atomic_load_explicit(x->stop, memory_order_relaxed)) break;
+        const uint8_t *p = x->al + k * x->pg;
+        if (x->zero(p)) x->cls[k] = 1; else { if (x->want_hash) x->hs[k] = x->hash(p); x->cls[k] = 2; }
+    }
+}
 static inline size_t snap_prescan(const uint8_t *al, uint64_t pg, const char *vec, size_t i0, size_t i1, int want_hash, int (*zero)(const uint8_t *), uint64_t (*hash)(const uint8_t *),
                                   uint8_t *cls, uint64_t *hs, _Atomic int *stop) {
     size_t n = i1 - i0, cand = 0; memset(cls, 0, n);
-    for (size_t i = i0; i < i1; i++) cand += (vec[i] & (MINCORE_INCORE | MINCORE_PAGED_OUT)) != 0;
+    for (size_t i = i0; i < i1; i++) cand += (vec[i] & (SNAP_RES_INCORE | SNAP_RES_PAGED_OUT)) != 0;
     if (cand < SNAP_PRE_MIN) return 0;
-    dispatch_apply((n + SNAP_PRE_CHUNK - 1) / SNAP_PRE_CHUNK, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t c) {
-        size_t a = c * SNAP_PRE_CHUNK, b = a + SNAP_PRE_CHUNK < n ? a + SNAP_PRE_CHUNK : n;
-        for (size_t k = a; k < b; k++) {
-            if (!(vec[i0 + k] & (MINCORE_INCORE | MINCORE_PAGED_OUT))) continue;
-            if (stop && atomic_load_explicit(stop, memory_order_relaxed)) break;
-            const uint8_t *p = al + k * pg;
-            if (zero(p)) cls[k] = 1; else { if (want_hash) hs[k] = hash(p); cls[k] = 2; }
-        }
-    });
+    snap_prescan_ctx x = {al, pg, vec, i0, n, want_hash, zero, hash, cls, hs, stop};
+    snap_plat_apply((n + SNAP_PRE_CHUNK - 1) / SNAP_PRE_CHUNK, &x, snap_prescan_chunk);
     return cand;
 }
 #endif
