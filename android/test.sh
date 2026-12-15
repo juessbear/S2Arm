@@ -904,10 +904,12 @@ if [ "$(uname -s)" = Linux ]; then
     s2a_gate_step "$PY" "$android_dir/core-link/runtime-tests/run_shutdown_result.py" --out "$out/shutdown-result"
     s2a_gate_step "$PY" "$android_dir/core-link/runtime-tests/run_thread_gate.py" --out "$out/thread-gate" \
         --ndk-include "${ndk_cc%/bin/*}/sysroot/usr/include"
+    # 即时存档平台接缝（runtime/src/snap_plat.h）Linux 段主机单测：时钟 / 并行 / 线程名 / 限时等待 / 本程序路径 / 可用字节 / 进程占用
+    s2a_gate_step "$PY" "$android_dir/core-link/runtime-tests/run_snap_plat.py" --out "$out/snap-plat"
     # 游戏进程宿主日志直取口（android/native/logpull.c，不经 logcat）：6 项正例 + 去掉对端身份检查 / 忽略偏移两个变异负对照
     s2a_gate_step "$PY" "$android_dir/core-link/runtime-tests/logpull/run.py" --out "$out/logpull"
 else
-    s2a_gate_note "未测：run_save_running.py / run.py / run_stop_admission.py / run_shutdown_result.py / run_thread_gate.py / logpull/run.py（安卓组合层）需 Linux（GNU ld --wrap、eventfd、glibc 声明）"
+    s2a_gate_note "未测：run_save_running.py / run.py / run_stop_admission.py / run_shutdown_result.py / run_thread_gate.py / run_snap_plat.py / logpull/run.py（安卓组合层）需 Linux（GNU ld --wrap、eventfd、glibc 声明）"
 fi
 # Q19/#530：C# 绑定入口 vs Android 单库实际链接定义（fixture + 当前树正例）。
 s2a_gate_step python3 "$android_dir/core-link/link_symbols.py"
