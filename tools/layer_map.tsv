@@ -10,9 +10,11 @@ runtime/src/	核心	原生	共用层
 runtime/src/host_main.c	平台壳	Mac开发宿主	终端壳
 runtime/src/snapshot.c	平台壳	即时快照（苹果：Mach 线程、系统压缩）	终端壳
 runtime/src/snapdel.c	平台壳	即时快照（苹果：删整份快照目录，随 snapshot.c；安卓没有快照）	终端壳
-runtime/src/snapalias.h	平台壳	即时快照（苹果：读游戏内存走 vm_remap 只读别名，随 snapshot.c；安卓没有快照）	终端壳
-runtime/src/snap_dw.h	平台壳	即时快照（苹果：写游戏内存文件直写（F_NOCACHE）、扫描前多核预读（vm_read_overwrite），随 snapshot.c；安卓没有快照）	终端壳
-runtime/src/snap_wq.h	平台壳	即时快照（苹果：写游戏内存文件的写盘队列，随 snapshot.c；安卓没有快照）	终端壳
+runtime/src/snapalias.h	平台壳	即时快照（读游戏内存的只读别名，建 / 放别名经 snap_plat.h；随 snapshot.c）	终端壳
+runtime/src/snap_dw.h	平台壳	即时快照（写游戏内存文件：直写开关、计时、扫描前多核预读，平台调用经 snap_plat.h；随 snapshot.c）	终端壳
+runtime/src/snap_wq.h	平台壳	即时快照（写游戏内存文件的写盘队列，线程名 / 计时 / 限时等待经 snap_plat.h；随 snapshot.c）	终端壳
+runtime/src/snapfile.h	平台壳	即时快照（后备文件里已写回、不在内存的页按文件块找，块查询 / 驻留经 snap_plat.h；随 snapshot.c）	终端壳
+runtime/src/snap_plat.h	平台壳	即时快照平台接缝：苹果段 mach / libcompression / dispatch；Linux 段 /proc、mremap、process_vm_readv、SEEK_DATA、LZ4	终端壳
 runtime/src/snaprelaunch.c	平台壳	即时快照（Mac：进程内接不上快照时原地重新执行自己、构造期按快照原址占窗口；其余平台空实现）	终端壳
 runtime/src/hostmem_apple.c	平台壳	宿主可用内存（苹果：iPhone 离上限余量 / Mac 可回收页；应用池扩池用，安卓在 svc_mem.c 读 sysconf）	终端壳
 runtime/include/	核心	原生头	共用层
