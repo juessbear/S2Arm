@@ -904,7 +904,8 @@ if [ "$(uname -s)" = Linux ]; then
     s2a_gate_step "$PY" "$android_dir/core-link/runtime-tests/run_shutdown_result.py" --out "$out/shutdown-result"
     s2a_gate_step "$PY" "$android_dir/core-link/runtime-tests/run_thread_gate.py" --out "$out/thread-gate" \
         --ndk-include "${ndk_cc%/bin/*}/sysroot/usr/include"
-    # 即时存档平台接缝（runtime/src/snap_plat.h）Linux 段主机单测：时钟 / 并行 / 线程名 / 限时等待 / 本程序路径 / 可用字节 / 进程占用
+    # 即时存档平台接缝（runtime/src/snap_plat.h）Linux 段主机单测：时钟 / 并行 / 线程 / 进程信息、内存（驻留 / 映射区 / 只读别名 / 安全读）、
+    #   文件（块查询 / 存档树复制）、LZ4，外加 runtime/src/snapshot.c 的 Linux 编译检查
     s2a_gate_step "$PY" "$android_dir/core-link/runtime-tests/run_snap_plat.py" --out "$out/snap-plat"
     # 游戏进程宿主日志直取口（android/native/logpull.c，不经 logcat）：6 项正例 + 去掉对端身份检查 / 忽略偏移两个变异负对照
     s2a_gate_step "$PY" "$android_dir/core-link/runtime-tests/logpull/run.py" --out "$out/logpull"

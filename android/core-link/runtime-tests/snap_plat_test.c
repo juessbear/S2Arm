@@ -170,16 +170,28 @@ static int t_alias(void) {
     return 0;
 }
 
-// mremap 旧长 0 按段的文件偏移取 n 字节、不看段界：超出 addr 所在段的范围必须回 NULL，不能别名成文件里的别的页
+// 同一 memfd 的共享映射被 mprotect 切成相邻三段（RW / R / 无权限）：跨段别名要建得出、每段读到原字节、原段权限不变。
+//   mremap 旧长 0 按段的文件偏移取长度、不看段界：跨到匿名段 / 越过映射尾（文件尾之后未映射）/ 未映射地址必须回 NULL，不能别名成文件里的别的页
 static int t_alias_span(void) {
-    int fd = memfd_create("snap-alias-span", 0); uint8_t two = 0x22;
-    if (fd < 0 || ftruncate(fd, 2 * U) || pwrite(fd, &two, 1, (off_t)U) != 1) FAIL("alias-span：memfd 失败 errno=%d", errno);
-    uint8_t *p = map16(2, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (!p || mmap(p + U, U, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) FAIL("alias-span：mmap 失败 errno=%d", errno);
-    memset(p, 0x11, U); memset(p + U, 0x33, U);
-    if (snap_plat_alias_ro((uint64_t)(uintptr_t)p, 2 * U)) FAIL("alias-span：跨到匿名段的 [p, p+2U) 建出了别名，期望 NULL");
-    if (snap_plat_alias_ro((uint64_t)(uintptr_t)p, 4 * U)) FAIL("alias-span：超出文件尾的 [p, p+4U) 建出了别名，期望 NULL");
-    munmap(p, 2 * U);
+    int fd = memfd_create("snap-alias-span", 0); snap_region r;
+    if (fd < 0 || ftruncate(fd, 3 * U)) FAIL("alias-span：memfd 失败 errno=%d", errno);
+    uint8_t *p = map16(3, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (!p) FAIL("alias-span：mmap 失败 errno=%d", errno);
+    memset(p, 0x11, U); memset(p + U, 0x22, U); memset(p + 2 * U, 0x33, U);
+    mprotect(p + U, U, PROT_READ); mprotect(p + 2 * U, U, PROT_NONE);
+    static const uint32_t want[3] = {3, 1, 0};
+    const uint8_t *v = snap_plat_alias_ro((uint64_t)(uintptr_t)p, 3 * U);
+    if (!v) FAIL("alias-span：跨三段（RW / R / 无权限）建别名失败 errno=%d", errno);
+    for (int i = 0; i < 3; i++) {
+        if (v[i * U] != 0x11 * (i + 1) || v[i * U + U - 1] != 0x11 * (i + 1)) FAIL("alias-span：第 %d 段别名读到 %#x / %#x，期望 %#x", i, v[i * U], v[i * U + U - 1], 0x11 * (i + 1));
+        if (snap_plat_region_next((uint64_t)(uintptr_t)(p + i * U), &r) != 0 || r.lo != (uint64_t)(uintptr_t)(p + i * U) || r.prot != want[i]) FAIL("alias-span：建别名后第 %d 段 lo=%#llx prot=%u，期望 prot=%u", i, (unsigned long long)r.lo, r.prot, want[i]);
+    }
+    snap_plat_alias_free(v, 3 * U);
+    if (snap_plat_alias_ro((uint64_t)(uintptr_t)p, 4 * U)) FAIL("alias-span：越过映射尾的 [p, p+4U) 建出了别名，期望 NULL");
+    mmap(p + 2 * U, U, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    errno = 0;
+    if (snap_plat_alias_ro((uint64_t)(uintptr_t)p, 3 * U) || errno != EINVAL) FAIL("alias-span：跨到匿名段的 [p, p+3U) 期望 NULL / EINVAL，实 errno=%d", errno);
+    munmap(p, 3 * U);
     if (snap_plat_alias_ro((uint64_t)(uintptr_t)p, U)) FAIL("alias-span：未映射地址建出了别名，期望 NULL");
     return 0;
 }

@@ -150,6 +150,7 @@ static inline void *snap_plat_apply_worker(void *p) {
     return NULL;
 }
 // 线程数 = min(n, 在线核数, 16)，各线程用原子计数器领下标；调用线程也干活，所以 pthread_create 全失败时仍全部做完
+// ponytail: 每次调用最多 pthread_create 15 次，pretouch / prescan 每个 64 MB 窗口各调一次；阶段 3 量出建线程开销要紧时改成常驻线程池
 static inline void snap_plat_apply(size_t n, void *ctx, snap_plat_apply_fn fn) {
     if (n == 0) return;
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
@@ -270,17 +271,29 @@ static inline uint64_t snap_plat_fd_obj(int fd) {
     return fstat(fd, &st) ? 0 : snap_plat_obj_code(major(st.st_dev), minor(st.st_dev), (uint64_t)st.st_ino);
 }
 
-// [addr, addr + n) 的只读别名：mremap 旧长 0 把同一份共享页再映射一处，再改成只读；原段权限不变。
-//   私有映射内核回 EINVAL（并在 dmesg 记一行），这里回 NULL。
-//   mremap 旧长 0 从段的文件偏移起取 n 字节、不查段界（主机实测：越过段尾会别名到文件里的下一页，越过文件尾读时 SIGBUS），
-//   所以先查 addr 所在段，[addr, addr + n) 不全在这一段里就回 NULL / EINVAL
+// [addr, addr + n) 的只读别名：先占 n 字节 PROT_NONE，再把区间内每一段（按 /proc/self/maps 分段，读一遍）用 mremap 旧长 0
+//   原样映射到占位里的对应偏移，最后整块改成只读；原段权限不变。mprotect 会把同一 memfd 映射切成相邻多段，dump_mem 又把跨段的
+//   连续页并成一块，所以要逐段拼（苹果 vm_remap 本身就跨映射项）。
+//   mremap 旧长 0 从段的文件偏移起取长度、不查段界（主机实测：越过段尾会别名到文件里的下一页，越过文件尾读时 SIGBUS），所以每段只取段内部分。
+//   区间里有私有段（含匿名；内核对私有段回 EINVAL 并在 dmesg 记一行，这里先按 maps 的 p 标志拦下）或未映射的空隙：回 NULL / EINVAL
 static inline const uint8_t *snap_plat_alias_ro(uint64_t addr, uint64_t n) {
-    uint64_t lo, hi, obj, off; uint32_t prot;
-    if (snap_plat_maps_find(addr, &lo, &hi, &prot, &obj, &off) || lo > addr || hi - addr < n) { errno = EINVAL; return NULL; }
-    void *p = mremap((void *)(uintptr_t)addr, 0, (size_t)n, MREMAP_MAYMOVE);
-    if (p == MAP_FAILED) return NULL;
-    if (mprotect(p, (size_t)n, PROT_READ)) { int er = errno; munmap(p, (size_t)n); errno = er; return NULL; }
-    return p;
+    uint8_t *dst = mmap(NULL, (size_t)n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (dst == MAP_FAILED) return NULL;
+    FILE *f = fopen("/proc/self/maps", "re");
+    uint64_t at = addr, end = addr + n; int er = f ? EINVAL : errno; char *line = NULL; size_t cap = 0;
+    while (f && at < end && getline(&line, &cap, f) > 0) {
+        unsigned long long l, h; char perm[5];
+        if (sscanf(line, "%llx-%llx %4s", &l, &h, perm) != 3 || h <= at) continue;
+        if (l > at || perm[3] != 's') break;   // 空隙 / 私有段
+        uint64_t e = h < end ? h : end;
+        if (mremap((void *)(uintptr_t)at, 0, (size_t)(e - at), MREMAP_MAYMOVE | MREMAP_FIXED, dst + (at - addr)) == MAP_FAILED) { er = errno; break; }
+        at = e;
+    }
+    free(line); if (f) fclose(f);
+    if (at == end && !mprotect(dst, (size_t)n, PROT_READ)) return dst;
+    if (at == end) er = errno;
+    munmap(dst, (size_t)n); errno = er;
+    return NULL;
 }
 static inline void snap_plat_alias_free(const uint8_t *p, uint64_t n) { munmap((void *)(uintptr_t)p, (size_t)n); }
 // 1 = 读到一字节（换出的页顺带换回）、0 = 读不到（未映射 / 不可读）；process_vm_readv 读不到回 EFAULT，不触发 SIGSEGV
@@ -303,8 +316,9 @@ static inline int snap_plat_file_extent(int fd, off_t off, off_t max, off_t *len
 // ponytail: Linux 写盘走页缓存，阶段 3 有写盘读数后再考虑用 posix_fadvise(DONTNEED)
 static inline int snap_plat_nocache(int fd, int on) { (void)fd; (void)on; errno = ENOTSUP; return -1; }
 // 递归复制 src 目录到新建的 dst：目录、普通文件（内容 + 权限位）、符号链接（链接目标）；其他类型回 -1 / ENOTSUP。
-//   dst 已存在回 -1 / EEXIST；中途失败留下已建的部分（由调用方整个删掉），回 -1 并保留首个 errno
-static inline int snap_plat_clone_tree(const char *src, const char *dst) {
+//   dst 已存在回 -1 / EEXIST；中途失败留下已建的部分（由调用方整个删掉），回 -1 并保留首个 errno。
+//   复制缓冲每次顶层调用 malloc 一块、递归共用：头文件里的 _Thread_local 会给游戏进程的每个线程都分一份（同 snapshot.c sha_file 的说明）
+static inline int snap_plat_clone_tree_r(const char *src, const char *dst, char *buf, size_t bufn) {
     struct stat st;
     if (stat(src, &st)) return -1;
     if (!S_ISDIR(st.st_mode)) { errno = ENOTDIR; return -1; }
@@ -316,7 +330,7 @@ static inline int snap_plat_clone_tree(const char *src, const char *dst) {
         char s[PATH_MAX], d[PATH_MAX];
         if (snprintf(s, sizeof s, "%s/%s", src, e->d_name) >= (int)sizeof s || snprintf(d, sizeof d, "%s/%s", dst, e->d_name) >= (int)sizeof d) { rc = -1; er = ENAMETOOLONG; break; }
         if (lstat(s, &st)) { rc = -1; er = errno; }
-        else if (S_ISDIR(st.st_mode)) { if (snap_plat_clone_tree(s, d)) { rc = -1; er = errno; } }
+        else if (S_ISDIR(st.st_mode)) { if (snap_plat_clone_tree_r(s, d, buf, bufn)) { rc = -1; er = errno; } }
         else if (S_ISLNK(st.st_mode)) {
             char t[PATH_MAX]; ssize_t k = readlink(s, t, sizeof t - 1);
             if (k < 0) { rc = -1; er = errno; } else { t[k] = 0; if (symlink(t, d)) { rc = -1; er = errno; } }
@@ -324,8 +338,8 @@ static inline int snap_plat_clone_tree(const char *src, const char *dst) {
             int in = open(s, O_RDONLY | O_CLOEXEC), out = in < 0 ? -1 : open(d, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, st.st_mode & 07777);
             if (in < 0 || out < 0) { rc = -1; er = errno; }
             else {
-                static _Thread_local char buf[1 << 16]; ssize_t r;
-                while (!rc && (r = read(in, buf, sizeof buf)) != 0) {
+                ssize_t r;
+                while (!rc && (r = read(in, buf, bufn)) != 0) {
                     if (r < 0) { if (errno == EINTR) continue; rc = -1; er = errno; break; }
                     for (ssize_t w = 0; w < r; ) { ssize_t k = write(out, buf + w, (size_t)(r - w)); if (k < 0) { if (errno == EINTR) continue; rc = -1; er = errno; break; } w += k; }
                     if (rc) break;
@@ -339,6 +353,13 @@ static inline int snap_plat_clone_tree(const char *src, const char *dst) {
     if (!rc && errno) { rc = -1; er = errno; }   // readdir 出错，复制不完整
     closedir(dir);
     if (rc) errno = er;
+    return rc;
+}
+static inline int snap_plat_clone_tree(const char *src, const char *dst) {
+    char *buf = malloc(1 << 16);
+    if (!buf) return -1;
+    int rc = snap_plat_clone_tree_r(src, dst, buf, 1 << 16), er = errno;
+    free(buf); errno = er;
     return rc;
 }
 // LZ4 块格式（LZ4_compress_default / LZ4_decompress_safe）：encode 放不进 cap 回 0（= 存原样），n 超过 INT_MAX 回 0；decode 出错（含被截断）回 0
