@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define FAIL(...) do { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); return 1; } while (0)
 
@@ -187,11 +189,112 @@ static int t_probe(void) {
     return 0;
 }
 
+// 照抄 snapfile.h 的 snap_file_mark，只把 snap_file_extent 换成 snap_plat_file_extent（snapfile.h 的苹果实现在 Linux 上编不过，Task 4 接入后删掉这份副本）
+typedef struct { uint64_t nfile, next, bext; int fallback, err; } mark_stat;
+static void mark_loop(int fd, off_t foff, size_t np, uint64_t pg, char *vec, mark_stat *st, int broken) {
+    for (off_t o = foff, end = foff + (off_t)(np * pg); o < end; ) {
+        off_t len; int data = snap_plat_file_extent(fd, o, end - o, &len);
+        if (data < 0) { if (!st->fallback++) st->err = errno; data = 1; len = end - o; }
+        else if (data) { st->next++; st->bext += (uint64_t)len; }
+        if (data && !broken) for (off_t q = o & ~(off_t)(pg - 1); q < o + len; q += pg) { size_t i = (size_t)((uint64_t)(q - foff) / pg);
+            if (i < np && !(vec[i] & (SNAP_RES_INCORE | SNAP_RES_PAGED_OUT))) { vec[i] |= SNAP_RES_PAGED_OUT; st->nfile++; } }
+        o += len;
+    }
+}
+static int extent_run(int broken, char *marked, size_t np) {
+    const uint64_t pg = SNAP_PLAT_UNIT;
+    int fd = memfd_create("snap_plat_extent", 0);
+    if (fd < 0) FAIL("extent-memfd：memfd_create 失败 errno=%d", errno);
+    if (ftruncate(fd, (off_t)(np * pg))) FAIL("extent-memfd：ftruncate 失败 errno=%d", errno);
+    uint8_t *buf = malloc(pg);
+    static const int nz[] = {1, 5, 6, 20, 30, 47}, zw[] = {10, 11};
+    for (size_t k = 0; k < sizeof nz / sizeof *nz; k++) { memset(buf, 0x5A + (int)k, pg); if (pwrite(fd, buf, pg, (off_t)(nz[k] * pg)) != (ssize_t)pg) FAIL("extent-memfd：pwrite 失败 errno=%d", errno); }
+    memset(buf, 0, pg);   // 写零：分配了块但内容是零
+    for (size_t k = 0; k < sizeof zw / sizeof *zw; k++) if (pwrite(fd, buf, pg, (off_t)(zw[k] * pg)) != (ssize_t)pg) FAIL("extent-memfd：pwrite 失败 errno=%d", errno);
+    if (fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)(30 * pg), (off_t)pg)) FAIL("extent-memfd：打洞失败 errno=%d", errno);
+    free(buf);
+    char vec[48] = {0}; mark_stat st = {0};   // 全不驻留
+    mark_loop(fd, 0, np, pg, vec, &st, broken);
+    for (size_t i = 0; i < np; i++) marked[i] = !!(vec[i] & SNAP_RES_PAGED_OUT);
+    close(fd);
+    if (st.fallback) FAIL("extent-memfd：fallback=%d（err=%d），期望 0", st.fallback, st.err);
+    return 0;
+}
+static int t_extent_memfd(void) {
+    char got[48], want[48] = {0}, none[48];
+    static const int w[] = {1, 5, 6, 10, 11, 20, 47};
+    for (size_t k = 0; k < sizeof w / sizeof *w; k++) want[w[k]] = 1;
+    if (extent_run(0, got, 48)) return 1;
+    for (int i = 0; i < 48; i++) if (got[i] != want[i]) FAIL("extent-memfd：单位 %d 标记=%d，期望 %d", i, got[i], want[i]);
+    if (extent_run(1, none, 48)) return 1;
+    for (int i = 0; i < 48; i++) if (none[i]) FAIL("extent-memfd：负对照 broken=1 仍标了单位 %d", i);
+    return 0;
+}
+
+static int t_nocache(void) {
+    errno = 0;
+    if (snap_plat_nocache(0, 1) != -1 || errno != ENOTSUP) FAIL("nocache：期望 -1 / ENOTSUP，得到 errno=%d", errno);
+    return 0;
+}
+
+static int wfile(const char *path, const uint8_t *p, size_t n) {
+    FILE *f = fopen(path, "wb"); if (!f) return -1;
+    int bad = fwrite(p, 1, n, f) != n; return fclose(f) || bad ? -1 : 0;
+}
+static uint8_t *rfile(const char *path, size_t *n) {
+    FILE *f = fopen(path, "rb"); if (!f) return NULL;
+    fseek(f, 0, SEEK_END); *n = (size_t)ftell(f); fseek(f, 0, SEEK_SET);
+    uint8_t *p = malloc(*n ? *n : 1); if (fread(p, 1, *n, f) != *n) { free(p); p = NULL; }
+    fclose(f); return p;
+}
+static int t_clone(void) {
+    char root[] = "/tmp/snap_plat_clone.XXXXXX", a[300], d[300], p[600], q[600];
+    if (!mkdtemp(root)) FAIL("clone：mkdtemp 失败 errno=%d", errno);
+    snprintf(a, sizeof a, "%s/a", root); snprintf(d, sizeof d, "%s/d", root);
+    snprintf(p, sizeof p, "%s/b", a); if (mkdir(a, 0755) || mkdir(p, 0755)) FAIL("clone：建 a/b 失败");
+    snprintf(p, sizeof p, "%s/c", a); if (mkdir(p, 0755)) FAIL("clone：建 a/c 失败");
+    size_t n = 1 << 20; uint8_t *x = malloc(n); srand(1); for (size_t i = 0; i < n; i++) x[i] = (uint8_t)rand();
+    snprintf(p, sizeof p, "%s/x.bin", a); if (wfile(p, x, n)) FAIL("clone：写 x.bin 失败");
+    snprintf(p, sizeof p, "%s/b/y.txt", a); if (wfile(p, (const uint8_t *)"hello", 5)) FAIL("clone：写 y.txt 失败");
+    snprintf(p, sizeof p, "%s/b/y.txt", a); chmod(p, 0640);
+    snprintf(p, sizeof p, "%s/b/ln", a); if (symlink("y.txt", p)) FAIL("clone：建符号链接失败");
+    if (snap_plat_clone_tree(a, d)) FAIL("clone：首次复制失败 errno=%d", errno);
+    snprintf(p, sizeof p, "%s/x.bin", d); size_t m; uint8_t *y = rfile(p, &m);
+    if (!y || m != n || memcmp(x, y, n)) FAIL("clone：x.bin 内容不同");
+    free(x); free(y);
+    snprintf(p, sizeof p, "%s/b/y.txt", d); y = rfile(p, &m);
+    if (!y || m != 5 || memcmp(y, "hello", 5)) FAIL("clone：y.txt 内容不同");
+    free(y);
+    struct stat sb; if (stat(p, &sb) || (sb.st_mode & 07777) != 0640) FAIL("clone：y.txt 权限 %o，期望 640", (unsigned)(sb.st_mode & 07777));
+    snprintf(p, sizeof p, "%s/c", d); if (stat(p, &sb) || !S_ISDIR(sb.st_mode)) FAIL("clone：空目录 c 没复制");
+    snprintf(p, sizeof p, "%s/b/ln", d); ssize_t k = readlink(p, q, sizeof q - 1);
+    if (k != 5 || memcmp(q, "y.txt", 5)) FAIL("clone：符号链接目标不对 k=%zd", k);
+    errno = 0; if (snap_plat_clone_tree(a, d) != -1 || errno != EEXIST) FAIL("clone：二次复制期望 -1 / EEXIST，得到 errno=%d", errno);
+    char cmd[700]; snprintf(cmd, sizeof cmd, "rm -rf '%s'", root); if (system(cmd)) {}
+    return 0;
+}
+
+static int t_lz4(void) {
+    size_t n = 1 << 20; uint8_t *src = malloc(n), *enc = malloc(n), *dec = malloc(n);
+    for (size_t i = 0; i < n; i++) src[i] = (uint8_t)((i % 64) * 3 + 1);
+    size_t e = snap_plat_lz4_encode(enc, n, src, n);
+    if (e == 0 || e >= n) FAIL("lz4：可压数据编码得到 %zu，期望 (0, %zu)", e, n);
+    if (snap_plat_lz4_decode(dec, n, enc, e) != n || memcmp(src, dec, n)) FAIL("lz4：解码结果不同");
+    srand(7); for (size_t i = 0; i < n; i++) src[i] = (uint8_t)rand();
+    if ((e = snap_plat_lz4_encode(enc, n, src, n)) != 0) FAIL("lz4：随机数据 cap=n 编码得到 %zu，期望 0", e);
+    for (size_t i = 0; i < n; i++) src[i] = (uint8_t)((i % 64) * 3 + 1);
+    e = snap_plat_lz4_encode(enc, n, src, n);
+    if (snap_plat_lz4_decode(dec, n, enc, e / 2) != 0) FAIL("lz4：截半数据解码期望 0");
+    free(src); free(enc); free(dec);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; int (*fn)(void); } cases[] = {
         {"apply", t_apply}, {"apply-nothread", t_apply_nothread}, {"cond", t_cond},
         {"exe", t_exe}, {"free", t_free}, {"footprint", t_footprint},
         {"res-unit", t_res_unit}, {"res-swap", t_res_swap}, {"region", t_region}, {"obj", t_obj}, {"alias", t_alias}, {"alias-span", t_alias_span}, {"probe", t_probe},
+        {"extent-memfd", t_extent_memfd}, {"nocache", t_nocache}, {"clone", t_clone}, {"lz4", t_lz4},
     };
     if (argc < 2) FAIL("用法：%s <例>", argv[0]);
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) if (!strcmp(argv[1], cases[i].name)) return cases[i].fn();

@@ -2,7 +2,7 @@
 // Copyright 2026 S2Arm contributors
 // 即时存档平台接缝（纯 C、头文件即实现）：苹果段与 Linux（安卓）段各一份实现，快照代码只调 snap_plat_*。
 //   返回约定：int 型 0 = 成、-1 = 败（errno 已设），另有说明的除外。
-//   Linux 段当前实现时钟 / 并行 / 线程名 / 限时等待 / 本程序路径 / 可用字节 / 进程占用 / 驻留 / 映射区 / 只读别名 / 安全读；其余函数先回 -1 / ENOSYS（或 NULL、0），后续任务补。
+//   Linux 段当前实现时钟 / 并行 / 线程名 / 限时等待 / 本程序路径 / 可用字节 / 进程占用 / 驻留 / 映射区 / 只读别名 / 安全读 / 文件块查询 / nocache（回 ENOTSUP）/ 存档树复制 / LZ4。
 //   主机单测：android/core-link/runtime-tests/run_snap_plat.py（编译时加 -DSNAP_PLAT_TEST，Linux 段多出 snap_plat_test_fail_threads 钩子）。
 #ifndef S2A_SNAP_PLAT_H
 #define S2A_SNAP_PLAT_H
@@ -22,6 +22,7 @@ typedef void (*snap_plat_apply_fn)(void *ctx, size_t i);
 #if defined(__APPLE__)
 #error "Task 4"
 #elif defined(__linux__)
+#include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
@@ -36,6 +37,7 @@ typedef void (*snap_plat_apply_fn)(void *ctx, size_t i);
 #include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
+#include "lz4.h"
 
 #define SNAP_RES_INCORE 1
 #define SNAP_RES_PAGED_OUT 2
@@ -193,12 +195,71 @@ static inline int snap_plat_probe_read(uint64_t addr) {
     char b; struct iovec l = { &b, 1 }, r = { (void *)(uintptr_t)addr, 1 };
     return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == 1;
 }
-// ---- 以下 Task 3 实现，先回失败 ----
-static inline int snap_plat_nocache(int fd, int on) { (void)fd; (void)on; errno = ENOSYS; return -1; }
-static inline int snap_plat_file_extent(int fd, off_t off, off_t max, off_t *len) { (void)fd; (void)off; (void)max; (void)len; errno = ENOSYS; return -1; }
-static inline int snap_plat_clone_tree(const char *src, const char *dst) { (void)src; (void)dst; errno = ENOSYS; return -1; }
-static inline size_t snap_plat_lz4_encode(uint8_t *dst, size_t cap, const uint8_t *src, size_t n) { (void)dst; (void)cap; (void)src; (void)n; return 0; }
-static inline size_t snap_plat_lz4_decode(uint8_t *dst, size_t cap, const uint8_t *src, size_t n) { (void)dst; (void)cap; (void)src; (void)n; return 0; }
+// 后备文件从 off 起这一段：有数据回 1、空洞回 0（*len = 这一段连续多长，≤ max）；查不了回 -1。用 lseek(SEEK_DATA / SEEK_HOLE)（会挪动 fd 的文件偏移）。
+//   SEEK_DATA 回 ENXIO（off 之后再无数据，含 off 在文件尾之后）按「到 max 都是空洞」处理
+static inline int snap_plat_file_extent(int fd, off_t off, off_t max, off_t *len) {
+    if (max <= 0 || off < 0) { errno = EINVAL; return -1; }
+    off_t d = lseek(fd, off, SEEK_DATA);
+    if (d < 0) { if (errno != ENXIO) return -1; *len = max; return 0; }
+    if (d > off) { *len = d - off < max ? d - off : max; return 0; }
+    off_t h = lseek(fd, off, SEEK_HOLE);
+    if (h <= off) { if (h >= 0) errno = EIO; return -1; }
+    *len = h - off < max ? h - off : max;
+    return 1;
+}
+// ponytail: Linux 写盘走页缓存，阶段 3 有写盘读数后再考虑用 posix_fadvise(DONTNEED)
+static inline int snap_plat_nocache(int fd, int on) { (void)fd; (void)on; errno = ENOTSUP; return -1; }
+// 递归复制 src 目录到新建的 dst：目录、普通文件（内容 + 权限位）、符号链接（链接目标）；其他类型回 -1 / ENOTSUP。
+//   dst 已存在回 -1 / EEXIST；中途失败留下已建的部分（由调用方整个删掉），回 -1 并保留首个 errno
+static inline int snap_plat_clone_tree(const char *src, const char *dst) {
+    struct stat st;
+    if (stat(src, &st)) return -1;
+    if (!S_ISDIR(st.st_mode)) { errno = ENOTDIR; return -1; }
+    if (mkdir(dst, (st.st_mode & 07777) | 0700)) return -1;
+    DIR *dir = opendir(src); if (!dir) return -1;
+    int rc = 0, er = 0; struct dirent *e;
+    while (!rc && (e = readdir(dir))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char s[PATH_MAX], d[PATH_MAX];
+        if (snprintf(s, sizeof s, "%s/%s", src, e->d_name) >= (int)sizeof s || snprintf(d, sizeof d, "%s/%s", dst, e->d_name) >= (int)sizeof d) { rc = -1; er = ENAMETOOLONG; break; }
+        if (lstat(s, &st)) { rc = -1; er = errno; }
+        else if (S_ISDIR(st.st_mode)) { if (snap_plat_clone_tree(s, d)) { rc = -1; er = errno; } }
+        else if (S_ISLNK(st.st_mode)) {
+            char t[PATH_MAX]; ssize_t k = readlink(s, t, sizeof t - 1);
+            if (k < 0) { rc = -1; er = errno; } else { t[k] = 0; if (symlink(t, d)) { rc = -1; er = errno; } }
+        } else if (S_ISREG(st.st_mode)) {
+            int in = open(s, O_RDONLY | O_CLOEXEC), out = in < 0 ? -1 : open(d, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, st.st_mode & 07777);
+            if (in < 0 || out < 0) { rc = -1; er = errno; }
+            else {
+                static _Thread_local char buf[1 << 16]; ssize_t r;
+                while (!rc && (r = read(in, buf, sizeof buf)) != 0) {
+                    if (r < 0) { if (errno == EINTR) continue; rc = -1; er = errno; break; }
+                    for (ssize_t w = 0; w < r; ) { ssize_t k = write(out, buf + w, (size_t)(r - w)); if (k < 0) { if (errno == EINTR) continue; rc = -1; er = errno; break; } w += k; }
+                    if (rc) break;
+                }
+                if (!rc && fchmod(out, st.st_mode & 07777)) { rc = -1; er = errno; }   // 创建时受 umask 影响，这里补回原权限位
+            }
+            if (in >= 0) close(in);
+            if (out >= 0 && close(out) && !rc) { rc = -1; er = errno; }
+        } else { rc = -1; er = ENOTSUP; }
+    }
+    closedir(dir);
+    if (rc) errno = er;
+    return rc;
+}
+// LZ4 块格式（LZ4_compress_default / LZ4_decompress_safe）：encode 放不进 cap 回 0（= 存原样），n 超过 INT_MAX 回 0；decode 出错（含被截断）回 0
+static inline size_t snap_plat_lz4_encode(uint8_t *dst, size_t cap, const uint8_t *src, size_t n) {
+    if (n > INT_MAX) return 0;
+    if (cap > INT_MAX) cap = INT_MAX;
+    int r = LZ4_compress_default((const char *)src, (char *)dst, (int)n, (int)cap);
+    return r > 0 ? (size_t)r : 0;
+}
+static inline size_t snap_plat_lz4_decode(uint8_t *dst, size_t cap, const uint8_t *src, size_t n) {
+    if (n > INT_MAX) return 0;
+    if (cap > INT_MAX) cap = INT_MAX;
+    int r = LZ4_decompress_safe((const char *)src, (char *)dst, (int)n, (int)cap);
+    return r > 0 ? (size_t)r : 0;
+}
 #else
 #error "snap_plat.h：只支持苹果与 Linux"
 #endif

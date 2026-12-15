@@ -2,7 +2,7 @@
 # 即时存档平台接缝（runtime/src/snap_plat.h）Linux 段主机单测：逐例编译运行 snap_plat_test.c，LZ4 源码取自 prepare_deps.py 的产物
 import argparse,json,os,pathlib,subprocess
 root=pathlib.Path(__file__).resolve().parents[3]
-CASES=['apply','apply-nothread','cond','exe','free','footprint','res-unit','res-swap','region','obj','alias','alias-span','probe']
+CASES=['apply','apply-nothread','cond','exe','free','footprint','res-unit','res-swap','region','obj','alias','alias-span','probe','extent-memfd','nocache','clone','lz4']
 def find_lz4():
     cands=[]
     if os.environ.get('S2A_REWRITER_DEPS'):cands.append(pathlib.Path(os.environ['S2A_REWRITER_DEPS']))
