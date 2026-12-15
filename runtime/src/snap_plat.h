@@ -4,6 +4,8 @@
 //   返回约定：int 型 0 = 成、-1 = 败（errno 已设），另有说明的除外。
 //   Linux 段当前实现时钟 / 并行 / 线程名 / 限时等待 / 本程序路径 / 可用字节 / 进程占用 / 驻留 / 映射区 / 只读别名 / 安全读 / 文件块查询 / nocache（回 ENOTSUP）/ 存档树复制 / LZ4。
 //   主机单测：android/core-link/runtime-tests/run_snap_plat.py（编译时加 -DSNAP_PLAT_TEST，Linux 段多出 snap_plat_test_fail_threads 钩子）。
+//   glibc：包含方要在第一个系统头之前定义 _GNU_SOURCE（mremap / process_vm_readv / pthread_setname_np / SEEK_DATA 要它）。
+//   苹果段每个函数逐字照搬接缝之前 snapshot.c / snapalias.h / snap_dw.h / snap_wq.h / snapfile.h 里的原调用（参数、队列、压缩算法、错误判据不变）。
 #ifndef S2A_SNAP_PLAT_H
 #define S2A_SNAP_PLAT_H
 #include <errno.h>
@@ -20,12 +22,102 @@ typedef void (*snap_plat_apply_fn)(void *ctx, size_t i);
 // 权限位：1 读、2 写、4 执行
 
 #if defined(__APPLE__)
-#error "Task 4"
+#include <compression.h>
+#include <dispatch/dispatch.h>
+#include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <mach/mach.h>
+#include <sys/clonefile.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <time.h>
+#include <unistd.h>
+
+#define SNAP_RES_INCORE MINCORE_INCORE
+#define SNAP_RES_PAGED_OUT MINCORE_PAGED_OUT
+
+static inline uint64_t snap_plat_now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+static inline void snap_plat_apply(size_t n, void *ctx, snap_plat_apply_fn fn) { dispatch_apply_f(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ctx, fn); }
+static inline void snap_plat_thread_name(const char *name) { pthread_setname_np(name); }
+// 返回值同 pthread_cond_timedwait_relative_np（超时 ETIMEDOUT）
+static inline int snap_plat_cond_wait_ns(pthread_cond_t *cv, pthread_mutex_t *mu, uint64_t ns) {
+    struct timespec ts = {(time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull)};
+    return pthread_cond_timedwait_relative_np(cv, mu, &ts);
+}
+static inline int snap_plat_exe_path(char *buf, size_t cap) {
+    uint32_t n = cap > UINT32_MAX ? UINT32_MAX : (uint32_t)cap;
+    if (_NSGetExecutablePath(buf, &n)) { errno = ENAMETOOLONG; return -1; }
+    return 0;
+}
+static inline int snap_plat_free_bytes(int fd, uint64_t *out) {
+    struct statfs s;
+    if (fstatfs(fd, &s) != 0) return -1;
+    *out = (uint64_t)s.f_bavail * (uint64_t)s.f_bsize;
+    return 0;
+}
+// 进程实占（phys_footprint，MB）；0 = 取不到
+static inline uint64_t snap_plat_footprint_mb(void) {
+    task_vm_info_data_t vi; mach_msg_type_number_t c = TASK_VM_INFO_COUNT;
+    return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &c) == KERN_SUCCESS ? vi.phys_footprint >> 20 : 0;
+}
+// 苹果宿主页就是 16 KiB：mincore 每页一字节即每单位一字节；宿主页不是 16 KiB 时回 -1 / EINVAL（vec 按单位分的大小装不下）
+static inline int snap_plat_residency(uint64_t addr, uint64_t len, char *vec) {
+    if (getpagesize() != (int)SNAP_PLAT_UNIT) { errno = EINVAL; return -1; }
+    return mincore((void *)(uintptr_t)addr, (size_t)len, vec);
+}
+// vm_region_*_64：iOS SDK 不给 mach_vm.h（同 vawin.c / far.c）
+static inline int snap_plat_region_next(uint64_t addr, snap_region *r) {
+    vm_address_t a = (vm_address_t)addr; vm_size_t sz = 0; natural_t depth = 0; vm_region_submap_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+    if (vm_region_recurse_64(mach_task_self(), &a, &sz, &depth, (vm_region_recurse_info_t)&info, &cnt) != KERN_SUCCESS) { errno = ENOENT; return -1; }
+    r->lo = a; r->hi = a + sz; r->prot = (uint32_t)info.protection; r->maxprot = (uint32_t)info.max_protection;
+    return 0;
+}
+// 基本信息取权限与偏移；VM_REGION_TOP_INFO 取 VM 对象号（同一区起点才算，取不到 = 0）
+static inline int snap_plat_region_obj(uint64_t addr, snap_region_obj *r) {
+    vm_address_t a = (vm_address_t)addr; vm_size_t sz = 0; vm_region_basic_info_data_64_t bi; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t o;
+    if (vm_region_64(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &cnt, &o) != KERN_SUCCESS) { errno = ENOENT; return -1; }
+    r->lo = a; r->hi = a + sz; r->prot = (uint32_t)bi.protection; r->off = bi.offset; r->obj = 0;
+    vm_address_t a2 = (vm_address_t)addr; vm_size_t sz2 = 0; vm_region_top_info_data_t ti; mach_msg_type_number_t c2 = VM_REGION_TOP_INFO_COUNT; mach_port_t o2;
+    if (vm_region_64(mach_task_self(), &a2, &sz2, VM_REGION_TOP_INFO, (vm_region_info_t)&ti, &c2, &o2) == KERN_SUCCESS && a2 == a) r->obj = ti.obj_id;
+    return 0;
+}
+// 另映射文件一页取 VM_REGION_TOP_INFO 的 obj_id（同一文件的各处映射是同一个对象）；取不到 = 0
+static inline uint64_t snap_plat_fd_obj(int fd) {
+    uint64_t obj = 0; void *v = mmap(NULL, 0x4000, PROT_READ, MAP_SHARED, fd, 0);
+    if (v != MAP_FAILED) { vm_address_t r = (vm_address_t)v; vm_size_t sz = 0; vm_region_top_info_data_t ti; mach_msg_type_number_t cnt = VM_REGION_TOP_INFO_COUNT; mach_port_t o;
+        if (vm_region_64(mach_task_self(), &r, &sz, VM_REGION_TOP_INFO, (vm_region_info_t)&ti, &cnt, &o) == KERN_SUCCESS && r == (vm_address_t)v) obj = ti.obj_id;
+        munmap(v, 0x4000); }
+    return obj;
+}
+// [addr, addr + n) 的只读别名（vm_remap 同一物理页，原页权限不动）；源段最大权限没有读 / 地址空间不够回 NULL
+static inline const uint8_t *snap_plat_alias_ro(uint64_t addr, uint64_t n) {
+    vm_address_t al = 0; vm_prot_t cur = 0, max = 0;
+    if (vm_remap(mach_task_self(), &al, (vm_size_t)n, 0, VM_FLAGS_ANYWHERE, mach_task_self(), (vm_address_t)addr, FALSE, &cur, &max, VM_INHERIT_NONE) != KERN_SUCCESS) return NULL;
+    if (!(max & VM_PROT_READ) || mprotect((void *)al, (size_t)n, PROT_READ)) { vm_deallocate(mach_task_self(), al, (vm_size_t)n); return NULL; }
+    return (const uint8_t *)al;
+}
+static inline void snap_plat_alias_free(const uint8_t *p, uint64_t n) { vm_deallocate(mach_task_self(), (vm_address_t)p, (vm_size_t)n); }
+// 1 = 读到一字节（换出的页顺带换回）、0 = 读不到；vm_read_overwrite 由内核替我们读，读不到只回失败、不崩
+static inline int snap_plat_probe_read(uint64_t addr) {
+    uint8_t one = 0; vm_size_t got = 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)addr, 1, (vm_address_t)&one, &got) == KERN_SUCCESS && got == 1;
+}
+// 后备文件从 off 起这一段：有数据回 1、空洞回 0（*len = 这一段连续多长，≤ max）；查不了回 -1。问文件实际分配的块（F_LOG2PHYS_EXT：空洞回物理位置 -1 和到下一段数据的长度）
+static inline int snap_plat_file_extent(int fd, off_t off, off_t max, off_t *len) {
+    struct log2phys l = {0}; l.l2p_contigbytes = max; l.l2p_devoffset = off;
+    if (fcntl(fd, F_LOG2PHYS_EXT, &l) || l.l2p_contigbytes <= 0) return -1;
+    *len = l.l2p_contigbytes < max ? l.l2p_contigbytes : max;
+    return l.l2p_devoffset != -1;
+}
+static inline int snap_plat_nocache(int fd, int on) { return fcntl(fd, F_NOCACHE, on) == -1 ? -1 : 0; }
+static inline int snap_plat_clone_tree(const char *src, const char *dst) { return clonefile(src, dst, 0); }
+// 苹果 libcompression 的 LZ4（COMPRESSION_LZ4）：encode 放不进 cap 回 0（= 存原样）；decode 出错回 0
+static inline size_t snap_plat_lz4_encode(uint8_t *dst, size_t cap, const uint8_t *src, size_t n) { return compression_encode_buffer(dst, cap, src, n, NULL, COMPRESSION_LZ4); }
+static inline size_t snap_plat_lz4_decode(uint8_t *dst, size_t cap, const uint8_t *src, size_t n) { return compression_decode_buffer(dst, cap, src, n, NULL, COMPRESSION_LZ4); }
 #elif defined(__linux__)
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -97,6 +189,7 @@ static inline int snap_plat_exe_path(char *buf, size_t cap) {
     if (cap == 0) { errno = EINVAL; return -1; }
     ssize_t n = readlink("/proc/self/exe", buf, cap - 1);
     if (n < 0) return -1;
+    if ((size_t)n == cap - 1) { errno = ENAMETOOLONG; return -1; }   // 填满 = 可能被截断（readlink 不报截断）
     buf[n] = 0;
     return 0;
 }

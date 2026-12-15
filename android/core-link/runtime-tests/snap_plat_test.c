@@ -51,6 +51,8 @@ static int t_exe(void) {
     if (!want) FAIL("exe：realpath(/proc/self/exe) 失败 errno=%d", errno);
     if (snap_plat_exe_path(buf, sizeof buf) != 0) FAIL("exe：snap_plat_exe_path 失败 errno=%d", errno);
     if (strcmp(buf, want)) FAIL("exe：得到 %s，期望 %s", buf, want);
+    char small[4]; errno = 0;   // 装不下：不能回截断的路径
+    if (snap_plat_exe_path(small, sizeof small) != -1 || errno != ENAMETOOLONG) FAIL("exe：cap=4 期望 -1 / ENAMETOOLONG，实 errno=%d", errno);
     free(want);
     return 0;
 }
