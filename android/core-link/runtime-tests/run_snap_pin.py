@@ -40,9 +40,14 @@ for case in ['at-busy', 'at-free']:
 
 # arena-moved：命令记录区切块只在 cmd_arena_cut.inc（苹果 vawin.c include 它，安卓 vawin_android.inc 下一步也 include）。
 vawin = (root / 'runtime/src/vawin.c').read_text()
-moved = vawin.count('#include "cmd_arena_cut.inc"') == 1 and 'void *s2a_cmd_arena_map(' not in vawin and '#define CMD_ARENA' not in vawin
-results.append(dict(case='arena-moved', passed=moved, returncode=0, stdout='', stderr=''))
-print('arena-moved', 'PASS' if moved else 'FAIL')
+moved_defs = ['void *s2a_cmd_arena_map', 'void *s2a_vp_arena_map', 'int s2a_vp_arena_has', 'uint64_t s2a_snap_arena_len',
+              'void s2a_snap_arena_get', 'void s2a_snap_arena_set', 'int s2a_cmd_arena_has', 'void s2a_cmd_arena_unmap']
+left = [d for d in moved_defs if re.search(r'^' + re.escape(d) + r'\s*\(', vawin, re.M)]
+if left: raise SystemExit(f'arena-moved：vawin.c 里还留着已搬走的函数定义 {left}')
+if vawin.count('#include "cmd_arena_cut.inc"') != 1: raise SystemExit('arena-moved：vawin.c 应恰好 include 一次 cmd_arena_cut.inc')
+if re.search(r'^\s*#\s*define\s+CMD_ARENA\b', vawin, re.M): raise SystemExit('arena-moved：vawin.c 里还有 #define CMD_ARENA')
+results.append(dict(case='arena-moved', passed=True, returncode=0, stdout='', stderr=''))
+print('arena-moved PASS')
 
 # 安卓窗口构造期（vawin_android.inc）：每个用例起新进程，环境变量决定开关 / 恢复 / 清单 / 占位页。
 win_test = pathlib.Path(__file__).with_name('snap_pin_win_test.c'); man_stub = pathlib.Path(__file__).with_name('snap_pin_man_stub.c')

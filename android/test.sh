@@ -904,7 +904,7 @@ if [ "$(uname -s)" = Linux ]; then
     s2a_gate_step "$PY" "$android_dir/core-link/runtime-tests/run_shutdown_result.py" --out "$out/shutdown-result"
     s2a_gate_step "$PY" "$android_dir/core-link/runtime-tests/run_thread_gate.py" --out "$out/thread-gate" \
         --ndk-include "${ndk_cc%/bin/*}/sysroot/usr/include"
-    # 即时存档地址固定：memory.c 只占地址两原语（reserve_at / reserve_ladder）6 例 + 跨进程基址一致 + 老内核（NOREPLACE 当提示）+ 换 MAP_FIXED 变异负对照
+    # 即时存档地址固定（阶段 2）：memory.c 只占地址两原语（reserve_at / reserve_ladder，含跨进程基址一致、老内核 NOREPLACE 当提示）+ 命令记录区切块（cmd_arena_cut.inc，含搬出 vawin.c 的核对）+ 安卓窗口占确定基址 / 恢复局原址占（vawin_android.inc，含占不到的红行与占位页不被盖）共 31 例 + 2 个变异负对照（reserve_at 换 MAP_FIXED、窗口两处原址占换 MAP_FIXED）
     s2a_gate_step "$PY" "$android_dir/core-link/runtime-tests/run_snap_pin.py" --out "$out/snap-pin"
     # 游戏进程宿主日志直取口（android/native/logpull.c，不经 logcat）：6 项正例 + 去掉对端身份检查 / 忽略偏移两个变异负对照
     s2a_gate_step "$PY" "$android_dir/core-link/runtime-tests/logpull/run.py" --out "$out/logpull"

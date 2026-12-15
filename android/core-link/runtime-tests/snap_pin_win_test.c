@@ -50,8 +50,12 @@ __attribute__((constructor(100))) static void busy_page(void) {
 }
 static int busy_intact(void) {
     if (!g_busy) return 0;
-    for (int i = 0; i < 4096; i++) if (g_busy[i] != 0x5a) return 0;
-    return 1;
+    // 页被盖成不可访问时直接读会 SIGSEGV，改经管道让内核去读：不可读回 EFAULT，按「没保住」处理
+    int fd[2]; if (pipe(fd)) return 0;
+    unsigned char back[4096]; int ok = write(fd[1], g_busy, 4096) == 4096 && read(fd[0], back, 4096) == 4096;
+    close(fd[0]); close(fd[1]);
+    for (int i = 0; ok && i < 4096; i++) if (back[i] != 0x5a) ok = 0;
+    return ok;
 }
 static int mapped(uint64_t a) { unsigned char v; return !mincore((void *)(uintptr_t)a, plat_page_size(), &v); }
 
@@ -122,8 +126,8 @@ static int t_restore(void) {
 
 static int t_restore_busy(void) {
     CHECK(s2a_window_ok());
+    CHECK(busy_intact());   // 先核占位页没被盖（真正的危害），再核窗口落点
     CHECK(win_base() != 0x2000000000ull);
-    CHECK(busy_intact());
     return 0;
 }
 
