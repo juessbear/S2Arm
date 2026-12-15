@@ -77,11 +77,11 @@ mkdir -p "$STAGE/runtime" "$STAGE/platform" "$STAGE/android/native" "$STAGE/grap
 git -C "$REPO" rev-parse --verify -q "$REF^{commit}" > /dev/null \
     || { echo "REF 取不到: ${REF}（$REPO 里没有，fetch 后再跑）" >&2; exit 1; }
 git -C "$REPO" archive "$REF" runtime platform \
-    android/native/module.c android/native/module.h android/native/runtime \
+    android/native/module.c android/native/module.h android/native/memory.c android/native/memory.h android/native/runtime \
     graphics/track graphics/nvn/gfx/nvn \
     | tar -x -C "$STAGE"
 rm -rf "$STAGE/graphics/nvn/gfx/nvn/tests"
-[[ -d $STAGE/runtime/src && -f $STAGE/android/native/module.c ]] \
+[[ -d $STAGE/runtime/src && -f $STAGE/android/native/module.c && -f $STAGE/android/native/memory.h ]] \
     || { echo "archive 少文件（runtime / android/native）" >&2; exit 1; }
 cat > "$STAGE/shim/TargetConditionals.h" <<'EOH'
 /* probe shim for the tool-host build: the routed closure never takes the apple
@@ -187,7 +187,7 @@ SRCS=""
 for n in $CORE; do SRCS="$SRCS $STAGE/runtime/src/$n.c"; done
 SRCS="$SRCS $STAGE/runtime/src/boot.c $STAGE/runtime/src/crash.c $STAGE/runtime/src/logcon.c $STAGE/runtime/src/lowva.c \
 $STAGE/runtime/src/traps.c $STAGE/runtime/src/vawin.c $STAGE/runtime/src/xstack.c $STAGE/runtime/src/guest_main.c \
-$STAGE/runtime/src/entry.S $STAGE/android/native/module.c $STAGE/graphics/track/track.c \
+$STAGE/runtime/src/entry.S $STAGE/android/native/module.c $STAGE/android/native/memory.c $STAGE/graphics/track/track.c \
 $STAGE/android/native/runtime/tracking/platform.c $STAGE/android/native/runtime/tracking/readonly_copy.c \
 $STAGE/android/native/runtime/tracking/runtime.c $STAGE/android/native/runtime/tracking/registry.c \
 $STAGE/android/native/runtime/vm/backing.c \
