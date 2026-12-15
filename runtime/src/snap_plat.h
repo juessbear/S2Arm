@@ -2,7 +2,7 @@
 // Copyright 2026 S2Arm contributors
 // 即时存档平台接缝（纯 C、头文件即实现）：苹果段与 Linux（安卓）段各一份实现，快照代码只调 snap_plat_*。
 //   返回约定：int 型 0 = 成、-1 = 败（errno 已设），另有说明的除外。
-//   Linux 段当前只实现时钟 / 并行 / 线程名 / 限时等待 / 本程序路径 / 可用字节 / 进程占用；其余函数先回 -1 / ENOSYS（或 NULL、0），后续任务补。
+//   Linux 段当前实现时钟 / 并行 / 线程名 / 限时等待 / 本程序路径 / 可用字节 / 进程占用 / 驻留 / 映射区 / 只读别名 / 安全读；其余函数先回 -1 / ENOSYS（或 NULL、0），后续任务补。
 //   主机单测：android/core-link/runtime-tests/run_snap_plat.py（编译时加 -DSNAP_PLAT_TEST，Linux 段多出 snap_plat_test_fail_threads 钩子）。
 #ifndef S2A_SNAP_PLAT_H
 #define S2A_SNAP_PLAT_H
@@ -22,11 +22,17 @@ typedef void (*snap_plat_apply_fn)(void *ctx, size_t i);
 #if defined(__APPLE__)
 #error "Task 4"
 #elif defined(__linux__)
+#include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <sys/uio.h>
 #include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
@@ -112,14 +118,78 @@ static inline uint64_t snap_plat_footprint_mb(void) {
     return kb >> 10;
 }
 
-// ---- 以下 Task 2–3 实现，先回失败 ----
-static inline int snap_plat_residency(uint64_t addr, uint64_t len, char *vec) { (void)addr; (void)len; (void)vec; errno = ENOSYS; return -1; }
-static inline int snap_plat_region_next(uint64_t addr, snap_region *r) { (void)addr; (void)r; errno = ENOSYS; return -1; }
-static inline int snap_plat_region_obj(uint64_t addr, snap_region_obj *r) { (void)addr; (void)r; errno = ENOSYS; return -1; }
-static inline uint64_t snap_plat_fd_obj(int fd) { (void)fd; return 0; }
-static inline const uint8_t *snap_plat_alias_ro(uint64_t addr, uint64_t n) { (void)addr; (void)n; return NULL; }
-static inline void snap_plat_alias_free(const uint8_t *p, uint64_t n) { (void)p; (void)n; }
-static inline int snap_plat_probe_read(uint64_t addr) { (void)addr; return 0; }
+// vec 恰写 len / SNAP_PLAT_UNIT 字节（addr、len 按 16 KiB 对齐）。读 /proc/self/pagemap：第 63 位（在内存）→ INCORE，第 62 位（在交换区）→ PAGED_OUT，
+//   每单位取所含宿主页标志的按位或。mincore 在 4 KiB 宿主上按宿主页写 vec（多写 3 倍），且报不出换出页，所以不用
+static inline int snap_plat_residency(uint64_t addr, uint64_t len, char *vec) {
+    long pg = sysconf(_SC_PAGESIZE);
+    if (pg <= 0 || pg > (long)SNAP_PLAT_UNIT || SNAP_PLAT_UNIT % (unsigned long)pg) { errno = EINVAL; return -1; }
+    int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    uint64_t k = SNAP_PLAT_UNIT / (uint64_t)pg, units = len / SNAP_PLAT_UNIT, e[512], per = 512 / k;   // 每次 pread 取 per 个单位的页表项
+    for (uint64_t u = 0; u < units; u += per) {
+        uint64_t m = units - u < per ? units - u : per;
+        off_t at = (off_t)((addr + u * SNAP_PLAT_UNIT) / (uint64_t)pg * 8);
+        ssize_t got = pread(fd, e, m * k * 8, at);
+        if (got != (ssize_t)(m * k * 8)) { int er = got < 0 ? errno : EIO; close(fd); errno = er; return -1; }
+        for (uint64_t i = 0; i < m; i++) {
+            char f = 0;
+            for (uint64_t j = 0; j < k; j++) f |= (char)(((e[i * k + j] >> 63) & 1 ? SNAP_RES_INCORE : 0) | ((e[i * k + j] >> 62) & 1 ? SNAP_RES_PAGED_OUT : 0));
+            vec[u + i] = f;
+        }
+    }
+    close(fd);
+    return 0;
+}
+
+// 后备对象号：设备号 major（12 位）放 52–63 位、minor（20 位）放 32–51 位，再异或 inode；inode 为 0（匿名）→ 0。inode < 2^32 时不同文件不撞号
+static inline uint64_t snap_plat_obj_code(unsigned maj, unsigned min, uint64_t ino) {
+    return ino ? ((uint64_t)maj << 52 ^ (uint64_t)min << 32 ^ ino) : 0;
+}
+// 第一个 hi > addr 的映射区；0 找到、-1 没有（errno = ENOENT）。跳过 2^48 以上的段（x86 的 [vsyscall]）
+// ponytail: 每次调用整份重读 /proc/self/maps，开销是 O(调用次数 × 映射数)；阶段 3 量冻结耗时，超了就改成一次扫描只读一遍
+static inline int snap_plat_maps_find(uint64_t addr, uint64_t *lo, uint64_t *hi, uint32_t *prot, uint64_t *obj, uint64_t *off) {
+    FILE *f = fopen("/proc/self/maps", "re");
+    if (!f) return -1;
+    char *line = NULL, perm[5]; size_t cap = 0; int rc = -1;
+    while (getline(&line, &cap, f) > 0) {
+        unsigned long long l, h, o, ino; unsigned maj, min;
+        if (sscanf(line, "%llx-%llx %4s %llx %x:%x %llu", &l, &h, perm, &o, &maj, &min, &ino) != 7 || h <= addr || l >= (1ull << 48)) continue;
+        *lo = l; *hi = h; *off = o; *obj = snap_plat_obj_code(maj, min, ino);
+        *prot = (perm[0] == 'r' ? 1u : 0u) | (perm[1] == 'w' ? 2u : 0u) | (perm[2] == 'x' ? 4u : 0u);
+        rc = 0; break;
+    }
+    free(line); fclose(f);
+    if (rc) errno = ENOENT;
+    return rc;
+}
+// maxprot：Linux 没有「最大权限」，可执行段取当前权限（R|X 段因此算代码页，见 imgpack.h s2a_prot_is_code），其余取 R|W
+static inline int snap_plat_region_next(uint64_t addr, snap_region *r) {
+    uint64_t obj, off;
+    if (snap_plat_maps_find(addr, &r->lo, &r->hi, &r->prot, &obj, &off)) return -1;
+    r->maxprot = (r->prot & 4) ? r->prot : (1 | 2);
+    return 0;
+}
+static inline int snap_plat_region_obj(uint64_t addr, snap_region_obj *r) { return snap_plat_maps_find(addr, &r->lo, &r->hi, &r->prot, &r->obj, &r->off); }
+static inline uint64_t snap_plat_fd_obj(int fd) {
+    struct stat st;
+    return fstat(fd, &st) ? 0 : snap_plat_obj_code(major(st.st_dev), minor(st.st_dev), (uint64_t)st.st_ino);
+}
+
+// [addr, addr + n) 的只读别名：mremap 旧长 0 把同一份共享页再映射一处，再改成只读；原段权限不变。
+//   私有映射内核回 EINVAL（并在 dmesg 记一行），这里回 NULL
+static inline const uint8_t *snap_plat_alias_ro(uint64_t addr, uint64_t n) {
+    void *p = mremap((void *)(uintptr_t)addr, 0, (size_t)n, MREMAP_MAYMOVE);
+    if (p == MAP_FAILED) return NULL;
+    if (mprotect(p, (size_t)n, PROT_READ)) { int er = errno; munmap(p, (size_t)n); errno = er; return NULL; }
+    return p;
+}
+static inline void snap_plat_alias_free(const uint8_t *p, uint64_t n) { munmap((void *)(uintptr_t)p, (size_t)n); }
+// 1 = 读到一字节（换出的页顺带换回）、0 = 读不到（未映射 / 不可读）；process_vm_readv 读不到回 EFAULT，不触发 SIGSEGV
+static inline int snap_plat_probe_read(uint64_t addr) {
+    char b; struct iovec l = { &b, 1 }, r = { (void *)(uintptr_t)addr, 1 };
+    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == 1;
+}
+// ---- 以下 Task 3 实现，先回失败 ----
 static inline int snap_plat_nocache(int fd, int on) { (void)fd; (void)on; errno = ENOSYS; return -1; }
 static inline int snap_plat_file_extent(int fd, off_t off, off_t max, off_t *len) { (void)fd; (void)off; (void)max; (void)len; errno = ENOSYS; return -1; }
 static inline int snap_plat_clone_tree(const char *src, const char *dst) { (void)src; (void)dst; errno = ENOSYS; return -1; }

@@ -2,12 +2,14 @@
 // Copyright 2026 S2Arm contributors
 // 即时存档平台接缝（runtime/src/snap_plat.h）Linux 段主机单测：argv[1] 选例，通过回 0，失败写原因到 stderr 回 1。
 #include "snap_plat.h"
+#include "imgpack.h"
 #include <errno.h>
 #include <limits.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #define FAIL(...) do { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); return 1; } while (0)
 
@@ -71,10 +73,111 @@ static int t_footprint(void) {
     return 0;
 }
 
+#define U ((size_t)SNAP_PLAT_UNIT)
+// 映射 units 个 16 KiB 单位、起址按 16 KiB 对齐：先占 units + 1 个单位，剪掉对齐余量（尾部总留一段空，不与后面的映射合并），再 MAP_FIXED 盖上
+static uint8_t *map16(size_t units, int prot, int flags, int fd, off_t off) {
+    size_t n = units * U;
+    uint8_t *r = mmap(NULL, n + U, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (r == MAP_FAILED) return NULL;
+    uint8_t *p = (uint8_t *)(((uintptr_t)r + U - 1) & ~(uintptr_t)(U - 1));
+    if (p > r) munmap(r, (size_t)(p - r));
+    munmap(p + n, (size_t)(r + n + U - (p + n)));
+    return mmap(p, n, prot, flags | MAP_FIXED, fd, off) == MAP_FAILED ? NULL : p;
+}
+static uint8_t *anon16(size_t units, int prot) { return map16(units, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); }
+
+static int t_res_unit(void) {
+    uint8_t *p = anon16(4, PROT_READ | PROT_WRITE); char vec[4 + 16];
+    if (!p) FAIL("res-unit：mmap 失败 errno=%d", errno);
+    p[U + 3 * 4096] = 1; p[3 * U] = 1;
+    memset(vec, 0, 4); memset(vec + 4, 0xA5, 16);
+    if (snap_plat_residency((uint64_t)(uintptr_t)p, 4 * U, vec) != 0) FAIL("res-unit：返回非 0 errno=%d", errno);
+    if (!(vec[1] & SNAP_RES_INCORE) || !(vec[3] & SNAP_RES_INCORE)) FAIL("res-unit：vec[1]=%d vec[3]=%d，期望含 INCORE", vec[1], vec[3]);
+    if (vec[0] || vec[2]) FAIL("res-unit：vec[0]=%d vec[2]=%d，期望 0", vec[0], vec[2]);
+    for (int i = 4; i < 20; i++) if ((uint8_t)vec[i] != 0xA5) FAIL("res-unit：vec[%d]=%#x 被写，只该写 4 字节", i, (uint8_t)vec[i]);
+    return 0;
+}
+
+static int t_res_swap(void) {
+    FILE *f = fopen("/proc/swaps", "r"); char line[256]; int lines = 0;
+    if (f) { while (fgets(line, sizeof line, f)) lines++; fclose(f); }
+    uint8_t *p = anon16(1, PROT_READ | PROT_WRITE); char vec[1] = {0};
+    if (!p) FAIL("res-swap：mmap 失败 errno=%d", errno);
+    memset(p, 0x11, U);
+    if (lines <= 1 || (madvise(p, U, MADV_PAGEOUT) != 0 && errno == EINVAL)) { fprintf(stderr, "未测：主机无交换或内核不支持 MADV_PAGEOUT\n"); return 77; }
+    for (uint64_t t0 = snap_plat_now_ns(); ; usleep(10000)) {
+        if (snap_plat_residency((uint64_t)(uintptr_t)p, U, vec) != 0) FAIL("res-swap：返回非 0 errno=%d", errno);
+        if (!(vec[0] & SNAP_RES_INCORE)) break;
+        if (snap_plat_now_ns() - t0 > 2000000000ull) FAIL("res-swap：2 秒后仍驻留 vec[0]=%d", vec[0]);
+    }
+    if (!(vec[0] & SNAP_RES_PAGED_OUT)) FAIL("res-swap：vec[0]=%d，期望含 PAGED_OUT", vec[0]);
+    return 0;
+}
+
+static int t_region(void) {
+    uint8_t *p = anon16(3, PROT_READ | PROT_WRITE); snap_region r; uint64_t a = (uint64_t)(uintptr_t)p;
+    if (!p) FAIL("region：mmap 失败 errno=%d", errno);
+    mprotect(p, U, PROT_READ); mprotect(p + 2 * U, U, PROT_NONE);
+    static const uint32_t want[3] = {1, 3, 0};
+    for (int i = 0; i < 3; i++) {
+        if (snap_plat_region_next(a, &r) != 0) FAIL("region：第 %d 段没查到 errno=%d", i, errno);
+        if (r.lo != (uint64_t)(uintptr_t)p + i * U || r.hi != r.lo + U) FAIL("region：第 %d 段 [%#llx, %#llx)，期望 [%#llx, +%#zx)", i, (unsigned long long)r.lo, (unsigned long long)r.hi, (unsigned long long)(uintptr_t)(p + i * U), U);
+        if (r.prot != want[i] || !(r.maxprot & 1)) FAIL("region：第 %d 段 prot=%u maxprot=%u，期望 prot=%u、maxprot 含读", i, r.prot, r.maxprot, want[i]);
+        a = r.hi;
+    }
+    if (snap_plat_region_next(a, &r) == 0 && r.lo < a) FAIL("region：从 %#llx 查到 [%#llx, %#llx)，落在前三段里", (unsigned long long)a, (unsigned long long)r.lo, (unsigned long long)r.hi);
+    uint8_t *x = anon16(1, PROT_READ | PROT_EXEC);
+    if (!x) FAIL("region：mmap R|X 失败 errno=%d", errno);
+    if (snap_plat_region_next((uint64_t)(uintptr_t)x, &r) != 0 || r.lo > (uint64_t)(uintptr_t)x) FAIL("region：R|X 段没查到 errno=%d", errno);
+    if (!s2a_prot_is_code((int)r.prot, (int)r.maxprot)) FAIL("region：R|X 段 prot=%u maxprot=%u 不算代码页", r.prot, r.maxprot);
+    return 0;
+}
+
+static int t_obj(void) {
+    int fd = memfd_create("snap-obj", 0); snap_region_obj r;
+    if (fd < 0 || ftruncate(fd, 8 * U)) FAIL("obj：memfd 失败 errno=%d", errno);
+    uint8_t *A = map16(4, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0), *B = map16(4, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 4 * U), *C = anon16(1, PROT_READ | PROT_WRITE);
+    if (!A || !B || !C) FAIL("obj：mmap 失败 errno=%d", errno);
+    uint64_t o = snap_plat_fd_obj(fd);
+    if (!o) FAIL("obj：fd_obj 为 0");
+    if (snap_plat_region_obj((uint64_t)(uintptr_t)(A + U), &r) != 0) FAIL("obj：A 没查到 errno=%d", errno);
+    if (r.obj != o || r.off != 0 || r.lo != (uint64_t)(uintptr_t)A) FAIL("obj：A obj=%#llx off=%#llx lo=%#llx，期望 obj=%#llx off=0 lo=%p", (unsigned long long)r.obj, (unsigned long long)r.off, (unsigned long long)r.lo, (unsigned long long)o, (void *)A);
+    if (snap_plat_region_obj((uint64_t)(uintptr_t)B, &r) != 0) FAIL("obj：B 没查到 errno=%d", errno);
+    if (r.obj != o || r.off != 4 * U) FAIL("obj：B obj=%#llx off=%#llx，期望 obj=%#llx off=%#zx", (unsigned long long)r.obj, (unsigned long long)r.off, (unsigned long long)o, 4 * U);
+    if (snap_plat_region_obj((uint64_t)(uintptr_t)C, &r) != 0) FAIL("obj：匿名段没查到 errno=%d", errno);
+    if (r.obj != 0) FAIL("obj：匿名段 obj=%#llx，期望 0", (unsigned long long)r.obj);
+    return 0;
+}
+
+static int t_alias(void) {
+    int fd = memfd_create("snap-alias", 0); snap_region r; uint64_t a;
+    if (fd < 0 || ftruncate(fd, U)) FAIL("alias：memfd 失败 errno=%d", errno);
+    uint8_t *p = map16(1, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0), *q = anon16(1, PROT_READ | PROT_WRITE);
+    if (!p || !q) FAIL("alias：mmap 失败 errno=%d", errno);
+    a = (uint64_t)(uintptr_t)p; memset(p, 0x5A, U); mprotect(p, U, PROT_NONE);
+    const uint8_t *v = snap_plat_alias_ro(a, U);
+    if (!v) FAIL("alias：共享映射建别名失败 errno=%d", errno);
+    if (v[100] != 0x5A) FAIL("alias：别名 [100]=%#x，期望 0x5a", v[100]);
+    if (snap_plat_region_next(a, &r) != 0 || r.lo != a || r.prot != 0) FAIL("alias：建别名后原段 lo=%#llx prot=%u，期望 lo=%#llx prot=0", (unsigned long long)r.lo, r.prot, (unsigned long long)a);
+    snap_plat_alias_free(v, U);
+    if (snap_plat_region_next(a, &r) != 0 || r.lo != a || r.prot != 0) FAIL("alias：释放别名后原段 lo=%#llx prot=%u，期望 lo=%#llx prot=0", (unsigned long long)r.lo, r.prot, (unsigned long long)a);
+    if (snap_plat_alias_ro((uint64_t)(uintptr_t)q, U)) FAIL("alias：私有匿名映射建出了别名，期望 NULL");
+    return 0;
+}
+
+static int t_probe(void) {
+    uint8_t *n = anon16(1, PROT_NONE), *r = anon16(1, PROT_READ);
+    if (!n || !r) FAIL("probe：mmap 失败 errno=%d", errno);
+    if (snap_plat_probe_read((uint64_t)(uintptr_t)n) != 0) FAIL("probe：不可读单位回了非 0");
+    if (snap_plat_probe_read((uint64_t)(uintptr_t)r) != 1) FAIL("probe：可读单位没回 1");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; int (*fn)(void); } cases[] = {
         {"apply", t_apply}, {"apply-nothread", t_apply_nothread}, {"cond", t_cond},
         {"exe", t_exe}, {"free", t_free}, {"footprint", t_footprint},
+        {"res-unit", t_res_unit}, {"res-swap", t_res_swap}, {"region", t_region}, {"obj", t_obj}, {"alias", t_alias}, {"probe", t_probe},
     };
     if (argc < 2) FAIL("用法：%s <例>", argv[0]);
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) if (!strcmp(argv[1], cases[i].name)) return cases[i].fn();
