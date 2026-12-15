@@ -1,0 +1,155 @@
+// 即时存档地址固定：安卓窗口构造期（vawin_android.inc vawin_reserve）按开关 / 快照清单定落点。
+//   环境变量由 run_snap_pin.py 每个用例起新进程时设；用例名由 argv[1] 选，失败 return 1 并往 stderr 打一行原因。构造期日志（LOG）也写 stderr。
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#ifdef S2A_TEST_MUTANT   // 负对照：run_snap_pin.py 把 .inc 里的 s2a_android_reserve_at( 换成这个会覆盖已有映射的占法
+static int mutant_fixed_at(uint64_t at, size_t size, void **out) {
+    void *p = mmap((void *)(uintptr_t)at, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+    *out = p == MAP_FAILED ? NULL : p;
+    return p == MAP_FAILED ? errno : 0;
+}
+#endif
+#ifndef S2A_TEST_VAWIN_INC
+#define S2A_TEST_VAWIN_INC "../../native/runtime/platform/vawin_android.inc"
+#endif
+#include S2A_TEST_VAWIN_INC
+#include "memory.h"
+
+#define GIB (1ull << 30)
+#define MIB (1ull << 20)
+#define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); return 1; } } while (0)
+
+// 平台替身：与生产 plat_android.c 相同，转到 s2a_android_reserve。
+size_t plat_page_size(void) { return (size_t)sysconf(_SC_PAGESIZE); }
+int plat_vm_reserve(size_t size, size_t alignment, uint64_t limit, void **out) {
+    if (!out) return EINVAL;
+    void *p = NULL;
+    int e = s2a_android_reserve(size, alignment, limit, &p);
+    if (!e) *out = p;
+    return e;
+}
+
+// S2A_TEST_BUSY=<十六进制地址>：早于窗口构造（101）在那里放一页可写映射、写满 0x5a，模拟别人先占着。
+static uint8_t *g_busy;
+#pragma GCC diagnostic ignored "-Wpragmas"
+#pragma GCC diagnostic ignored "-Wprio-ctor-dtor"   // 100 是保留段的最后一档：只为排在窗口构造 101 之前，本测试进程里没有别的 100
+__attribute__((constructor(100))) static void busy_page(void) {
+    const char *v = getenv("S2A_TEST_BUSY");
+    if (!v) return;
+    uint64_t at = strtoull(v, NULL, 16);
+    void *p = mmap((void *)(uintptr_t)at, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (p != (void *)(uintptr_t)at) { fprintf(stderr, "FAIL 占位页 %#llx 放不下\n", (unsigned long long)at); _exit(3); }
+    memset(p, 0x5a, 4096);
+    g_busy = p;
+}
+static int busy_intact(void) {
+    if (!g_busy) return 0;
+    for (int i = 0; i < 4096; i++) if (g_busy[i] != 0x5a) return 0;
+    return 1;
+}
+static int mapped(uint64_t a) { unsigned char v; return !mincore((void *)(uintptr_t)a, plat_page_size(), &v); }
+
+static uint64_t win_base(void) { uint64_t b, s; s2a_window_get(&b, &s); return b; }
+static uint64_t win_size(void) { uint64_t b, s; s2a_window_get(&b, &s); return s; }
+static void print_layout(void) {
+    uint64_t cb, cu, vu; s2a_snap_arena_get(&cb, &cu, &vu);
+    printf("win=%#llx ca=%#llx\n", (unsigned long long)win_base(), (unsigned long long)cb);
+}
+
+static int t_off(void) {   // 开关关（含 true / on / 01 / 0）：不占区
+    CHECK(s2a_window_ok());
+    CHECK(s2a_snap_arena_len() == 0);
+    CHECK(s2a_cmd_arena_map(1) == NULL);
+    CHECK(s2a_vp_arena_map(1) == NULL);
+    return 0;
+}
+
+static int t_pin(void) {
+    CHECK(s2a_window_ok());
+    uint64_t b = win_base();
+    CHECK(b == 0x1000000000ull);
+    CHECK(win_size() == S2A_WIN_SIZE);
+    CHECK(s2a_snap_arena_len() == 65 * GIB);
+    uint8_t *c = s2a_cmd_arena_map(100);
+    CHECK((uint64_t)(uintptr_t)c == b + S2A_WIN_SIZE);
+    memset(c, 0xa5, 100);
+    CHECK(c[99] == 0xa5);
+    CHECK((uint64_t)(uintptr_t)s2a_vp_arena_map(MIB) == b + S2A_WIN_SIZE + GIB);
+    print_layout();
+    return 0;
+}
+
+static int t_pin_busy(void) {
+    CHECK(s2a_window_ok());
+    CHECK(win_base() == 0x2000000000ull);
+    CHECK(s2a_snap_arena_len() == 65 * GIB);
+    CHECK(busy_intact());
+    return 0;
+}
+
+static int t_trim_keeps_arena(void) {
+    CHECK(s2a_window_ok());
+    uint64_t b = win_base(), ca = b + S2A_WIN_SIZE, pg = plat_page_size();
+    s2a_window_trim(S2A_WIN_SIZE - GIB);
+    CHECK(win_size() == S2A_WIN_SIZE - GIB);
+    CHECK(!mapped(b + S2A_WIN_SIZE - GIB));   // 窗口尾部确实还了
+    CHECK(!mapped(ca - pg));
+    CHECK(mapped(ca));                         // 紧接其后的区仍是本进程的保留
+    CHECK(mapped(ca + 65 * GIB - pg));
+    uint8_t *c = s2a_cmd_arena_map(1);
+    CHECK((uint64_t)(uintptr_t)c == ca);
+    c[0] = 0x11;
+    CHECK(c[0] == 0x11);
+    return 0;
+}
+
+static uint64_t man_ca(void) { return 0x2000000000ull + S2A_WIN_SIZE; }
+
+static int t_restore(void) {
+    CHECK(s2a_window_ok());
+    CHECK(win_base() == 0x2000000000ull);
+    CHECK(win_size() == S2A_WIN_SIZE);   // 不是清单里收尾后的 0x1000000000
+    CHECK(s2a_snap_arena_len() == 2 * GIB);
+    CHECK((uint64_t)(uintptr_t)s2a_cmd_arena_map(1) == man_ca());
+    return 0;
+}
+
+static int t_restore_busy(void) {
+    CHECK(s2a_window_ok());
+    CHECK(win_base() != 0x2000000000ull);
+    CHECK(busy_intact());
+    return 0;
+}
+
+static int t_restore_ca_busy(void) {
+    CHECK(s2a_window_ok());
+    CHECK(win_base() == 0x2000000000ull);
+    CHECK(s2a_snap_arena_len() == 0);
+    CHECK(busy_intact());
+    return 0;
+}
+
+static int t_restore_noman(void) {
+    CHECK(s2a_window_ok());
+    CHECK(s2a_snap_arena_len() == 0);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    static const struct { const char *name; int (*fn)(void); } cases[] = {
+        {"off", t_off}, {"pin", t_pin}, {"pin-busy", t_pin_busy}, {"trim-keeps-arena", t_trim_keeps_arena},
+        {"restore", t_restore}, {"restore-busy", t_restore_busy}, {"restore-ca-busy", t_restore_ca_busy},
+        {"restore-noman", t_restore_noman},
+    };
+    if (argc != 2) { fprintf(stderr, "用法: %s <用例>\n", argv[0]); return 2; }
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++)
+        if (!strcmp(argv[1], cases[i].name)) return cases[i].fn();
+    fprintf(stderr, "未知用例 %s\n", argv[1]);
+    return 2;
+}

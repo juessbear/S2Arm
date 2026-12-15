@@ -1,15 +1,89 @@
 // vawin.c 的 Android 平台实现；保留同一 guest 窗口接口，不伪装 Mach 地址表。
+// 即时存档地址（debug.s2a.snap，缺省关；snap_win_reserve）：开快照的局把窗口与其后的命令记录区、虚拟池区连成一块占在确定基址；
+//   恢复局（S2A_SNAP_RESTORE）在构造期按快照清单原址占窗口与命令记录区。恢复局占窗口的长度取 S2A_WIN_SIZE 而不是清单里的长度：
+//   清单记的是收尾（s2a_window_trim）之后的长度，自检（selfcheck_android.inc）要求整 72 GiB，布局之后同样会收尾。
 #include "native.h"
 #include "platform/plat.h"
+#include "memory.h"   // s2a_android_reserve_at / s2a_android_reserve_ladder
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <unistd.h>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 static int g_ok;
 static uint64_t g_base, g_size, g_res;
+static uint64_t g_ca_base, g_va_cap; static int g_ca_cut;   // 命令记录区基址 / 虚拟池区长 / 切不切（cmd_arena_cut.inc 的包含方约定）
+#include "cmd_arena_cut.inc"
+#define SNAP_VP_ARENA (64ull << 30)   // 同 Mac vawin.c 的 VP_ARENA
+// 快照清单读取的弱缺省（没有清单）：与 vawin.c 苹果段同形；链上 snapshot.c 后由它的强定义接管（格式：「窗口」十六进制 基址+长度，「命令记录区」十进制 基址\t长度）
+__attribute__((weak)) int s2a_snap_manifest_win(uint64_t *base, uint64_t *size) { (void)base; (void)size; return -1; }
+__attribute__((weak)) int s2a_snap_manifest_u64(const char *key, uint64_t *a, uint64_t *b) { (void)key; (void)a; (void)b; return -1; }
+
+// 开关 debug.s2a.snap：只认 1（true / on / 01 按关）。宿主单测读环境变量 S2A_TEST_SNAP_PROP；鸿蒙没有系统属性接口，恒关（只看恢复局）。
+static int snap_pin_prop(void) {
+#if defined(__ANDROID__)
+    char v[PROP_VALUE_MAX];
+    return __system_property_get("debug.s2a.snap", v) > 0 && v[0] == '1' && !v[1];
+#elif defined(S2A_UNIT_TEST)
+    const char *v = getenv("S2A_TEST_SNAP_PROP");
+    return v && v[0] == '1' && !v[1];
+#else
+    return 0;
+#endif
+}
+
+// 即时存档地址：回窗口基址（已占 S2A_WIN_SIZE）；回 0 = 窗口照原来的占法占（vawin_reserve）。开关关且不是恢复局时什么都不做、不打行。
+static uint64_t snap_win_reserve(void) {
+    int restoring = s2a_snap_restoring();
+    if (!restoring && !snap_pin_prop()) return 0;
+    void *p = NULL;
+    int error;
+    if (restoring) {
+        // 恢复局：窗口按清单「窗口」基址占；占不到退回原来的占法，恢复由清单核对拒绝。命令记录区只按清单占。
+        uint64_t b = 0, n = 0, at = 0, len = 0;
+        if (s2a_snap_manifest_win(&b, &n)) { LOG("【红】即时存档恢复：快照清单里读不出窗口，按普通局占"); b = 0; }
+        else if ((b & ((1ull << 30) - 1)) || b > (1ull << 39) - S2A_WIN_SIZE) {
+            LOG("【红】即时存档恢复：窗口占不到快照时的地址 %#llx（%s），按普通局占，恢复会被清单核对拒绝", (unsigned long long)b, "不在 39 位 / 没按 1 GB 对齐");
+            b = 0;
+        } else if ((error = s2a_android_reserve_at(b, S2A_WIN_SIZE, &p))) {
+            LOG("【红】即时存档恢复：窗口占不到快照时的地址 %#llx（%s），按普通局占，恢复会被清单核对拒绝", (unsigned long long)b, strerror(error));
+            b = 0;
+        } else LOG("即时存档恢复：窗口按快照原址占 %#llx +%llu MB", (unsigned long long)b, (unsigned long long)(S2A_WIN_SIZE >> 20));
+        if (!s2a_snap_manifest_u64("命令记录区", &at, &len) && at && len > CMD_ARENA) {
+            if ((error = s2a_android_reserve_at(at, len, &p)))
+                LOG("【红】即时存档恢复：命令记录区占不到快照时的地址 %#llx +%llu MB（%s）", (unsigned long long)at, (unsigned long long)(len >> 20), strerror(error));
+            else {
+                g_ca_base = at; g_ca_cut = 1; g_va_cap = len - CMD_ARENA;
+                LOG("即时存档恢复：命令记录区按快照占在 %#llx +%llu MB（其后虚拟池区 +%llu GB）", (unsigned long long)at, (unsigned long long)(CMD_ARENA >> 20), (unsigned long long)(g_va_cap >> 30));
+            }
+        }
+        return b;
+    }
+    // 开快照的普通局：窗口 + 命令记录区 + 虚拟池区连成一块，逐档原址试确定基址 (2^39 / 8) * i；都占不到退回任意放。
+    const uint64_t blk = S2A_WIN_SIZE + CMD_ARENA + SNAP_VP_ARENA;
+    unsigned rung = 0;
+    int laddered = !s2a_android_reserve_ladder(blk, 1ull << 30, 1ull << 39, &p, &rung);
+    if (!laddered && plat_vm_reserve(blk, 1ull << 30, 1ull << 39, &p)) {
+        LOG("【黄】即时存档地址：放不下窗口加命令记录区，这一局不占命令记录区");
+        return 0;
+    }
+    uint64_t b = (uint64_t)(uintptr_t)p;
+    if (!b || (b & ((1ull << 30) - 1)) || b > (1ull << 39) - blk)
+        die("Android 即时存档地址：窗口加命令记录区不符合 39 位 / 1 GB 对齐契约");
+    if (laddered)
+        LOG("即时存档地址：确定基址第 %u 档 窗口 %#llx 命令记录区 %#llx +%llu MB", rung, (unsigned long long)b,
+            (unsigned long long)(b + S2A_WIN_SIZE), (unsigned long long)(CMD_ARENA >> 20));
+    else
+        LOG("【黄】即时存档地址：确定基址各档都占不到，退回任意放 窗口 %#llx 命令记录区 %#llx", (unsigned long long)b, (unsigned long long)(b + S2A_WIN_SIZE));
+    g_ca_base = b + S2A_WIN_SIZE; g_ca_cut = 1; g_va_cap = SNAP_VP_ARENA;
+    return b;
+}
 
 int s2a_window_ok(void) { return g_ok; }
 void s2a_window_get(uint64_t *base, uint64_t *size) { *base = g_base; *size = g_size; }
@@ -72,8 +146,8 @@ __attribute__((constructor(101))) static void vawin_reserve(void) {
         LOG("Android 地址窗口：诊断禁用持有，不能启动游戏");
         return;
     }
-    void *base = NULL;
-    int error = plat_vm_reserve(S2A_WIN_SIZE, 1ull << 30, 1ull << 39, &base);
+    void *base = (void *)(uintptr_t)snap_win_reserve();   // 即时存档地址；开关关且不是恢复局时回 0、不打行，下面照原来占
+    int error = base ? 0 : plat_vm_reserve(S2A_WIN_SIZE, 1ull << 30, 1ull << 39, &base);
     if (error) {
         LOG("【红】Android 地址窗口：72 GiB 保留失败 errno=%d，不回退", error);
         return;
@@ -226,7 +300,12 @@ void s2a_oom_dump(const char *when) { s2a_window_probe(when); s2a_vm_low(when); 
 static pthread_once_t g_watch_once = PTHREAD_ONCE_INIT;
 static void *va_watch(void *arg) {
     (void)arg;
-    for (;;) { sleep(30); s2a_vm_low("Android 心跳"); }
+    for (;;) {
+        sleep(30); s2a_vm_low("Android 心跳");
+        uint64_t cb, cu, vu;
+        s2a_snap_arena_get(&cb, &cu, &vu);
+        if (cb) LOG("即时存档地址：命令记录区已切 %llu MB、虚拟池区已切 %llu MB", (unsigned long long)(cu >> 20), (unsigned long long)(vu >> 20));
+    }
     return NULL;
 }
 static void start_watch(void) {

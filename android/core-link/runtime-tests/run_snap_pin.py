@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""即时存档地址固定：memory.c 里只占地址的两个原语（reserve_at / reserve_ladder）。只链 memory.c，Linux 直接跑。"""
-import argparse, json, pathlib, re, subprocess
+"""即时存档地址固定：memory.c 里只占地址的两个原语（reserve_at / reserve_ladder）、命令记录区切块，以及安卓窗口构造期按开关 / 快照清单定落点（vawin_android.inc）。Linux 直接跑。"""
+import argparse, json, os, pathlib, re, subprocess
 p = argparse.ArgumentParser(); p.add_argument('--out', type=pathlib.Path, required=True); p.add_argument('--cc', default='cc'); a = p.parse_args()
 root = pathlib.Path(__file__).resolve().parents[3]; out = a.out.resolve(); out.mkdir(parents=True, exist_ok=True)
 test = pathlib.Path(__file__).with_name('snap_pin_test.c'); memory = root / 'android/native/memory.c'
 flags = [a.cc, '-std=gnu11', '-D_GNU_SOURCE', '-Wall', '-Wextra', '-Werror', '-pthread']
-for d in ['runtime/include', 'runtime/src', 'android/native', 'android/native/runtime']: flags += ['-I', str(root / d)]
+for d in ['.', 'runtime/include', 'runtime/src', 'android/native', 'android/native/runtime']: flags += ['-I', str(root / d)]
 
 def build(name, mem=memory, extra=()):
     exe = out / name
@@ -44,6 +44,44 @@ moved = vawin.count('#include "cmd_arena_cut.inc"') == 1 and 'void *s2a_cmd_aren
 results.append(dict(case='arena-moved', passed=moved, returncode=0, stdout='', stderr=''))
 print('arena-moved', 'PASS' if moved else 'FAIL')
 
+# 安卓窗口构造期（vawin_android.inc）：每个用例起新进程，环境变量决定开关 / 恢复 / 清单 / 占位页。
+win_test = pathlib.Path(__file__).with_name('snap_pin_win_test.c'); man_stub = pathlib.Path(__file__).with_name('snap_pin_man_stub.c')
+def build_win(name, extra=()):
+    exe = out / name
+    subprocess.run(flags + ['-DS2A_UNIT_TEST'] + list(extra) + [str(win_test), str(man_stub), str(memory), str(root / 'runtime/src/snapsw.c'), '-o', str(exe)], check=True)
+    return exe
+def run_env(exe, case, env):
+    e = {k: v for k, v in os.environ.items() if not k.startswith('S2A_')}; e.update(env)
+    return subprocess.run([str(exe), case], capture_output=True, text=True, timeout=30, env=e)
+WIN = 72 << 30; GIB = 1 << 30
+restore = {'S2A_SNAP_RESTORE': 'x', 'S2A_TEST_MAN_WIN': '0x2000000000+0x1000000000', 'S2A_TEST_MAN_CA': f'{0x2000000000 + WIN}\t{2 * GIB}'}
+win = build_win('snap-pin-win')
+def win_case(label, case, env, need=None):
+    r = run_env(win, case, env)
+    ok = r.returncode == 0 and (need is None or need in r.stderr) and (need is not None or '即时存档' not in r.stderr)
+    record(label, r, ok)
+    return r
+win_case('off', 'off', {})
+for v in ['true', 'on', '01', '0']: win_case(f'prop-not-1/{v}', 'off', {'S2A_TEST_SNAP_PROP': v})
+win_case('pin', 'pin', {'S2A_TEST_SNAP_PROP': '1'}, '确定基址第 1 档')
+win_case('pin-busy', 'pin-busy', {'S2A_TEST_SNAP_PROP': '1', 'S2A_TEST_BUSY': '0x1000000000'}, '第 2 档')
+win_case('trim-keeps-arena', 'trim-keeps-arena', {'S2A_TEST_SNAP_PROP': '1'}, '确定基址第 1 档')
+win_case('restore', 'restore', restore, '窗口按快照原址占')
+win_case('restore-busy', 'restore-busy', {**restore, 'S2A_TEST_BUSY': '0x2400000000'}, '窗口占不到快照时的地址')
+win_case('restore-ca-busy', 'restore-ca-busy', {**restore, 'S2A_TEST_BUSY': f'{0x2000000000 + WIN + (1 << 20):#x}'}, '命令记录区占不到快照时的地址')
+win_case('restore-noman', 'restore-noman', {'S2A_SNAP_RESTORE': 'x'}, '快照清单里读不出窗口')
+# pin-twice：起两次 pin，窗口基址与区基址都必须一样（跨进程确定）。
+lays = []
+for _ in range(2):
+    r = run_env(win, 'pin', {'S2A_TEST_SNAP_PROP': '1'}); m = re.search(r'win=(0x[0-9a-f]+) ca=(0x[0-9a-f]+)', r.stdout)
+    lays.append(m.groups() if m and r.returncode == 0 else None)
+record('pin-twice', r, lays[0] is not None and lays[0] == lays[1])
+# ohos-syntax：鸿蒙也编 vawin_android.inc（runtime/src/vawin.c），没有系统属性接口；不加 S2A_UNIT_TEST 必须编过。
+ohos = out / 'ohos_vawin.c'
+ohos.write_text(f'#include "{root / "android/native/runtime/platform/vawin_android.inc"}"\n')
+r = subprocess.run(flags + ['-D__OHOS__', '-fsyntax-only', str(ohos)], capture_output=True, text=True)
+record('ohos-syntax', r, r.returncode == 0)
+
 # 负对照：生产 mmap 标志里 NOREPLACE 换成 MAP_FIXED（会覆盖已有映射），at-busy 必须失败。
 old = 'MAP_NORESERVE | MAP_FIXED_NOREPLACE'
 source = memory.read_text()
@@ -56,8 +94,21 @@ try:
     r = run(bad, 'at-busy')
 finally:
     print('【负对照结束】', flush=True)
+# 负对照 2：vawin_android.inc 里的原址占 s2a_android_reserve_at( 换成 MAP_FIXED 覆盖（测试文件里的 mutant_fixed_at），restore-busy 必须失败（占位页被盖掉）。
+inc = (root / 'android/native/runtime/platform/vawin_android.inc').read_text()
+if inc.count('s2a_android_reserve_at(') != 2: raise SystemExit(f"FAIL: vawin_android.inc 里 s2a_android_reserve_at( 出现 {inc.count('s2a_android_reserve_at(')} 次（应为窗口、命令记录区各 1 次），负对照无法构造")
+minc = out / 'vawin_android_fixed_overwrite.inc'
+minc.write_text(inc.replace('s2a_android_reserve_at(', 'mutant_fixed_at('))
+print('【负对照开始】', flush=True)
+try:
+    bad_win = build_win('snap-pin-win-mutant', extra=['-DS2A_TEST_MUTANT', f'-DS2A_TEST_VAWIN_INC="{minc}"'])
+    r2 = run_env(bad_win, 'restore-busy', {**restore, 'S2A_TEST_BUSY': '0x2400000000'})
+finally:
+    print('【负对照结束】', flush=True)
 (out / 'results.json').write_text(json.dumps(results, ensure_ascii=False, indent=2) + '\n')
 # 变异体只有「正常失败」才算被拒：退出码 1 且 stderr 有 CHECK 打的 FAIL；崩溃 / 超时 / 其他退出码都是红。
 if r.returncode != 1 or 'FAIL' not in r.stderr: raise SystemExit(f'FAIL: MAP_FIXED 变异体没有按预期失败（退出码 {r.returncode}，stderr: {r.stderr!r}）')
 print(f'负对照·预期：negative control: PASS (MAP_FIXED mutant rejected, exit {r.returncode})')
+if r2.returncode != 1 or 'FAIL' not in r2.stderr: raise SystemExit(f'FAIL: 窗口原址占 MAP_FIXED 变异体没有按预期失败（退出码 {r2.returncode}，stderr: {r2.stderr!r}）')
+print(f'负对照·预期：negative control: PASS (vawin MAP_FIXED mutant rejected, exit {r2.returncode})')
 if not all(x['passed'] for x in results): raise SystemExit(1)
