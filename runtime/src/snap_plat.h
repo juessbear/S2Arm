@@ -218,7 +218,7 @@ static inline int snap_plat_clone_tree(const char *src, const char *dst) {
     if (mkdir(dst, (st.st_mode & 07777) | 0700)) return -1;
     DIR *dir = opendir(src); if (!dir) return -1;
     int rc = 0, er = 0; struct dirent *e;
-    while (!rc && (e = readdir(dir))) {
+    while (!rc && (errno = 0, e = readdir(dir))) {   // readdir 出错与读完都回 NULL，靠循环后的 errno 区分
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         char s[PATH_MAX], d[PATH_MAX];
         if (snprintf(s, sizeof s, "%s/%s", src, e->d_name) >= (int)sizeof s || snprintf(d, sizeof d, "%s/%s", dst, e->d_name) >= (int)sizeof d) { rc = -1; er = ENAMETOOLONG; break; }
@@ -243,6 +243,7 @@ static inline int snap_plat_clone_tree(const char *src, const char *dst) {
             if (out >= 0 && close(out) && !rc) { rc = -1; er = errno; }
         } else { rc = -1; er = ENOTSUP; }
     }
+    if (!rc && errno) { rc = -1; er = errno; }   // readdir 出错，复制不完整
     closedir(dir);
     if (rc) errno = er;
     return rc;

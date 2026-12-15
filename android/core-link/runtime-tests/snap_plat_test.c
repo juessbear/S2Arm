@@ -231,6 +231,32 @@ static int t_extent_memfd(void) {
     return 0;
 }
 
+static int t_extent_tail(void) {
+    const off_t pg = SNAP_PLAT_UNIT; off_t len = -1;
+    int fd = memfd_create("snap_plat_tail", 0);
+    if (fd < 0) FAIL("extent-tail：memfd_create 失败 errno=%d", errno);
+    if (ftruncate(fd, 8 * pg)) FAIL("extent-tail：ftruncate 失败 errno=%d", errno);
+    uint8_t *buf = malloc((size_t)(3 * pg)); memset(buf, 0x5A, (size_t)(3 * pg));
+    if (pwrite(fd, buf, (size_t)pg, 0) != pg) FAIL("extent-tail：pwrite 失败 errno=%d", errno);
+    free(buf);
+    // 单位 0 有数据、其后到文件尾都是空洞：从单位 2 起 SEEK_DATA 回 ENXIO，应按「到 max 都是空洞」
+    int r = snap_plat_file_extent(fd, 2 * pg, 6 * pg, &len);
+    if (r != 0 || len != 6 * pg) FAIL("extent-tail：尾部空洞得到 %d / len=%lld，期望 0 / %lld", r, (long long)len, (long long)(6 * pg));
+    // 空洞长度封顶 max：从单位 1 起空洞 7 个单位，max 只给 2 个
+    r = snap_plat_file_extent(fd, pg, 2 * pg, &len);
+    if (r != 0 || len != 2 * pg) FAIL("extent-tail：空洞封顶得到 %d / len=%lld，期望 0 / %lld", r, (long long)len, (long long)(2 * pg));
+    // 数据长度封顶 max：前 3 个单位都是数据，从 0 起 max 只给 1 个
+    buf = malloc((size_t)(3 * pg)); memset(buf, 0x5A, (size_t)(3 * pg));
+    if (pwrite(fd, buf, (size_t)(3 * pg), 0) != 3 * pg) FAIL("extent-tail：pwrite 失败 errno=%d", errno);
+    free(buf);
+    r = snap_plat_file_extent(fd, 0, pg, &len);
+    if (r != 1 || len != pg) FAIL("extent-tail：数据封顶得到 %d / len=%lld，期望 1 / %lld", r, (long long)len, (long long)pg);
+    r = snap_plat_file_extent(fd, 0, 8 * pg, &len);   // 不封顶：数据到单位 3 止
+    if (r != 1 || len != 3 * pg) FAIL("extent-tail：数据段得到 %d / len=%lld，期望 1 / %lld", r, (long long)len, (long long)(3 * pg));
+    close(fd);
+    return 0;
+}
+
 static int t_nocache(void) {
     errno = 0;
     if (snap_plat_nocache(0, 1) != -1 || errno != ENOTSUP) FAIL("nocache：期望 -1 / ENOTSUP，得到 errno=%d", errno);
@@ -294,7 +320,7 @@ int main(int argc, char **argv) {
         {"apply", t_apply}, {"apply-nothread", t_apply_nothread}, {"cond", t_cond},
         {"exe", t_exe}, {"free", t_free}, {"footprint", t_footprint},
         {"res-unit", t_res_unit}, {"res-swap", t_res_swap}, {"region", t_region}, {"obj", t_obj}, {"alias", t_alias}, {"alias-span", t_alias_span}, {"probe", t_probe},
-        {"extent-memfd", t_extent_memfd}, {"nocache", t_nocache}, {"clone", t_clone}, {"lz4", t_lz4},
+        {"extent-memfd", t_extent_memfd}, {"extent-tail", t_extent_tail}, {"nocache", t_nocache}, {"clone", t_clone}, {"lz4", t_lz4},
     };
     if (argc < 2) FAIL("用法：%s <例>", argv[0]);
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) if (!strcmp(argv[1], cases[i].name)) return cases[i].fn();
