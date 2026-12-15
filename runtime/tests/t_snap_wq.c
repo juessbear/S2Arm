@@ -183,7 +183,7 @@ int main(void) {
           CK(a0 >= 0 && a1 > a0 && a2 > a1, "⑧ dump_mem：起队列 → 每批前等到上限以下 → 数据交队列并置空 的顺序不对（%ld / %ld / %ld）", a0, a1, a2);
           CK(a3 > a2 && a4 > a3 && a5 > a4 && a6 > a5, "⑧ dump_mem：全部交完 → 放开游戏 → 等写完 → 收掉队列 → 结束标记 的顺序不对（%ld / %ld / %ld / %ld / %ld）", a2, a3, a4, a5, a6);
           CK(has(b, "if (!e && !atomic_load(&g_snap_abandoned) && g_dm_read_done)"), "⑧ dump_mem：出错 / 放弃的这次也调了放开");
-          CK(has(b, "if (e) snap_wq_cancel(&wq);") && !has(b, "snap_dw_put(&dw, out[k]"), "⑧ dump_mem：出错没作废队列，或数据又直接写");
+          CK(has(b, "if (e) snap_wq_cancel(&wq);") && !has(s, "snap_dw_put(&dw, out[k]"), "⑧ dump_mem：出错没作废队列，或数据又直接写");   // 直接写的检查对全文做（压缩每段已挪进 dm_comp_one）
           long q0 = at(b, "g_dm_wq.left = snap_wq_queued(&wq);"), q1 = at(b, "int known = !snap_plat_free_bytes(fileno(f), &fb);"), q2 = at(b, "g_dm_wq.tight = !snap_thaw_space_ok(getenv(\"S2A_SNAP_THAW_LATE\"), known, g_dm_wq.free_b, g_dm_wq.left);");
           CK(q0 >= 0 && q1 > q0 && q2 > q1 && a3 > q2, "⑧ dump_mem：读完那一刻 取还要写的 → 查盘空闲 → 判空间紧 → 不紧才放开 的顺序不对（%ld / %ld / %ld / %ld）", q0, q1, q2, a3);
           free(b); }
