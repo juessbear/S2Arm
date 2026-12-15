@@ -165,6 +165,20 @@ static int t_alias(void) {
     return 0;
 }
 
+// mremap 旧长 0 按段的文件偏移取 n 字节、不看段界：超出 addr 所在段的范围必须回 NULL，不能别名成文件里的别的页
+static int t_alias_span(void) {
+    int fd = memfd_create("snap-alias-span", 0); uint8_t two = 0x22;
+    if (fd < 0 || ftruncate(fd, 2 * U) || pwrite(fd, &two, 1, (off_t)U) != 1) FAIL("alias-span：memfd 失败 errno=%d", errno);
+    uint8_t *p = map16(2, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (!p || mmap(p + U, U, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) FAIL("alias-span：mmap 失败 errno=%d", errno);
+    memset(p, 0x11, U); memset(p + U, 0x33, U);
+    if (snap_plat_alias_ro((uint64_t)(uintptr_t)p, 2 * U)) FAIL("alias-span：跨到匿名段的 [p, p+2U) 建出了别名，期望 NULL");
+    if (snap_plat_alias_ro((uint64_t)(uintptr_t)p, 4 * U)) FAIL("alias-span：超出文件尾的 [p, p+4U) 建出了别名，期望 NULL");
+    munmap(p, 2 * U);
+    if (snap_plat_alias_ro((uint64_t)(uintptr_t)p, U)) FAIL("alias-span：未映射地址建出了别名，期望 NULL");
+    return 0;
+}
+
 static int t_probe(void) {
     uint8_t *n = anon16(1, PROT_NONE), *r = anon16(1, PROT_READ);
     if (!n || !r) FAIL("probe：mmap 失败 errno=%d", errno);
@@ -177,7 +191,7 @@ int main(int argc, char **argv) {
     static const struct { const char *name; int (*fn)(void); } cases[] = {
         {"apply", t_apply}, {"apply-nothread", t_apply_nothread}, {"cond", t_cond},
         {"exe", t_exe}, {"free", t_free}, {"footprint", t_footprint},
-        {"res-unit", t_res_unit}, {"res-swap", t_res_swap}, {"region", t_region}, {"obj", t_obj}, {"alias", t_alias}, {"probe", t_probe},
+        {"res-unit", t_res_unit}, {"res-swap", t_res_swap}, {"region", t_region}, {"obj", t_obj}, {"alias", t_alias}, {"alias-span", t_alias_span}, {"probe", t_probe},
     };
     if (argc < 2) FAIL("用法：%s <例>", argv[0]);
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) if (!strcmp(argv[1], cases[i].name)) return cases[i].fn();

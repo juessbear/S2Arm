@@ -176,8 +176,12 @@ static inline uint64_t snap_plat_fd_obj(int fd) {
 }
 
 // [addr, addr + n) 的只读别名：mremap 旧长 0 把同一份共享页再映射一处，再改成只读；原段权限不变。
-//   私有映射内核回 EINVAL（并在 dmesg 记一行），这里回 NULL
+//   私有映射内核回 EINVAL（并在 dmesg 记一行），这里回 NULL。
+//   mremap 旧长 0 从段的文件偏移起取 n 字节、不查段界（主机实测：越过段尾会别名到文件里的下一页，越过文件尾读时 SIGBUS），
+//   所以先查 addr 所在段，[addr, addr + n) 不全在这一段里就回 NULL / EINVAL
 static inline const uint8_t *snap_plat_alias_ro(uint64_t addr, uint64_t n) {
+    uint64_t lo, hi, obj, off; uint32_t prot;
+    if (snap_plat_maps_find(addr, &lo, &hi, &prot, &obj, &off) || lo > addr || hi - addr < n) { errno = EINVAL; return NULL; }
     void *p = mremap((void *)(uintptr_t)addr, 0, (size_t)n, MREMAP_MAYMOVE);
     if (p == MAP_FAILED) return NULL;
     if (mprotect(p, (size_t)n, PROT_READ)) { int er = errno; munmap(p, (size_t)n); errno = er; return NULL; }
