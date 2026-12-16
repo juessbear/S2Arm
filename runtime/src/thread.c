@@ -1675,7 +1675,7 @@ static void on_preempt(int sig, siginfo_t *si, void *ctx) {
     thr_t *me = thread_current_or_null(); if (!me) return;
     ucontext_t *uc = ctx;
     // 即时存档恢复的运行中线程（snap_run_load_android 自发的 SIGURG）：在任何抢占处理之前把快照现场写进信号帧，返回后内核 sigreturn 落到快照 PC。
-    //   线程给自己发信号时走过系统调用，SVE 活跃状态已经丢掉，内核按 FPSIMD 记录恢复向量寄存器。
+    //   向量寄存器只写 FPSIMD 记录：按 arm64 sigreturn 的约定，Zn 的低 128 位（= Vn）从 fpsimd_context.vregs 恢复，游戏代码是 NEON，写这条记录就够；帧里有没有 SVE 记录随内核版本不同，这里不依赖它。
     //   snap_uc_put 回 -1（帧里没有 FPSIMD 记录）时帧没改：sigreturn 回到 pthread_kill 之后，由 snap_run_load_android 打红。
     //   看门狗选中它时置的 preempting 与这次信号合并成一次递送：清掉，看门狗照常再抢
     if (t_snap_load) {
@@ -2826,6 +2826,16 @@ void s2a_snap_thaw(void) {
 #if !defined(S2A_UNIT_TEST)
 void s2a_where(uint64_t a, char *b, size_t n); int s2a_frames_of(uint64_t fp, uint64_t *lr, int max);   // crash.c
 #endif
+#if !defined(__APPLE__)
+// 停在游戏代码里的目标线程是不是在自己的客体栈上（xstack.c sw_xstack_slot_on_guest；持 G、目标停在 pause_park 时读它的切栈槽）。
+//   只链本文件的单测没有 xstack.c：弱缺省回 0（不在客体栈上 = 不记 RUN），不当成功兜底
+int sw_xstack_slot_on_guest(uint64_t slotp); uint64_t sw_xstack_pause_key(void);
+__attribute__((weak)) int sw_xstack_slot_on_guest(uint64_t slotp) { (void)slotp; return 0; }
+__attribute__((weak)) uint64_t sw_xstack_pause_key(void) { return 0; }
+static int thr_on_guest_stack(thr_t *t) { return sw_xstack_slot_on_guest(tsd_slot(t, (pthread_key_t)sw_xstack_pause_key())); }
+// 恢复查 RUN 现场 sp（s2a_snap_threads_start）用内存账 svc_mem.c 的强定义；只链本文件的线程单测不链 svc_mem.c：弱缺省报空闲（= 不是游戏内存，恢复报红），不当成功兜底
+__attribute__((weak)) int s2a_mem_query(uint64_t addr, s2a_meminfo *out) { (void)addr; memset(out, 0, sizeof *out); return 0; }
+#endif
 int s2a_snap_freeze(int timeout_ms, int *nthr, int *nst) {
     glock(); atomic_store(&g_snap_frz, 1); atomic_store(&g_frz, 1); pthread_mutex_unlock(&G);
     uint64_t t0 = now_ns(), dl = t0 + (uint64_t)timeout_ms * 1000000;
@@ -2874,6 +2884,8 @@ int s2a_snap_freeze(int timeout_ms, int *nthr, int *nst) {
             for (thr_t *t = g_all; t; t = t->all) {
                 if (snap_state(t) || t->snap_run || atomic_load(&t->in_svc)) continue;
                 if (atomic_load(&t->paused_ack) && t->park_at == 0 && t->pmach) {   // 已停在游戏代码里：取现场。分配失败 / 信号帧缺 FPSIMD 就不记，到时限按没到齐报
+                    // 不在自己的客体栈上（宿主函数入口的线程、宿主调用里回调的游戏函数）：现场的 sp / lr 在本进程宿主栈与宿主代码里，存不下，不记 RUN、不再发信号，到时限按没到齐报
+                    if (!thr_on_guest_stack(t)) continue;
                     if (!t->snap_mc && !(t->snap_mc = calloc(1, sizeof *t->snap_mc))) continue;
                     struct snap_mach_ctx *mc = t->snap_mc;
                     if (snap_uc_get(&t->paused_context, mc->regs, mc->neon, &mc->fpsr, &mc->fpcr)) continue;
@@ -2891,10 +2903,12 @@ int s2a_snap_freeze(int timeout_ms, int *nthr, int *nst) {
                 if (k++ < 8) LOG("即时存档诊断：线程 id %llu 没到安全点（原始停法 %d、在系统调用 %d、最近 svc %#x、等待种类 %d、门帧%s切栈槽）", (unsigned long long)t->id, raw, atomic_load(&t->in_svc), t->last_svc, t->wkind,
                                  t->svc_regs ? (((const uint64_t *)t->svc_regs)[816 / 8] ? "有" : "没有") : "（无）");
 #if !defined(__APPLE__)
-                // 没停住的原因：在系统调用里（不发信号，等它回门）；停住了但没取到现场；其余是信号到时不在游戏原代码里、没停
+                // 没停住 / 不算安全点的原因：在系统调用里（不发信号，等它回门）；停在游戏代码里但不在自己的客体栈上；停住了但没取到现场；
+                //   其余 pmach=0：信号到时在补丁岛 / 宿主代码里、信号没送到（VM futex 里屏蔽着 SIGURG）、被游戏暂停停在门里（s2a_gate_stop）
                 if (k <= 8) LOG("【红】即时存档冻结：线程 id %llu 没停住：%s", (unsigned long long)t->id, atomic_load(&t->in_svc) ? "在系统调用里"
+                                : atomic_load(&t->paused_ack) && t->park_at == 0 && t->pmach && !thr_on_guest_stack(t) ? "停在游戏代码里，但处在宿主调用里（宿主栈上的游戏回调）或线程没有客体栈，现场存不下"
                                 : atomic_load(&t->paused_ack) && t->park_at == 0 && t->pmach ? "停住了但取不到现场（信号帧缺 FPSIMD 或分配失败）"
-                                : "信号到时不在游戏原代码里（补丁岛 / 宿主代码），pmach=0");
+                                : "没停在游戏原代码里（补丁岛 / 宿主代码 / 信号没送到 / 被游戏暂停停在门里），pmach=0");
 #endif
 #if defined(__APPLE__) && !defined(S2A_UNIT_TEST)   // 单测单独链本文件、不链 crash.c
                 // 停在宿主函数里的（门里调宿主、宿主那边等着）：挂一下只取 pc 与帧链（只读内存、不取锁），放开后再符号化打日志——
@@ -3284,11 +3298,14 @@ static void snap_run_load_android(thr_t *t) {
     glock();
     while (!atomic_load(&g_session_stop) && atomic_load(&g_frz)) thread_condition_wait(t, &g_pause_cv, NULL);
     int stop = atomic_load(&g_session_stop);
+    // 持 G 清 RUN 标记（冻结方持 G 读它）：放 G 之后的 android_vm_barrier / core_acquire 可能等很久，这期间新起的存档冻结若还见到 RUN，
+    //   会拿恢复时装进来的旧 snap_mc 当现场、不再发 SIGURG，线程随后装回现场在存档途中跑游戏代码，快照里的内存与寄存器对不上。
+    //   清掉后冻结方把它当没到齐、照常每 10 ms 发 SIGURG；线程装回现场跑起游戏代码后，由之后的 SIGURG 停住、从信号帧重新取现场
+    t->snap_run = 0;
     pthread_mutex_unlock(&G);
     if (stop) s2a_thread_terminal_stop_point();   // 不返回
     android_vm_barrier(t);
     atomic_store(&t->off_guest, 1); core_acquire(t); atomic_store(&t->off_guest, 0);   // 同 android_preempt_resume
-    t->snap_run = 0;
     t_snap_load = t->snap_mc;
     sigset_t m; sigemptyset(&m); sigaddset(&m, SIGURG); pthread_sigmask(SIG_UNBLOCK, &m, NULL);
     pthread_kill(pthread_self(), SIGURG);
@@ -3384,6 +3401,11 @@ int s2a_snap_threads_start(void) {
     // 停在游戏代码里的（RUN）：现场 PC 不在本局游戏代码里（不同构建、模块没装上）就起线程之前报红、回 -1，不跳到垃圾地址
     for (uint32_t i = 0; i < g_snap_nthr; i++) { snap_thr_rec *r = &g_snap_thr[i]; if (r->state != SNAP_T_RUN || pc_in_guest_text(r->rregs[32])) continue;
         LOG("【红】即时存档恢复：线程 id %llu 的现场 PC %#llx 不在本局游戏代码里", (unsigned long long)r->id, (unsigned long long)r->rregs[32]); return -1; }
+    // RUN 现场的 sp 要落在游戏内存里（内存账已按快照装回，同 QueryMemory）：查 sp − 1（栈向下长，[sp, 栈顶) 是已用部分，空栈时 sp 正是栈顶、属下一段）。
+    //   状态空闲（0）/ 不可访问（0x10）= 不是游戏内存（如存档进程的宿主栈），起线程之前报红、回 -1
+    for (uint32_t i = 0; i < g_snap_nthr; i++) { snap_thr_rec *r = &g_snap_thr[i]; if (r->state != SNAP_T_RUN) continue;
+        s2a_meminfo mi; s2a_mem_query(r->rregs[31] - 1, &mi); if (mi.state != 0 && mi.state != 0x10) continue;
+        LOG("【红】即时存档恢复：线程 id %llu 的现场 sp %#llx 不在游戏内存里（状态 %#x）", (unsigned long long)r->id, (unsigned long long)r->rregs[31], mi.state); return -1; }
 #endif
     glock(); atomic_store(&g_snap_frz, 1); atomic_store(&g_frz, 1); pthread_mutex_unlock(&G);
     // 等待中的按原等待先后起（同优先级先到先醒的次序靠它），其余在后

@@ -251,7 +251,11 @@ def freeze_bad(text):
     bad = [f's2a_snap_freeze 缺 {x}' for x in ['pthread_kill(t->pt, SIGURG)', '500000000', '10000000', 't->pmach', 'paused_ack', '!t->exited && t->pt'] if x not in b]
     bad += order(b, 'if (snap_uc_get(', 'snap_run = 1')
     bad += [x for x in ['取现场在阶段 3c'] if x in b]
-    bad += [f'没到齐的原因缺「{x}」' for x in ['在系统调用里', 'pmach=0', '信号帧缺 FPSIMD'] if x not in b]
+    bad += [f'没到齐的原因缺「{x}」' for x in ['在系统调用里', 'pmach=0', '信号帧缺 FPSIMD', '处在宿主调用里', '信号没送到', '被游戏暂停停在门里'] if x not in b]
+    # 不在自己客体栈上的（宿主函数入口的线程、宿主调用里回调的游戏函数）不记 RUN：判据在取现场之前；只链 thread.c 的单测弱缺省回 0（不当成功兜底）
+    bad += order(b, 'if (!thr_on_guest_stack(t)) continue;', 'if (snap_uc_get(', 'snap_run = 1')
+    w = fn_body(r.stdout, 'int sw_xstack_slot_on_guest(uint64_t slotp)')
+    if w is None or 'return 0;' not in w: bad.append('thread.c 缺 sw_xstack_slot_on_guest 的弱缺省（回 0）')
     bad += ['s2a_gate_stop: ' + x for x in order(g, 'pmach = 0', 'pause_park(')]   # 门里停放不在游戏代码上：上一次抢占留下的 pmach 不能让冻结把旧信号帧当现场
     return bad
 def thaw_bad(text):
@@ -276,15 +280,22 @@ def droid(text, *sigs):
 def run_pc_bad(text):
     bs = droid(text, STARTF)
     if bs is None: return ['预处理失败或找不到 s2a_snap_threads_start']
-    return order(bs[0], 'pc_in_guest_text(', 'return -1', 'atomic_store(&g_snap_frz, 1)') + (['还有「阶段 3c」的整体拒绝'] if '阶段 3c' in bs[0] else [])
+    b = bs[0]; bad = order(b, 'pc_in_guest_text(', 'return -1', 'atomic_store(&g_snap_frz, 1)') + (['还有「阶段 3c」的整体拒绝'] if '阶段 3c' in b else [])
+    # RUN 现场 sp 不在游戏内存里（内存账空闲 / 不可访问）：起线程之前报红、回 -1
+    k = b.find('s2a_mem_query(r->rregs[31] - 1')
+    bad += ['sp 检查: ' + x for x in order(b[k:] if k >= 0 else '', 's2a_mem_query(r->rregs[31] - 1', 'mi.state != 0 && mi.state != 0x10', '的现场 sp', 'return -1', 'atomic_store(&g_snap_frz, 1)')]
+    return bad
 def run_load_bad(text):
     bs = droid(text, MAINF, LOADF, UNFRZ)
     if bs is None: return ['预处理失败或找不到 snap_thread_main / snap_run_load_android / s2a_snap_unfreeze']
     m, l, u = bs
     bad = ['snap_thread_main: ' + x for x in order(m, 't->snap_mc = calloc(', 'r->rregs', 'atomic_fetch_add(&g_snap_settled', 't->snap_run = 1', 'snap_run_load_android(t)')]
     bad += ['snap_run_load_android: ' + x for x in order(l, 'g_session_stop', 's2a_thread_terminal_stop_point(', 'android_vm_barrier(t)', 'core_acquire(t)',
-                                                         't->snap_run = 0', 't_snap_load =', 'SIG_UNBLOCK', 'pthread_kill(pthread_self(), SIGURG)')]
+                                                         't_snap_load =', 'SIG_UNBLOCK', 'pthread_kill(pthread_self(), SIGURG)')]
     bad += ['snap_run_load_android: ' + x for x in order(l, 'thread_condition_wait(t, &g_pause_cv', 's2a_thread_terminal_stop_point(')]   # 等冻结放开在 g_pause_cv 上（frz_recalc_locked 全放开时广播）
+    # 清 RUN 标记持 G、在等待循环之后放 G 之前：放 G 后到装回之间（android_vm_barrier / core_acquire）新起的冻结不能再把它当 RUN 用旧 snap_mc 存档
+    bad += ['snap_run_load_android: ' + x for x in order(l, 'thread_condition_wait(t, &g_pause_cv', 't->snap_run = 0', 'pthread_mutex_unlock(&G)', 'android_vm_barrier(t)')]
+    if l.count('t->snap_run = 0') != 1: bad.append(f'snap_run_load_android: t->snap_run = 0 出现 {l.count("t->snap_run = 0")} 次（应 1 次）')
     k = l.rfind('pthread_kill(')
     if k < 0 or 's2a_thread_terminal_stop_point(' not in l[k:] or '【红】' not in l[k:]: bad.append('snap_run_load_android: 最后一次 pthread_kill 之后没有打红 + s2a_thread_terminal_stop_point')
     # 失败路径等停局要在 g_pause_cv 上（thread_condition_wait 置 vm_wait_safe，停世界普查算它停住），不能 usleep 轮询
@@ -306,6 +317,18 @@ def apple_sha4(text):
     return None if None in bs else hashlib.sha256('\x00'.join(re.findall(r'"(?:\\.|[^"\\])*"|\w+|\S', ''.join(bs))).encode()).hexdigest()
 APPLE_RUN_BASE_SHA = 'c746bc85f69c3d35a8ad626ad2c3c95680f8a6fa44b04a8f3fc69615e6431668'   # b8f682747 上 snap_thread_main + s2a_snap_threads_start + s2a_snap_unfreeze + on_preempt 的苹果 token 序列
 for case, bad in [('snap-run-pc-check', run_pc_bad(tc)), ('snap-run-load', run_load_bad(tc)), ('snap-preempt-load', preempt_load_bad(tc))]:
+    r = fake(not bad, ''.join(x + '\n' for x in bad)); record(case, r, not bad)
+# snap-xstack-on-guest：冻结判「在自己客体栈上」的 xstack.c 判据 = 有客体栈（gtop）且没有切过栈的宿主调用（cur == top），只在非苹果编
+xs_c = root / 'runtime/src/xstack.c'
+def xs_on_guest_bad(text):
+    r = pp(text, '__ANDROID__'); w = fn_body(r.stdout, 'int sw_xstack_slot_on_guest(uint64_t slotp)') if r.returncode == 0 else None
+    if w is None: return ['预处理失败或 xstack.c 找不到 sw_xstack_slot_on_guest']
+    bad = [f'sw_xstack_slot_on_guest 缺 {x}' for x in ['s->gtop', 's->cur == s->top'] if x not in w]
+    ra = pp(text, '__APPLE__')
+    if ra.returncode or 'sw_xstack_slot_on_guest' in ra.stdout: bad.append('苹果段出现 sw_xstack_slot_on_guest（苹果不改）')
+    return bad
+xtext = xs_c.read_text(encoding='utf-8')
+for case, bad in [('snap-xstack-on-guest', xs_on_guest_bad(xtext))]:
     r = fake(not bad, ''.join(x + '\n' for x in bad)); record(case, r, not bad)
 sha = apple_sha4(tc); r = fake(sha == APPLE_RUN_BASE_SHA, f'苹果 token 序列 sha256 {sha}，BASE {APPLE_RUN_BASE_SHA}\n'); record('snap-run-apple', r, sha == APPLE_RUN_BASE_SHA)
 
@@ -364,6 +387,20 @@ try:
     PCCHK = ('    for (uint32_t i = 0; i < g_snap_nthr; i++) { snap_thr_rec *r = &g_snap_thr[i]; if (r->state != SNAP_T_RUN || pc_in_guest_text(r->rregs[32])) continue;\n'
              '        LOG("【红】即时存档恢复：线程 id %llu 的现场 PC %#llx 不在本局游戏代码里", (unsigned long long)r->id, (unsigned long long)r->rregs[32]); return -1; }\n')
     neg.append(('run-no-pc-check', bool(run_pc_bad(tmut(PCCHK, '')))))
+    # 恢复：删掉起线程前的 sp 检查 → snap-run-pc-check 必须拒
+    SPCHK = ('    for (uint32_t i = 0; i < g_snap_nthr; i++) { snap_thr_rec *r = &g_snap_thr[i]; if (r->state != SNAP_T_RUN) continue;\n'
+             '        s2a_meminfo mi; s2a_mem_query(r->rregs[31] - 1, &mi); if (mi.state != 0 && mi.state != 0x10) continue;\n')
+    neg.append(('run-no-sp-check', bool(run_pc_bad(tmut(SPCHK, '')))))
+    # 恢复：清 snap_run 挪回 core_acquire 之后（放 G 之后）→ snap-run-load 必须拒
+    CLR = '    t->snap_run = 0;\n    pthread_mutex_unlock(&G);\n    if (stop) s2a_thread_terminal_stop_point();'
+    ACQ = '    atomic_store(&t->off_guest, 1); core_acquire(t); atomic_store(&t->off_guest, 0);   // 同 android_preempt_resume\n'
+    neg.append(('run-clear-after-acquire', bool(run_load_bad(tmut(CLR, CLR[len('    t->snap_run = 0;\n'):]).replace(ACQ, ACQ + '    t->snap_run = 0;\n')))))
+    # 冻结：去掉「不在客体栈上不记 RUN」→ snap-freeze-android 必须拒；xstack.c 判据去掉 gtop / 改成不看 cur → snap-xstack-on-guest 必须拒
+    neg.append(('freeze-no-guest-stack', bool(freeze_bad(tmut('                    if (!thr_on_guest_stack(t)) continue;\n', '')))))
+    XSB = 'return s && s->gtop && s->cur == s->top; }'
+    assert xtext.count(XSB) == 1, f'{XSB!r} 出现 {xtext.count(XSB)} 次'
+    neg.append(('xstack-on-guest-no-gtop', bool(xs_on_guest_bad(xtext.replace(XSB, 'return s && s->cur == s->top; }')))))
+    neg.append(('xstack-on-guest-no-cur', bool(xs_on_guest_bad(xtext.replace(XSB, 'return s && s->gtop; }')))))
     # 失败路径改回 usleep 轮询等停局（停世界普查不算它停住）→ snap-run-load 必须拒；装不回、分配失败两处各变一次
     CVW = 'glock(); while (!atomic_load(&g_session_stop)) thread_condition_wait(t, &g_pause_cv, NULL); pthread_mutex_unlock(&G);'
     SLP = 'while (!atomic_load(&g_session_stop)) usleep(1000);'
