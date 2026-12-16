@@ -4,7 +4,9 @@
 #include "snap_plat.h"
 #include "snapfile.h"
 #include "imgpack.h"
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -187,12 +189,149 @@ static int t_alias_span(void) {
         if (snap_plat_region_next((uint64_t)(uintptr_t)(p + i * U), &r) != 0 || r.lo != (uint64_t)(uintptr_t)(p + i * U) || r.prot != want[i]) FAIL("alias-span：建别名后第 %d 段 lo=%#llx prot=%u，期望 prot=%u", i, (unsigned long long)r.lo, r.prot, want[i]);
     }
     snap_plat_alias_free(v, 3 * U);
-    if (snap_plat_alias_ro((uint64_t)(uintptr_t)p, 4 * U)) FAIL("alias-span：越过映射尾的 [p, p+4U) 建出了别名，期望 NULL");
     mmap(p + 2 * U, U, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     errno = 0;
     if (snap_plat_alias_ro((uint64_t)(uintptr_t)p, 3 * U) || errno != EINVAL) FAIL("alias-span：跨到匿名段的 [p, p+3U) 期望 NULL / EINVAL，实 errno=%d", errno);
     munmap(p, 3 * U);
-    if (snap_plat_alias_ro((uint64_t)(uintptr_t)p, U)) FAIL("alias-span：未映射地址建出了别名，期望 NULL");
+    // 未映射的空隙留在占位里读成零（窗口里没分配的地方没有内容），不再回 NULL
+    v = snap_plat_alias_ro((uint64_t)(uintptr_t)p, U);
+    if (!v) FAIL("alias-span：未映射的空隙期望建出全零别名，实 NULL errno=%d", errno);
+    for (size_t i = 0; i < U; i += 4096) if (v[i] || v[i + 4095]) FAIL("alias-span：空隙别名 +%#zx 非零", i);
+    snap_plat_alias_free(v, U);
+    return 0;
+}
+
+// 16 KB 单位跨两个 maps 段（宿主页 4 KB，Switch 段界按 4 KB 对齐）：第 1 个 4 KB 页只读后 maps 在 4 KB 处切段，
+//   从第 2 页查到的区间要向下取整到 16 KB 起点、向上取整到 16 KB 倍数
+static int t_region_16k(void) {
+    if (getpagesize() != 4096) { fprintf(stderr, "未测：宿主页不是 4 KB\n"); return 77; }
+    int fd = memfd_create("snap-r16", 0); snap_region r;
+    if (fd < 0 || ftruncate(fd, 2 * U)) FAIL("region-16k：memfd 失败 errno=%d", errno);
+    uint8_t *p = map16(2, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); uint64_t b = (uint64_t)(uintptr_t)p;
+    if (!p) FAIL("region-16k：mmap 失败 errno=%d", errno);
+    if (mprotect(p, 0x1000, PROT_READ)) FAIL("region-16k：mprotect 失败 errno=%d", errno);
+    if (snap_plat_region_next(b + 0x1000, &r) != 0) FAIL("region-16k：没查到 errno=%d", errno);
+    if (r.lo != b || (r.hi & (U - 1)) || r.hi < b + U) FAIL("region-16k：[%#llx, %#llx)，期望 lo=%#llx、hi 是 16 KB 倍数且 ≥ %#llx", (unsigned long long)r.lo, (unsigned long long)r.hi, (unsigned long long)b, (unsigned long long)(b + U));
+    if (r.prot != 3) FAIL("region-16k：prot=%u，期望取包含 addr 那一段的 3（RW）", r.prot);
+    if (snap_plat_region_next(b, &r) != 0 || r.lo != b || r.prot != 1) FAIL("region-16k：只读页 lo=%#llx prot=%u，期望 lo=%#llx prot=1", (unsigned long long)r.lo, r.prot, (unsigned long long)b);
+    return 0;
+}
+
+// 32 KB 占位（PROT_NONE 私有匿名）里前 16 KB 换成 memfd 共享映射：别名前半是 0xAB、后半（保留占位）是零；
+//   后半换成可读写私有匿名（可能有数据）则必须回 NULL / EINVAL，不能悄悄存成零
+static uint8_t *reserve_with_shared_head(int *fdout) {
+    int fd = memfd_create("snap-reserve", 0);
+    if (fd < 0 || ftruncate(fd, U)) return NULL;
+    uint8_t *p = anon16(2, PROT_NONE);
+    if (!p || mmap(p, U, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED) return NULL;
+    memset(p, 0xAB, U); *fdout = fd;
+    return p;
+}
+static int t_alias_reserve_zero(void) {
+    int fd; uint8_t *p = reserve_with_shared_head(&fd);
+    if (!p) FAIL("alias-reserve-zero：造映射失败 errno=%d", errno);
+    const uint8_t *v = snap_plat_alias_ro((uint64_t)(uintptr_t)p, 2 * U);
+    if (!v) FAIL("alias-reserve-zero：共享段 + 保留占位建别名失败 errno=%d", errno);
+    for (size_t i = 0; i < U; i++) if (v[i] != 0xAB) FAIL("alias-reserve-zero：前 16 KB +%zu = %#x，期望 0xab", i, v[i]);
+    for (size_t i = U; i < 2 * U; i++) if (v[i]) FAIL("alias-reserve-zero：后 16 KB +%zu = %#x，期望 0", i, v[i]);
+    snap_plat_alias_free(v, 2 * U);
+    return 0;
+}
+static int t_alias_private_data(void) {
+    int fd; uint8_t *p = reserve_with_shared_head(&fd);
+    if (!p) FAIL("alias-private-data：造映射失败 errno=%d", errno);
+    if (mmap(p + U, U, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) FAIL("alias-private-data：mmap 失败 errno=%d", errno);
+    memset(p + U, 0xCD, U);
+    errno = 0;
+    const uint8_t *v = snap_plat_alias_ro((uint64_t)(uintptr_t)p, 2 * U);
+    if (v || errno != EINVAL) FAIL("alias-private-data：后半是有数据的私有段，期望 NULL / EINVAL，实 %p errno=%d", (const void *)v, errno);
+    // 负对照：私有段若是只读（有内容的 r--p）同样不能当保留占位
+    mprotect(p + U, U, PROT_READ); errno = 0;
+    if (snap_plat_alias_ro((uint64_t)(uintptr_t)p, 2 * U) || errno != EINVAL) FAIL("alias-private-data：只读私有段期望 NULL / EINVAL");
+    return 0;
+}
+
+// ---- 远端段（snap_far_none.c）与目录交换（snapdel.c）----
+int s2a_snap_busy(void) { return 0; }   // snapdel.c 的弱引用在 gcc 编译单元里按强引用处理，单测补一个
+int s2a_snap_far_save(FILE *f); int s2a_snap_far_load(FILE *f); int s2a_far_shadow_in_window(uint64_t *lo, uint64_t *hi);
+int s2a_snap_swap_in(const char *neu, const char *final);
+// far.c 在没开远端（g_dir == NULL）时写出的字节，按 snapfmt.h 的编码手写：
+//   段头 'S' u32 段名长=3 "far" u32 版本=1；记录 'R' u32 字段数=2，字段 {u16 号=1, u32 长=8, 8 字节 0}、{u16 号=2, u32 长=8, 8 字节 0}；段尾 'E'
+static const uint8_t FAR_NONE_BYTES[] = {
+    'S', 3, 0, 0, 0, 'f', 'a', 'r', 1, 0, 0, 0,
+    'R', 2, 0, 0, 0,
+    1, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    'E',
+};
+static int t_far_none_roundtrip(void) {
+    FILE *f = tmpfile(); uint8_t got[128];
+    if (!f) FAIL("far-none-roundtrip：tmpfile 失败 errno=%d", errno);
+    uint64_t lo = 1, hi = 1;
+    if (s2a_far_shadow_in_window(&lo, &hi) != 0) FAIL("far-none-roundtrip：s2a_far_shadow_in_window 期望 0");
+    if (s2a_snap_far_save(f) != 0) FAIL("far-none-roundtrip：save 失败");
+    long n = ftell(f);
+    if (n != (long)sizeof FAR_NONE_BYTES) FAIL("far-none-roundtrip：写出 %ld 字节，期望 %zu", n, sizeof FAR_NONE_BYTES);
+    rewind(f);
+    if (fread(got, 1, (size_t)n, f) != (size_t)n || memcmp(got, FAR_NONE_BYTES, sizeof FAR_NONE_BYTES)) FAIL("far-none-roundtrip：写出的字节与 far.c 无远端时的不同");
+    rewind(f);
+    if (s2a_snap_far_load(f) != 0) FAIL("far-none-roundtrip：load 期望 0");
+    fclose(f);
+    // 手写字节（苹果端存的无远端快照）同样能读
+    f = tmpfile(); fwrite(FAR_NONE_BYTES, 1, sizeof FAR_NONE_BYTES, f); rewind(f);
+    if (s2a_snap_far_load(f) != 0) FAIL("far-none-roundtrip：读手写的无远端字节期望 0");
+    fclose(f);
+    return 0;
+}
+// 手写 far 段（不借 snapfmt.h 的写入函数，独立核对编码）：记录 = 'R' u32 字段数 {u16 号 u32 长 值}
+static void put_u64_field(FILE *f, uint16_t id, uint64_t v) { uint32_t n = 8; fwrite(&id, 2, 1, f); fwrite(&n, 4, 1, f); fwrite(&v, 8, 1, f); }
+static FILE *far_sec(uint64_t lo, uint64_t hi, int npages) {   // lo / hi 一条记录 + npages 条页记录（字段 50=1、1=地址、2=权限）
+    FILE *f = tmpfile(); if (!f) return NULL;
+    fwrite(FAR_NONE_BYTES, 1, 12, f);   // 段头
+    uint32_t nf = 2; fputc('R', f); fwrite(&nf, 4, 1, f); put_u64_field(f, 1, lo); put_u64_field(f, 2, hi);
+    for (int i = 0; i < npages; i++) { nf = 3; fputc('R', f); fwrite(&nf, 4, 1, f); put_u64_field(f, 50, 1); put_u64_field(f, 1, 0x7000000000ull + (uint64_t)i * U); put_u64_field(f, 2, 3); }
+    fputc('E', f); rewind(f);
+    return f;
+}
+static int t_far_none_reject(void) {
+    FILE *f = far_sec(0, 0, 1);
+    if (!f) FAIL("far-none-reject：tmpfile 失败");
+    if (s2a_snap_far_load(f) != -1) FAIL("far-none-reject：带一条页记录的段期望 -1");
+    fclose(f);
+    f = far_sec(0x7000000000ull, 0x7100000000ull, 0);   // 范围非零（苹果开了远端、但没有页）也放不回
+    if (s2a_snap_far_load(f) != -1) FAIL("far-none-reject：lo / hi 非零的段期望 -1");
+    fclose(f);
+    f = tmpfile(); fputs("garbage", f); rewind(f);
+    if (s2a_snap_far_load(f) != -1) FAIL("far-none-reject：坏段期望 -1");
+    fclose(f);
+    return 0;
+}
+
+static int write_file(const char *dir, const char *name, const char *text) {
+    char p[256]; snprintf(p, sizeof p, "%s/%s", dir, name);
+    FILE *f = fopen(p, "w"); if (!f) return -1;
+    int rc = fputs(text, f) < 0; return fclose(f) || rc ? -1 : 0;
+}
+static int file_is(const char *dir, const char *name, const char *text) {
+    char p[256], b[64] = {0}; snprintf(p, sizeof p, "%s/%s", dir, name);
+    FILE *f = fopen(p, "r"); if (!f) return 0;
+    size_t n = fread(b, 1, sizeof b - 1, f); fclose(f);
+    return n == strlen(text) && !memcmp(b, text, n);
+}
+// s2a_snap_swap_in(neu, final)：交换后 final 里是 neu 原来的内容、换下来的旧目录（此时在 neu 名下）被删；首存（final 不在）退回改名；neu 不在回 -1
+static int t_swap_in(void) {
+    char root[] = "/tmp/snap_swap_XXXXXX", a[300], b[300], c[300];
+    if (!mkdtemp(root)) FAIL("swap-in：mkdtemp 失败 errno=%d", errno);
+    snprintf(a, sizeof a, "%s/a", root); snprintf(b, sizeof b, "%s/b", root); snprintf(c, sizeof c, "%s/c", root);
+    if (mkdir(a, 0700) || mkdir(b, 0700) || write_file(a, "x", "NEW") || write_file(b, "y", "OLD")) FAIL("swap-in：造目录失败 errno=%d", errno);
+    if (s2a_snap_swap_in(a, b) != 0) FAIL("swap-in：两边都在，交换期望 0，实 errno=%d", errno);
+    if (!file_is(b, "x", "NEW") || file_is(b, "y", "OLD")) FAIL("swap-in：交换后 final 里期望只有 x=NEW");
+    if (!access(a, F_OK)) FAIL("swap-in：换下来的旧目录（neu 名下）期望已删");
+    if (mkdir(a, 0700) || write_file(a, "z", "FIRST")) FAIL("swap-in：造首存目录失败 errno=%d", errno);
+    if (s2a_snap_swap_in(a, c) != 0 || !file_is(c, "z", "FIRST") || !access(a, F_OK)) FAIL("swap-in：首存（final 不在）期望改名成功");
+    if (s2a_snap_swap_in(a, b) != -1) FAIL("swap-in：neu 不存在期望 -1");
+    if (!file_is(b, "x", "NEW")) FAIL("swap-in：失败后 final 应原样不动");
+    char cmd[400]; snprintf(cmd, sizeof cmd, "rm -rf %s", root); if (system(cmd)) return 1;
     return 0;
 }
 
@@ -323,6 +462,8 @@ int main(int argc, char **argv) {
         {"apply", t_apply}, {"apply-nothread", t_apply_nothread}, {"cond", t_cond},
         {"exe", t_exe}, {"free", t_free}, {"footprint", t_footprint},
         {"res-unit", t_res_unit}, {"res-swap", t_res_swap}, {"region", t_region}, {"obj", t_obj}, {"alias", t_alias}, {"alias-span", t_alias_span}, {"probe", t_probe},
+        {"region-16k", t_region_16k}, {"alias-reserve-zero", t_alias_reserve_zero}, {"alias-private-data", t_alias_private_data},
+        {"far-none-roundtrip", t_far_none_roundtrip}, {"far-none-reject", t_far_none_reject}, {"swap-in", t_swap_in},
         {"extent-memfd", t_extent_memfd}, {"extent-tail", t_extent_tail}, {"nocache", t_nocache}, {"clone", t_clone}, {"lz4", t_lz4},
     };
     if (argc < 2) FAIL("用法：%s <例>", argv[0]);

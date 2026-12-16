@@ -7,6 +7,13 @@
 #include <stdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifndef __APPLE__
+#include <fcntl.h>
+#include <sys/syscall.h>
+#ifndef RENAME_EXCHANGE
+#define RENAME_EXCHANGE (1 << 1)   // linux/fs.h；旧头文件没有
+#endif
+#endif
 
 // 删整棵目录；不存在不算错；不跟符号链接（链接本身删掉，指向的东西不碰）
 void s2a_snap_rmtree(const char *path) {
@@ -18,9 +25,14 @@ void s2a_snap_rmtree(const char *path) {
 // 把写完的新快照 neu 换到 final（snapshot.c 存档最后一步）：0 换上了，-1 没换上（final 原样不动）。
 //   有旧快照时一次 RENAME_SWAP 原子交换两个目录，再删换下来的旧目录（此时在 neu 名下）。原先是两次改名：final → final.old、neu → final，
 //   进程死在两次之间时 final 不存在（玩家看不到快照），下一次存档开头还会删掉 final.old，旧快照就丢了。
-//   没有旧快照（首存）时交换报 ENOENT，退回普通改名
+//   没有旧快照（首存）时交换报 ENOENT，退回普通改名。非苹果用 renameat2(RENAME_EXCHANGE)（Linux 3.15 起），失败的返回值与 errno 口径同苹果
 int s2a_snap_swap_in(const char *neu, const char *final) {
-    if (!renamex_np(neu, final, RENAME_SWAP)) { s2a_snap_rmtree(neu); return 0; }
+#ifdef __APPLE__
+    int sw = renamex_np(neu, final, RENAME_SWAP);
+#else
+    int sw = (int)syscall(SYS_renameat2, AT_FDCWD, neu, AT_FDCWD, final, RENAME_EXCHANGE);
+#endif
+    if (!sw) { s2a_snap_rmtree(neu); return 0; }
     if (errno == ENOENT && !rename(neu, final)) return 0;
     return -1;
 }

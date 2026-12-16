@@ -259,9 +259,12 @@ static inline int snap_plat_maps_find(uint64_t addr, uint64_t *lo, uint64_t *hi,
     return rc;
 }
 // maxprot：Linux 没有「最大权限」，可执行段取当前权限（R|X 段因此算代码页，见 imgpack.h s2a_prot_is_code），其余取 R|W
+// 区间按 16 KB（快照格式单位）取整：lo 向下、hi 向上，prot / maxprot 取包含 addr 的那一段的。宿主页是 4 KB 的机型上 Switch 段界按 4 KB 对齐，
+//   一个 16 KB 单位会跨两个 maps 段；不取整的话尾页（段尾不满 16 KB 的部分）读不到、被丢。相邻段取整后会重叠一页，dump_mem 按页去重，重存一页没有副作用
 static inline int snap_plat_region_next(uint64_t addr, snap_region *r) {
     uint64_t obj, off;
     if (snap_plat_maps_find(addr, &r->lo, &r->hi, &r->prot, &obj, &off)) return -1;
+    r->lo &= ~(uint64_t)(SNAP_PLAT_UNIT - 1); r->hi = (r->hi + SNAP_PLAT_UNIT - 1) & ~(uint64_t)(SNAP_PLAT_UNIT - 1);
     r->maxprot = (r->prot & 4) ? r->prot : (1 | 2);
     return 0;
 }
@@ -275,23 +278,29 @@ static inline uint64_t snap_plat_fd_obj(int fd) {
 //   原样映射到占位里的对应偏移，最后整块改成只读；原段权限不变。mprotect 会把同一 memfd 映射切成相邻多段，dump_mem 又把跨段的
 //   连续页并成一块，所以要逐段拼（苹果 vm_remap 本身就跨映射项）。
 //   mremap 旧长 0 从段的文件偏移起取长度、不查段界（主机实测：越过段尾会别名到文件里的下一页，越过文件尾读时 SIGBUS），所以每段只取段内部分。
-//   区间里有私有段（含匿名；内核对私有段回 EINVAL 并在 dmesg 记一行，这里先按 maps 的 p 标志拦下）或未映射的空隙：回 NULL / EINVAL
+//   跳过、留在占位里读成零的：未映射的空隙，和「---p 且 inode 为 0」的私有匿名段（窗口的 PROT_NONE 保留占位，没有内容）。
+//   其余私有段（可读写、可能有数据；内核对私有段回 EINVAL 并在 dmesg 记一行，这里先按 maps 的 p 标志拦下）：回 NULL / EINVAL，调用方放弃这次存档，不存成零
 static inline const uint8_t *snap_plat_alias_ro(uint64_t addr, uint64_t n) {
     uint8_t *dst = mmap(NULL, (size_t)n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (dst == MAP_FAILED) return NULL;
     FILE *f = fopen("/proc/self/maps", "re");
-    uint64_t at = addr, end = addr + n; int er = f ? EINVAL : errno; char *line = NULL; size_t cap = 0;
-    while (f && at < end && getline(&line, &cap, f) > 0) {
-        unsigned long long l, h; char perm[5];
-        if (sscanf(line, "%llx-%llx %4s", &l, &h, perm) != 3 || h <= at) continue;
-        if (l > at || perm[3] != 's') break;   // 空隙 / 私有段
+    uint64_t at = addr, end = addr + n; int ok = f != NULL, er = f ? EINVAL : errno; char *line = NULL; size_t cap = 0;
+    while (ok && at < end && getline(&line, &cap, f) > 0) {
+        unsigned long long l, h, ino; char perm[5];
+        if (sscanf(line, "%llx-%llx %4s %*x %*x:%*x %llu", &l, &h, perm, &ino) != 4 || h <= at) continue;
+        if (l >= end) break;
+        if (l > at) at = l;   // 空隙：占位里读出来是零
         uint64_t e = h < end ? h : end;
-        if (mremap((void *)(uintptr_t)at, 0, (size_t)(e - at), MREMAP_MAYMOVE | MREMAP_FIXED, dst + (at - addr)) == MAP_FAILED) { er = errno; break; }
+        if (perm[3] != 's') {
+            if (strcmp(perm, "---p") || ino) { ok = 0; break; }   // 有数据的私有段
+            at = e; continue;   // 保留占位
+        }
+        if (mremap((void *)(uintptr_t)at, 0, (size_t)(e - at), MREMAP_MAYMOVE | MREMAP_FIXED, dst + (at - addr)) == MAP_FAILED) { er = errno; ok = 0; break; }
         at = e;
     }
     free(line); if (f) fclose(f);
-    if (at == end && !mprotect(dst, (size_t)n, PROT_READ)) return dst;
-    if (at == end) er = errno;
+    if (ok && !mprotect(dst, (size_t)n, PROT_READ)) return dst;
+    if (ok) er = errno;
     munmap(dst, (size_t)n); errno = er;
     return NULL;
 }

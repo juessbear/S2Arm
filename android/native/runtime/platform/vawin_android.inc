@@ -251,6 +251,10 @@ void s2a_fd_usage(int *open_n, uint64_t *soft, uint64_t *hard) {
     *open_n = n;
 }
 
+// 客体内存文件后备的描述符（苹果：窗口整段换成一个临时文件，偏移 = 地址 − 窗口基址）。安卓恒回 -1：窗口的后备可能拆在两个描述符上
+//   （backing.c 的 backing_part：堆头部用另一个 memfd），没有一个描述符能在偏移 0 覆盖整个窗口，而 snapshot.c 对「有后备文件」的假设正是这一点。
+//   回 -1 时 snapshot.c 经映射读写（存 / 取内存块两处都处理了 -1）
+int s2a_guest_fd(void) { return -1; }
 uint64_t s2a_va_top(void) { return 0; } // Linux 没有 TASK_VM_INFO max_address；未测，不伪造 2^39。
 
 void s2a_window_probe(const char *when) {
