@@ -267,6 +267,40 @@ for case, bad in [('snap-freeze-android', freeze_bad(tc)), ('snap-thaw-android',
     r = fake(not bad, ''.join(x + '\n' for x in bad)); record(case, r, not bad)
 sha = apple_sha(tc); r = fake(sha == APPLE_BASE_SHA, f'苹果 token 序列 sha256 {sha}，BASE {APPLE_BASE_SHA}\n'); record('snap-freeze-apple', r, sha == APPLE_BASE_SHA)
 
+# snap-run-pc-check / snap-run-load / snap-preempt-load / snap-run-apple（阶段 3c）：安卓恢复停在游戏代码里的线程（RUN）。
+#   起线程之前逐条查现场 PC 在本局游戏代码里；恢复线程就位前填好 snap_mc，等冻结放开、取核后自发 SIGURG，on_preempt 在任何抢占处理之前把快照现场写进信号帧。
+STARTF, MAINF, UNFRZ, PREEMPT, LOADF = 'int s2a_snap_threads_start(void)', 'static void *snap_thread_main(void *arg)', 'void s2a_snap_unfreeze(void)', 'static void on_preempt(int sig, siginfo_t *si, void *ctx)', 'static void snap_run_load_android(thr_t *t)'
+def droid(text, *sigs):
+    r = pp(text, '__ANDROID__'); bs = [fn_body(r.stdout, s) for s in sigs] if r.returncode == 0 else [None]
+    return None if None in bs else bs
+def run_pc_bad(text):
+    bs = droid(text, STARTF)
+    if bs is None: return ['预处理失败或找不到 s2a_snap_threads_start']
+    return order(bs[0], 'pc_in_guest_text(', 'return -1', 'atomic_store(&g_snap_frz, 1)') + (['还有「阶段 3c」的整体拒绝'] if '阶段 3c' in bs[0] else [])
+def run_load_bad(text):
+    bs = droid(text, MAINF, LOADF, UNFRZ)
+    if bs is None: return ['预处理失败或找不到 snap_thread_main / snap_run_load_android / s2a_snap_unfreeze']
+    m, l, u = bs
+    bad = ['snap_thread_main: ' + x for x in order(m, 't->snap_mc = calloc(', 'r->rregs', 'atomic_fetch_add(&g_snap_settled', 't->snap_run = 1', 'snap_run_load_android(t)')]
+    bad += ['snap_run_load_android: ' + x for x in order(l, 'g_session_stop', 's2a_thread_terminal_stop_point(', 'android_vm_barrier(t)', 'core_acquire(t)',
+                                                         't->snap_run = 0', 't_snap_load =', 'SIG_UNBLOCK', 'pthread_kill(pthread_self(), SIGURG)')]
+    bad += ['snap_run_load_android: ' + x for x in order(l, 'thread_condition_wait(t, &g_pause_cv', 's2a_thread_terminal_stop_point(')]   # 等冻结放开在 g_pause_cv 上（frz_recalc_locked 全放开时广播）
+    k = l.rfind('pthread_kill(')
+    if k < 0 or 's2a_thread_terminal_stop_point(' not in l[k:] or '【红】' not in l[k:]: bad.append('snap_run_load_android: 最后一次 pthread_kill 之后没有打红 + s2a_thread_terminal_stop_point')
+    bad += ['s2a_snap_unfreeze: ' + x for x in order(u, '放开冻结后各自装回快照现场接着跑', 'atomic_store(&g_snap_frz, 0)')]
+    return bad
+def preempt_load_bad(text):
+    bs = droid(text, PREEMPT)
+    if bs is None: return ['预处理失败或找不到 on_preempt']
+    return order(bs[0], 'thread_current_or_null()', 'if (t_snap_load', 'snap_uc_put(', 'module_of(') + order(bs[0], 'if (t_snap_load', 't_snap_load = NULL', 'module_of(')
+def apple_sha4(text):
+    r = pp(text, '__APPLE__'); bs = [fn_body(r.stdout, s) for s in (MAINF, STARTF, UNFRZ, PREEMPT)] if r.returncode == 0 else [None]
+    return None if None in bs else hashlib.sha256('\x00'.join(re.findall(r'"(?:\\.|[^"\\])*"|\w+|\S', ''.join(bs))).encode()).hexdigest()
+APPLE_RUN_BASE_SHA = 'c746bc85f69c3d35a8ad626ad2c3c95680f8a6fa44b04a8f3fc69615e6431668'   # b8f682747 上 snap_thread_main + s2a_snap_threads_start + s2a_snap_unfreeze + on_preempt 的苹果 token 序列
+for case, bad in [('snap-run-pc-check', run_pc_bad(tc)), ('snap-run-load', run_load_bad(tc)), ('snap-preempt-load', preempt_load_bad(tc))]:
+    r = fake(not bad, ''.join(x + '\n' for x in bad)); record(case, r, not bad)
+sha = apple_sha4(tc); r = fake(sha == APPLE_RUN_BASE_SHA, f'苹果 token 序列 sha256 {sha}，BASE {APPLE_RUN_BASE_SHA}\n'); record('snap-run-apple', r, sha == APPLE_RUN_BASE_SHA)
+
 # uctx-*：信号帧（ucontext_t）与快照寄存器互换（runtime/src/snap_uctx.h），本机编、真信号往返；不是 Linux aarch64 时测试自己打 SKIP 回 0。
 #   -include @SRC：负对照把头文件换成变异体，测试里的 #include "snap_uctx.h" 由同名防重宏挡掉
 uctx_h = root / 'runtime/src/snap_uctx.h'
@@ -314,6 +348,14 @@ try:
     GET, SET = 'if (snap_uc_get(&t->paused_context', 't->snap_run = 1; LOG("即时存档：线程 id %llu 停在游戏代码 %#llx（忙等不进门），SIGURG'
     neg.append(('freeze-run-before-get', bool(freeze_bad(tmut(SET, SET[len('t->snap_run = 1; '):]).replace(GET, 't->snap_run = 1; ' + GET)))))
     neg.append(('thaw-no-clear', bool(thaw_bad(tmut('glock(); for (thr_t *t = g_all; t; t = t->all) t->snap_run = 0; pthread_mutex_unlock(&G);', '')))))
+    # 恢复：on_preempt 里写快照现场那段挪到 module_of( 之后 → snap-preempt-load 必须拒；删掉起线程前的 PC 检查 → snap-run-pc-check 必须拒
+    LOAD = ('    if (t_snap_load) {\n        const struct snap_mach_ctx *mc = t_snap_load; t_snap_load = NULL;\n'
+            '        if (snap_uc_put(uc, mc->regs, mc->neon, mc->fpsr, mc->fpcr) == 0) atomic_store(&me->preempting, 0);\n        return;\n    }\n')
+    GUEST = '    int guest = module_of((void *)(uintptr_t)pc) != NULL;\n'
+    neg.append(('preempt-load-after-module_of', bool(preempt_load_bad(tmut(LOAD, '').replace(GUEST, GUEST + LOAD)))))
+    PCCHK = ('    for (uint32_t i = 0; i < g_snap_nthr; i++) { snap_thr_rec *r = &g_snap_thr[i]; if (r->state != SNAP_T_RUN || pc_in_guest_text(r->rregs[32])) continue;\n'
+             '        LOG("【红】即时存档恢复：线程 id %llu 的现场 PC %#llx 不在本局游戏代码里", (unsigned long long)r->id, (unsigned long long)r->rregs[32]); return -1; }\n')
+    neg.append(('run-no-pc-check', bool(run_pc_bad(tmut(PCCHK, '')))))
 finally:
     print('【负对照结束】', flush=True)
 for n, ok in neg: print(f'  negative control {n}:', 'PASS (rejected)' if ok else 'FAIL (not rejected)')
