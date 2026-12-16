@@ -109,6 +109,15 @@ int main(int argc, char **argv) {
         CHECK(!memcmp(regs, regs0, sizeof regs)); CHECK(!memcmp(neon, neon0, sizeof neon)); CHECK(fpsr == 0x11); CHECK(fpcr == 0x22);
         CHECK(snap_uc_put(&uc, regs, neon, fpsr, fpcr) == -1);
         CHECK(!memcmp(&uc, &zero, sizeof uc));
+    } else if (!strcmp(c, "uctx-pstate-nzcv")) {
+        // 造的帧：pstate 带非 NZCV 位，__reserved 开头放一条 FPSIMD 记录；写入全 1 的 cpsr，只应换掉 NZCV
+        static ucontext_t uc;
+        struct fpsimd_context *rec = (struct fpsimd_context *)(void *)uc.uc_mcontext.__reserved;
+        rec->head.magic = FPSIMD_MAGIC; rec->head.size = sizeof *rec;
+        uc.uc_mcontext.pstate = 0x3C5;
+        uint64_t regs[34] = {0}; uint8_t neon[512] = {0}; regs[33] = 0xFFFFFFFFu;
+        CHECK(snap_uc_put(&uc, regs, neon, 0, 0) == 0);
+        CHECK(uc.uc_mcontext.pstate == (0x3C5u | 0xF0000000u));
     } else { fprintf(stderr, "未知用例 %s\n", c); return 2; }
     return g_fail;
 }

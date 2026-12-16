@@ -242,11 +242,11 @@ uctx_exe = out / 'snap-uctx'
 r = subprocess.run([x.replace('@SRC', str(uctx_h)).replace('@OUT', str(uctx_exe)) for x in uctx_cmd], capture_output=True, text=True)
 record('uctx-build', r, r.returncode == 0)
 if r.returncode == 0:
-    for case in ['uctx-roundtrip', 'uctx-x18-kept', 'uctx-no-fpsimd']:
+    for case in ['uctx-roundtrip', 'uctx-x18-kept', 'uctx-no-fpsimd', 'uctx-pstate-nzcv']:
         r = subprocess.run([str(uctx_exe), case], capture_output=True, text=True, timeout=30, env=clean_env)
         record(case, r, r.returncode == 0)
 
-# 负对照（本段新用例）：批里去掉 snap_far_none.o 必须报缺定义；同一个目标文件放两份必须报重复；定时线程去掉开关判断 / 一次性标志、图形占位改成「非空即跳过」、装回写 x18 都必须被对应用例拒掉。
+# 负对照（本段新用例）：批里去掉 snap_far_none.o 必须报缺定义；同一个目标文件放两份必须报重复；定时线程去掉开关判断 / 一次性标志、图形占位改成「非空即跳过」、装回写 x18、装回整个换 pstate 都必须被对应用例拒掉。
 print('【负对照开始】', flush=True)
 neg = []
 try:
@@ -274,6 +274,8 @@ try:
     mut('nvn-proc-no-xwrap-gate', hle, 'if (!g_nvn_xwrapped) return 0;', '', nvn_cmd, [(['nvn-before-xwrap'], {})])
     # uctx：装回时也写 x18 → uctx-x18-kept 必须红
     mut('uctx-put-x18', uctx_h, 'if (i != 18) ', '', uctx_cmd, [(['uctx-x18-kept'], {})])
+    # uctx：pstate 整个换成快照里的 cpsr → uctx-pstate-nzcv 必须红
+    mut('put-pstate-full', uctx_h, 'mc->pstate = (mc->pstate & ~(uint64_t)0xF0000000u) | (regs[33] & 0xF0000000u);', 'mc->pstate = regs[33];', uctx_cmd, [(['uctx-pstate-nzcv'], {})])
 finally:
     print('【负对照结束】', flush=True)
 for n, ok in neg: print(f'  negative control {n}:', 'PASS (rejected)' if ok else 'FAIL (not rejected)')
