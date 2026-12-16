@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // Existing ordering cases exercise the generic mode; direct selection has its
 // own real-Bionic fixture in runtime/direct-vk-tests/session_test.c.
@@ -30,7 +31,8 @@ void s2a_fps_start(const char *dir) { assert(dir); }
 // 12-02 补齐 runtime.c 后来接上的外部件（原先这里没有替身，本单测在 main 上链接不过）：一律回中性值、不加行为
 int s2a_android_dguard_launch(uint64_t program_id, const char *game_data_dir, unsigned direct_abi) { (void)program_id; (void)game_data_dir; (void)direct_abi; return 0; }
 unsigned s2a_android_fault_unsupported_record(void) { return 0; }
-int s2a_android_host_publish_running(int (*publish)(void)) { return publish ? publish() : 0; }
+static int g_publish_calls;
+int s2a_android_host_publish_running(int (*publish)(void)) { g_publish_calls++; return publish ? publish() : 0; }
 int s2a_android_stall_off_apply(const char *docs) { (void)docs; return 0; }
 int s2a_android_vk_nvn_guest(void) { return 0; }
 int s2a_capprobe_ensure(void) { return 0; }
@@ -56,6 +58,15 @@ static int is(const char *s) { return !strcmp(mode,s); }
 static void stop(void *host, uint32_t reason, const char *detail) {
     assert(host == &stop_calls && detail && (reason == S2A_HOST_STOP_ERROR || reason == S2A_HOST_STOP_USER)); stop_calls = 1;
 }
+// 即时存档引擎五个入口 + 定时存档的强定义替身（生产里 runtime.c 弱引用它们）：只在 snap-* 用例记顺序；返回值由环境变量 T_SNAP_CHECK / T_SNAP_RESTORE 控制。
+//   s2a_snap_timer_arm 的替身还兼作 snap-stop-before 的停局钩子：它在 runtime.c 的「服务层后停局检查」之后、恢复分支之前被调。
+static int g_snap_calls, g_note[2], g_midway;
+static int snap_env(const char *name) { const char *v = getenv(name); return v ? atoi(v) : 0; }
+const char *s2a_snap_path(const char *v) { return v; }
+int s2a_snap_restore_check(const char *dir) { g_snap_calls++; assert(!strcmp(dir, "/x")); record("check"); return snap_env("T_SNAP_CHECK"); }
+int s2a_snap_restore(const char *dir) { g_snap_calls++; assert(!strcmp(dir, "/x")); record("restore"); return snap_env("T_SNAP_RESTORE"); }
+void s2a_snap_result_note(int ok) { g_snap_calls++; g_note[!!ok]++; }
+void s2a_snap_result_midway(int restarting) { g_snap_calls++; assert(!restarting); g_midway++; }
 static const s2a_host_stop_v1 stop_table = {{sizeof stop_table,S2A_HOST_API_ABI_VERSION},stop};
 static const s2a_host_api_v1 host = {{sizeof host,S2A_HOST_API_ABI_VERSION},S2A_HOST_CAP_STOP,&stop_calls,NULL,NULL,NULL,NULL,NULL,NULL,&stop_table};
 const s2a_host_api_v1 *s2a_host_get(void) { return &host; }
@@ -97,6 +108,10 @@ int s2a_android_services_start(const struct s2a_android_services_request *r, str
     if (is("service-error")) s->error=S2A_SERVICES_GPU;
     if (is("stop-services")) assert(!s2a_android_runtime_request_stop(session));
     return 0;
+}
+void s2a_snap_timer_arm(void) {
+    if (strncmp(mode, "snap-", 5)) return;
+    record("timer"); if (is("snap-stop-before")) assert(!s2a_android_runtime_request_stop(session));
 }
 int s2a_android_services_request_stop(uint64_t id, struct s2a_android_services_status *s) {
     assert(id==session); s->state=S2A_SERVICES_STOP_REQUESTED; record("services-stop"); return 0;
@@ -206,6 +221,8 @@ static void build_descriptor(void) {
     descriptor_bytes = strlen(descriptor_json);
 }
 
+static int g_snap_ret_set;
+static void *snap_run_thread(void *p) { s2a_android_runtime_run(p); g_snap_ret_set = 1; return NULL; }
 int main(int argc,char **argv) {
     assert(argc==2); mode=argv[1]; boot_thread=pthread_self();
     const char *test_tmp = getenv("S2A_TEST_TMP");
@@ -356,6 +373,46 @@ int main(int argc,char **argv) {
                 assert(s2a_direct_attempt_clear(g_v2_state, key) == S2A_ATTEMPT_OK);
             }
         }
+    } else if (!strncmp(mode, "snap-", 5)) {
+        // 即时存档恢复接线（runtime.c run_common）。恢复成功会阻塞不返回，所以 snap-ok 在子线程里跑 run，主线程等到状态后核对再 _exit(0)。
+        const char *names[]={"main","sdk"};
+        static struct s2a_android_runtime_request r;
+        r=(struct s2a_android_runtime_request){
+            .services={sizeof r.services,S2A_ANDROID_SERVICES_ABI,session,(void *)0x123,&host,"/frozen/game","/persistent/session",(void *)0x456,1,0},
+            .module_dir="/frozen/modules",.module_names=names,.module_count=2,.program_id=pid};
+        if (!is("snap-none")) setenv("S2A_SNAP_RESTORE", "/x", 1);
+        if (is("snap-check-fail")) setenv("T_SNAP_CHECK", "-1", 1);
+        if (is("snap-restore-fail")) setenv("T_SNAP_RESTORE", "-1", 1);
+        struct s2a_android_runtime_status s;
+        if (is("snap-ok")) {
+            pthread_t th; assert(!pthread_create(&th, NULL, snap_run_thread, &r));
+            for (int i = 0; i < 500 && !(g_publish_calls && !s2a_android_runtime_status(session, &s) && s.state == S2A_RUNTIME_GUEST_RUNNING); i++) usleep(10000);
+            usleep(200000);   // 再等一会儿：run 要是（错误地）返回了，这里能看到
+            assert(!s2a_android_runtime_status(session, &s) && s.state == S2A_RUNTIME_GUEST_RUNNING && s.last_phase == S2A_RUNTIME_GUEST_RUNNING);
+            assert(!g_snap_ret_set && g_publish_calls == 1 && g_note[1] == 1 && !g_note[0] && !g_midway);
+            assert(!guest_calls && !strstr(trace, "thread") && !strstr(trace, "nnMain") && !strstr(trace, "shutdown"));
+            assert(strstr(trace, "vm-prepare check services timer restore ") && !stop_calls);
+            printf("PASS %s: %s\n", mode, trace); fflush(stdout); _exit(0);
+        }
+        int rc = s2a_android_runtime_run(&r);
+        assert(!s2a_android_runtime_status(session, &s) && s.error == rc);
+        if (is("snap-none")) {
+            // 环境变量没设：五个替身一个都没被调，游戏主线程照常起、照常返回
+            assert(rc == S2A_RUNTIME_RETURNED && !g_snap_calls && !strstr(trace, " check ") && !strstr(trace, "restore"));
+            assert(guest_calls == 1 && strstr(trace, "xstack") && strstr(trace, "nnMain") && !g_publish_calls);
+        } else if (is("snap-check-fail")) {
+            // 核对没过：记 0、环境变量被清、恢复没调；照常开局
+            assert(g_note[0] == 1 && !g_note[1] && !getenv("S2A_SNAP_RESTORE") && !strstr(trace, "restore") && !g_midway);
+            assert(strstr(trace, "vm-prepare check services ") && rc == S2A_RUNTIME_RETURNED && guest_calls == 1 && strstr(trace, "nnMain"));
+        } else if (is("snap-restore-fail")) {
+            // 恢复中途失败：记 midway(0)、不起游戏主线程、回 THREAD
+            assert(rc == S2A_RUNTIME_THREAD && g_midway == 1 && !g_note[0] && !g_note[1] && s.state == S2A_RUNTIME_FAILED);
+            assert(!guest_calls && !strstr(trace, "xstack") && !strstr(trace, "thread") && strstr(trace, "check services timer restore ") && !g_publish_calls);
+        } else if (is("snap-stop-before")) {
+            // 核对和服务层都过了、恢复前才有停局：不调恢复、回 STOP
+            assert(rc == S2A_RUNTIME_STOP && strstr(trace, "check services timer ") && !strstr(trace, "restore") && !guest_calls);
+            assert(!g_note[0] && !g_note[1] && !g_midway && s.state == S2A_RUNTIME_STOP_REQUESTED);
+        } else assert(!"unknown snap mode");
     } else {
         const char *names[]={"main","sdk"};
         struct s2a_android_runtime_request r={

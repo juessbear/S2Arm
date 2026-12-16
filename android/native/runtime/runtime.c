@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // 强引用：游戏目标必须链接真实共享 core 对象，诊断 s2a_native_stub.c 不能提供这些入口。
 int s2a_window_ok(void);
@@ -53,6 +54,17 @@ __attribute__((visibility("hidden"))) int s2a_android_session_log_start(const ch
 __attribute__((weak)) int s2a_android_ui_bind_session(uint64_t);
 // 弱链接[runtime]：s2a_direct_diag_start
 __attribute__((weak)) int s2a_direct_diag_start(const char *, uint64_t);
+// 即时存档恢复（S2A_SNAP_RESTORE）：引擎在 runtime/src/snapshot.c。只链本文件的单测没有引擎，所以弱；五个都在才走恢复，缺一个当没有恢复
+// 弱链接[runtime]：s2a_snap_path
+__attribute__((weak)) const char *s2a_snap_path(const char *);
+// 弱链接[runtime]：s2a_snap_restore_check
+__attribute__((weak)) int s2a_snap_restore_check(const char *);
+// 弱链接[runtime]：s2a_snap_restore
+__attribute__((weak)) int s2a_snap_restore(const char *);
+// 弱链接[runtime]：s2a_snap_result_note
+__attribute__((weak)) void s2a_snap_result_note(int);
+// 弱链接[runtime]：s2a_snap_result_midway
+__attribute__((weak)) void s2a_snap_result_midway(int);
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct s2a_android_runtime_status g_status;
@@ -61,6 +73,14 @@ static int g_used, g_services_ready, g_services_attempted;
 static struct s2a_guest_main_args g_guest_args;
 
 static int stop_requested(void) { return s2a_android_host_stop_requested(); }
+// 快照目录：S2A_SNAP_RESTORE 非空且引擎五个入口都在才回目录，否则 NULL（NULL 时恢复分支全部不走）
+static const char *snap_restore_dir(void) {
+    const char *v = getenv("S2A_SNAP_RESTORE");
+    if (!v || !*v || !s2a_snap_path || !s2a_snap_restore_check || !s2a_snap_restore ||
+        !s2a_snap_result_note || !s2a_snap_result_midway) return NULL;
+    const char *d = s2a_snap_path(v);
+    return d && *d ? d : NULL;
+}
 static void phase(uint32_t state) {
     pthread_mutex_lock(&g_lock);
     g_status.state = state;
@@ -340,6 +360,19 @@ static int run_common(const struct s2a_android_runtime_request *r,
         snprintf(sdk_why, sizeof sdk_why, "required SDK entry missing: none of the %d SDK entries exist "
                  "(非任天堂 SDK 程序：不是用官方 SDK 编的，起局方式不同，目前不支持)", (int)SDK_ENTRIES);
     if (absent) return failed(S2A_RUNTIME_SDK, 0, sdk_why);
+    // 即时存档恢复：服务层起来前、还没碰存档目录的最后一个点先核清单；核对没过就照常开局（同苹果 host_main.c）
+    {
+        const char *sr = snap_restore_dir();
+        if (sr) {
+            if (s2a_snap_restore_check(sr)) {
+                s2a_snap_result_note(0);
+                fprintf(stderr, "[s2a] 即时存档恢复：核对没过，这局照常开局（结果已写 snap_result.tsv）\n");
+                unsetenv("S2A_SNAP_RESTORE");
+            } else {
+                fprintf(stderr, "[s2a] 即时存档恢复：核对通过，起服务层后按快照恢复（不起游戏主线程）\n");
+            }
+        }
+    }
     if (stop_requested()) return failed(S2A_RUNTIME_STOP, 0, "stop before services");
     struct s2a_android_services_status services = {sizeof services, S2A_ANDROID_SERVICES_ABI, r->services.session_id, 0, 0};
     // 调用 Start 前就置 attempted（main 的时机）：一旦调用过，收局就要核验 managed 清理结果（含部分成功的 Start）。
@@ -370,6 +403,24 @@ static int run_common(const struct s2a_android_runtime_request *r,
     // 调试定时存档（S2A_SNAP_AT / S2A_SNAP_DIR）：这两个变量由调试入口 s2arm.debug_env 在库装载之后才写进环境，构造期读不到，所以在起游戏线程前再让它读一次。
     //   开关 debug.s2a.snap 关时不起线程；构造期已起过也不重复（runtime/src/snapshot.c）。弱引用：只链本文件的单测没有引擎；游戏目标一定有（Runtime.cmake 的 core 列表有 snapshot）
     { void s2a_snap_timer_arm(void) __attribute__((weak)); if (s2a_snap_timer_arm) s2a_snap_timer_arm(); }
+    // 即时存档恢复：恢复出来的线程替代游戏主线程（同苹果 host_main.c 用 s2a_snap_restore 代替 start_guest_thread）
+    const char *snap_dir = snap_restore_dir();
+    if (snap_dir) {
+        pthread_attr_destroy(&attr);
+        if (!s2a_android_host_try_enter_guest()) return failed(S2A_RUNTIME_STOP, 0, "stop before snapshot restore");
+        if (s2a_snap_restore(snap_dir)) {
+            fprintf(stderr, "[s2a] 【红】即时存档恢复失败（原因见上面的红行）：不起游戏，结束这一局；存档目录未被改动\n");
+            s2a_snap_result_midway(0);
+            return failed(S2A_RUNTIME_THREAD, 0, "snapshot restore failed; guest not started; save dir untouched");
+        }
+        s2a_snap_result_note(1);
+        phase(S2A_RUNTIME_GUEST_RUNNING);
+        rc = s2a_android_runtime_publish_running();
+        if (rc) return rc;
+        // 阻塞不返回：返回会让 run_game 调 s2a_host_shutdown 结束进程；恢复出来的线程里没有能 join 的游戏主线程；
+        // 收局由 stop_game 看到 GUEST_RUNNING 后调 s2a_host_shutdown
+        for (;;) pause();
+    }
     if (!rc) rc = pthread_create(&guest, &attr, enter_guest, &g_guest_args);
     pthread_attr_destroy(&attr);
     if (rc) return failed(S2A_RUNTIME_THREAD, 0, "guest thread creation failed");

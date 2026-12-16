@@ -28,7 +28,8 @@ cases = ["invalid", "long-path", "window", "selfcheck", "signals", "writers-init
          "service-error", "stop-load", "stop-services", "vk-prepare", "ready", "args", "source-ready", "source-no-npdm", "source-relative-npdm",
          "v2-invalid", "v2-generic", "v2-direct", "v2-direct-manual", "v2-leftover",
          "v2-frontend-missing", "v2-manual-direct-no-descriptor", "v2-bad-descriptor", "v2-manual-bad-descriptor",
-         "v2-title-mismatch", "v2-manual-title-mismatch", "v2-closure-stale", "v2-closure-same"]
+         "v2-title-mismatch", "v2-manual-title-mismatch", "v2-closure-stale", "v2-closure-same",
+         "snap-none", "snap-ok", "snap-check-fail", "snap-restore-fail", "snap-stop-before"]
 results = []
 for case in cases:
     r = subprocess.run([str(exe), case], capture_output=True, text=True, timeout=10)
@@ -105,3 +106,24 @@ finally:
 if r.returncode == 0:
     raise SystemExit("FAIL: stale-library negative control did not reject the mutant")
 print(f"负对照·预期：negative control: PASS (stale library kept is rejected, exit {r.returncode})")
+
+# 负控：核对没过时不清 S2A_SNAP_RESTORE，snap-check-fail 必须变红（清掉它，后面的恢复分支才不走、照常开局）。
+old = 'unsetenv("S2A_SNAP_RESTORE");'
+assert source.count(old) == 1
+mutant = out / "runtime-keep-snap-env.c"
+mutant.write_text(source.replace(old, ""))
+bad = out / "runtime-keep-snap-env"
+print("【负对照开始】", flush=True)
+try:
+    subprocess.run(base + [str(test), str(mutant), str(guest)] + [str(p) for p in direct] + ["-o", str(bad)], check=True)
+    # 变异下环境变量没清：恢复分支照走、恢复成功后阻塞不返回，用例卡住；超时同样算被拒（正常不会卡）
+    try:
+        r = subprocess.run([str(bad), "snap-check-fail"], capture_output=True, text=True, timeout=3)
+        verdict = r.returncode
+    except subprocess.TimeoutExpired:
+        verdict = "timeout"
+finally:
+    print("【负对照结束】", flush=True)
+if verdict == 0:
+    raise SystemExit("FAIL: snap-check-fail negative control did not reject the mutant")
+print(f"负对照·预期：negative control: PASS (check-fail without unsetenv is rejected, {verdict})")
