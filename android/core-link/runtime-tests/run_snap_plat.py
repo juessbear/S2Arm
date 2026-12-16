@@ -2,7 +2,7 @@
 # 即时存档平台接缝（runtime/src/snap_plat.h）Linux 段主机单测：逐例编译运行 snap_plat_test.c，LZ4 源码取自 prepare_deps.py 的产物
 import argparse,json,os,pathlib,subprocess
 root=pathlib.Path(__file__).resolve().parents[3]
-CASES=['apply','apply-nothread','cond','exe','free','footprint','res-unit','res-swap','region','obj','alias','alias-span','region-16k','region-16k-code','region-16k-nodup','region-16k-tinycode','alias-reserve-zero','alias-private-data','far-none-roundtrip','far-none-reject','swap-in','probe','extent-memfd','extent-tail','nocache','clone','lz4']
+CASES=['apply','apply-nothread','cond','exe','free','footprint','program-id','mem-avail','res-unit','res-swap','region','obj','alias','alias-span','region-16k','region-16k-code','region-16k-nodup','region-16k-tinycode','alias-reserve-zero','alias-private-data','far-none-roundtrip','far-none-reject','swap-in','probe','extent-memfd','extent-tail','nocache','clone','lz4']
 def find_lz4():
     cands=[]
     if os.environ.get('S2A_REWRITER_DEPS'):cands.append(pathlib.Path(os.environ['S2A_REWRITER_DEPS']))

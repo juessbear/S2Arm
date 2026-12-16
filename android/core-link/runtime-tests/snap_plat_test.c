@@ -80,6 +80,24 @@ static int t_footprint(void) {
     return 0;
 }
 
+// 本款程序号：Linux 段取 svc_mem.c 的 s2a_program_id；这里给强定义当替身，回一个哨兵值，断言接缝原样回它
+#define PROG_SENTINEL 0x0100A0F001234000ull
+uint64_t s2a_program_id(void) { return PROG_SENTINEL; }
+static int t_program_id(void) {
+    uint64_t v = snap_plat_program_id();
+    if (v != PROG_SENTINEL) FAIL("program-id：回 %#llx，期望 %#llx", (unsigned long long)v, (unsigned long long)PROG_SENTINEL);
+    return 0;
+}
+// 宿主余量：MemAvailable，> 0 且不超过整机内存（sysinfo）
+#include <sys/sysinfo.h>
+static int t_mem_avail(void) {
+    struct sysinfo si; if (sysinfo(&si) != 0) FAIL("mem-avail：sysinfo 失败 errno=%d", errno);
+    uint64_t total = (uint64_t)si.totalram * si.mem_unit, v = snap_plat_mem_avail();
+    if (v == 0) FAIL("mem-avail：回 0");
+    if (v > total) FAIL("mem-avail：回 %llu 超过整机内存 %llu", (unsigned long long)v, (unsigned long long)total);
+    return 0;
+}
+
 #define U ((size_t)SNAP_PLAT_UNIT)
 // 映射 units 个 16 KiB 单位、起址按 16 KiB 对齐：先占 units + 1 个单位，剪掉对齐余量（尾部总留一段空，不与后面的映射合并），再 MAP_FIXED 盖上
 static uint8_t *map16(size_t units, int prot, int flags, int fd, off_t off) {
@@ -514,7 +532,7 @@ static int t_lz4(void) {
 int main(int argc, char **argv) {
     static const struct { const char *name; int (*fn)(void); } cases[] = {
         {"apply", t_apply}, {"apply-nothread", t_apply_nothread}, {"cond", t_cond},
-        {"exe", t_exe}, {"free", t_free}, {"footprint", t_footprint},
+        {"exe", t_exe}, {"free", t_free}, {"footprint", t_footprint}, {"program-id", t_program_id}, {"mem-avail", t_mem_avail},
         {"res-unit", t_res_unit}, {"res-swap", t_res_swap}, {"region", t_region}, {"obj", t_obj}, {"alias", t_alias}, {"alias-span", t_alias_span}, {"probe", t_probe},
         {"region-16k", t_region_16k}, {"region-16k-code", t_region_16k_code}, {"region-16k-nodup", t_region_16k_nodup}, {"region-16k-tinycode", t_region_16k_tinycode}, {"alias-reserve-zero", t_alias_reserve_zero}, {"alias-private-data", t_alias_private_data},
         {"far-none-roundtrip", t_far_none_roundtrip}, {"far-none-reject", t_far_none_reject}, {"swap-in", t_swap_in},

@@ -55,6 +55,12 @@ static inline int snap_plat_free_bytes(int fd, uint64_t *out) {
     *out = (uint64_t)s.f_bavail * (uint64_t)s.f_bsize;
     return 0;
 }
+// 本款程序号（NPDM 的程序号）：苹果取 runtime/src/gfxmode.c 的 s2a_npdm_program_id
+uint64_t s2a_npdm_program_id(void);
+static inline uint64_t snap_plat_program_id(void) { return s2a_npdm_program_id(); }
+// 宿主还能用的内存字节数：苹果取 runtime/src/hostmem_apple.c 的 s2a_host_mem_avail（iPhone：os_proc_available_memory；Mac：空闲 + 可回收页）
+uint64_t s2a_host_mem_avail(void);
+static inline uint64_t snap_plat_mem_avail(void) { return s2a_host_mem_avail(); }
 // 进程实占（phys_footprint，MB）；0 = 取不到
 static inline uint64_t snap_plat_footprint_mb(void) {
     task_vm_info_data_t vi; mach_msg_type_number_t c = TASK_VM_INFO_COUNT;
@@ -202,6 +208,21 @@ static inline int snap_plat_free_bytes(int fd, uint64_t *out) {
     return 0;
 }
 
+// 本款程序号：runtime/src/svc_mem.c 的 s2a_program_id（NPDM ACI0 的程序号，安卓起局已在用，见 android/native/runtime/runtime.c）；
+//   安卓没有苹果的 s2a_npdm_program_id（gfxmode.c 不在安卓核心里），也不另定义它：别处对它的弱引用会因此改变行为
+uint64_t s2a_program_id(void);
+static inline uint64_t snap_plat_program_id(void) { return s2a_program_id(); }
+// 宿主还能用的内存字节数：/proc/meminfo 的 MemAvailable（kB，内核估的「不换出就能给新进程用」的量）；读不到退回 sysconf(_SC_AVPHYS_PAGES) * 页大小
+static inline uint64_t snap_plat_mem_avail(void) {
+    FILE *f = fopen("/proc/meminfo", "r"); char line[128]; unsigned long long kb;
+    if (f) {
+        while (fgets(line, sizeof line, f))
+            if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) { fclose(f); return (uint64_t)kb << 10; }
+        fclose(f);
+    }
+    long pg = sysconf(_SC_AVPHYS_PAGES), sz = sysconf(_SC_PAGESIZE);
+    return pg > 0 && sz > 0 ? (uint64_t)pg * (uint64_t)sz : 0;
+}
 // /proc/self/status 的 VmRSS + VmSwap（kB）右移 10 得 MB；0 = 取不到
 static inline uint64_t snap_plat_footprint_mb(void) {
     FILE *f = fopen("/proc/self/status", "r"); char line[128]; uint64_t kb = 0;

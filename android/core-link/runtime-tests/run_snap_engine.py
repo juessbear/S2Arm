@@ -81,7 +81,9 @@ def find_lz4():
     raise SystemExit('缺 LZ4 4.4.5 源码：先跑 python3 runtime/rewriter/prepare_deps.py build/rewriter-deps（或 --lz4-dir）')
 lz4 = a.lz4_dir.resolve() if a.lz4_dir else find_lz4()
 # 游戏目标的运行时源（Runtime.cmake）：本批在宿主上逐个编成目标文件。不带 -Werror：gcc 不认 snapdel.c 的 weak_import（NDK clang 认，crash.c / loader.c 同写法）
-BATCH = [('runtime/src/' + n + '.c') for n in ['snapshot', 'snapdel', 'snaprelaunch', 'thread', 'svc_mem', 'loader', 'snapsw', 'vawin']] + ['android/native/runtime/snap_far_none.c']
+BATCH = [('runtime/src/' + n + '.c') for n in ['snapshot', 'snapdel', 'snaprelaunch', 'thread', 'svc_mem', 'loader', 'snapsw', 'vawin',
+                                                       # 下面五个是 snapshot.o / snapdel.o 强引用的 s2a_* 的定义处（cpatch / fps / widen：s2a_*_snap_*；os：s2a_guest_clock_set；session：s2a_host_restart / s2a_host_session_state），都在 Runtime.cmake 的 core 列表里、宿主编得过，所以并进批里，不留白名单
+                                                       'cpatch', 'fps', 'os', 'session', 'widen']] + ['android/native/runtime/snap_far_none.c', 'runtime/src/s2a_sha256.c']   # s2a_sha256.c：LinkSources.cmake 的 nvk 清单（游戏目标经 s2a_android_direct_core 带进来）
 OTHER = ['android/native/memory.c']   # 照 prebuilt_host.sh：vawin_android.inc 要 memory.c（s2a_android_reserve_at / _ladder）；它在独立目标 s2arm_android_memory，不在 Runtime.cmake 的核心源里
 LZ4C = lz4 / 'lz4.c'
 def compile_batch(tag, plat_flags):
@@ -105,7 +107,8 @@ clean_env = {k: v for k, v in os.environ.items() if not k.startswith('S2A_')}
 cm = (root / 'android/core-link/Runtime.cmake').read_text(encoding='utf-8')
 gs = cm.split('function(s2a_android_game_sources', 1)[1].split('endfunction', 1)[0]   # 游戏源清单函数体（鸿蒙经同一个函数）
 core_words = gs.split('set(core', 1)[1].split(')', 1)[0].split() if 'set(core' in gs else []
-miss = [f'core 列表缺 {n}' for n in ['thread', 'svc_mem', 'loader', 'snapsw', 'vawin', 'snapshot', 'snapdel', 'snaprelaunch'] if n not in core_words]
+miss = [f'core 列表缺 {n}' for n in ['thread', 'svc_mem', 'loader', 'snapsw', 'vawin', 'snapshot', 'snapdel', 'snaprelaunch', 'cpatch', 'fps', 'os', 'session', 'widen'] if n not in core_words]
+if 'runtime/src/s2a_sha256.c' not in (root / 'android/core-link/LinkSources.cmake').read_text(encoding='utf-8'): miss.append('LinkSources.cmake 没有 s2a_sha256.c')
 miss += [f'源表缺 {x}' for x in ['android/native/runtime/snap_far_none.c', 'lz4-4.4.5/lz4libs/lz4.c'] if x not in gs]
 props = cm.split('function(s2a_android_snap_options', 1)[1].split('endfunction', 1)[0] if 'function(s2a_android_snap_options' in cm else ''
 if not ('set_source_files_properties' in props and 'INCLUDE_DIRECTORIES' in props and 'snapshot.c' in props and 'lz4.c' in props): miss.append('s2a_android_snap_options 没给 snapshot.c / lz4.c 配 lz4libs 的 INCLUDE_DIRECTORIES')
@@ -118,7 +121,7 @@ def closure_check(objs):
     """回 (snapshot.o / snapdel.o 强引用而这批里没有定义的名字, 同名强定义)：全由 nm 算出来"""
     rows = [(o, nm_rows(o)) for o in objs]   # 列表不是字典：同一个目标文件放两份要算两份
     defs = {r[2] for _, rs in rows for r in rs if len(r) == 3 and r[1] in 'TDB'}
-    gate = lambda n: n.startswith(('s2a_snap_', 's2a_far_')) or n == 's2a_guest_fd'
+    gate = lambda n: n.startswith('s2a_')   # 全部 s2a_ 强引用（含 s2a_snap_* / s2a_far_* / s2a_guest_fd）：只卡前缀小名单时，s2a_host_mem_avail / s2a_npdm_program_id（苹果专属、安卓没有）漏过去了
     unresolved = sorted({r[1] for o, rs in rows if o.stem in ('lc-android-snapshot', 'lc-android-snapdel') for r in rs if len(r) == 2 and r[0] == 'U' and gate(r[1])} - defs)
     owners = {}
     for o, rs in rows:
@@ -127,7 +130,7 @@ def closure_check(objs):
     return unresolved, {n: v for n, v in owners.items() if len(v) > 1}
 if not droid_fails:
     unresolved, dups = closure_check(droid_objs)
-    if unresolved: bad += f'snapshot.o / snapdel.o 强引用、这批里没有定义：{unresolved}\n'
+    if unresolved: bad += f'snapshot.o / snapdel.o 的 s2a_ 强引用、这批里没有定义（要么把定义它的安卓游戏源并进 BATCH，要么在这里写带 文件:行 的白名单）：{unresolved}\n'
     if dups: bad += f'这批目标文件有同名强定义：{dups}\n'
     # runtime.c 起游戏线程前弱引用 s2a_snap_timer_arm：只链本文件的单测没有它，所以弱；游戏目标里必须有强定义，这里单查
     if not any(len(r) == 3 and r[1] == 'T' and r[2] == 's2a_snap_timer_arm' for o in droid_objs for r in nm_rows(o)): bad += '这批里没有 s2a_snap_timer_arm 的强定义（runtime.c 弱引用它）\n'

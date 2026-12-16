@@ -27,7 +27,6 @@
 #include <unistd.h>
 
 const s2a_layout *s2a_layout_get(void);
-uint64_t s2a_npdm_program_id(void);
 int s2a_snap_svcmem_save(FILE *f);
 int s2a_snap_shared_ranges(uint64_t *b, uint64_t *n, int max);
 int s2a_snap_freeze(int timeout_ms, int *nthr, int *nst);
@@ -195,7 +194,7 @@ static void current_id(snap_id *id) {
     snprintf(id->build, sizeof id->build, "%s", s2a_main_build_id());
     if (!g_exe_hash[0]) exe_hash();
     snprintf(id->exe, sizeof id->exe, "%s", g_exe_hash);
-    snprintf(id->prog, sizeof id->prog, "%016llx", (unsigned long long)s2a_npdm_program_id());
+    snprintf(id->prog, sizeof id->prog, "%016llx", (unsigned long long)snap_plat_program_id());
     uint64_t b, s; s2a_window_get(&b, &s); snprintf(id->win, sizeof id->win, "%#llx+%#llx", (unsigned long long)b, (unsigned long long)s);
     layout_hash(s2a_layout_get(), id->layout);
     save_dir_hash(id->save, &id->save_n);
@@ -330,7 +329,6 @@ static _Atomic int g_snap_abandoned;   // 看门狗放弃了这次存档（定�
 // 读完就放开游戏：g_dm_read_done 非空时，dump_mem 在游戏内存全部读出、压好那一刻调它（snap_take_ 设成 snap_read_done：核对阻塞请求、放开游戏），
 //   之后只写自己缓冲里的数据、不再读游戏内存；回非零 = 这次存档作废（剩下的不写）
 static int (*g_dm_read_done)(void);
-uint64_t s2a_host_mem_avail(void);   // hostmem_apple.c（下面看门狗一节也声明了一次）
 static struct { double comp, wait, rest; uint64_t cap, peak, left, free_b; int free_known, tight; } g_dm_wq;   // 写盘队列的账（进日志）：压缩、压缩途中等写盘、读完后写完剩下的（秒）；队列上限、峰值、读完那一刻还没写的（字节）；
 //   读完那一刻存档所在盘的物理空闲（字节）、查没查到、是否因为盘快满没提前放开
 static useconds_t g_dm_slow_us; static void dm_test_slow(size_t n) { (void)n; usleep(g_dm_slow_us); }   // 实测用，见 S2A_SNAP_TEST_WQ_SLOW_MS
@@ -464,7 +462,7 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
     // 写盘队列（snap_wq.h）：队列里最多等着「离单进程内存上限的四分之一」、封顶 1 GB，超过了下一批压缩先等写盘。不设下限：
     //   内存紧的机器上限小，退化成写完一批再压下一批（同原先；一批自己最多 512 MB 的缓冲原先就有）
     memset(&g_dm_wq, 0, sizeof g_dm_wq);
-    snap_wq wq; { uint64_t qcap = s2a_host_mem_avail() / 4; if (qcap > (1024ull << 20)) qcap = 1024ull << 20;
+    snap_wq wq; { uint64_t qcap = snap_plat_mem_avail() / 4; if (qcap > (1024ull << 20)) qcap = 1024ull << 20;
                   snap_wq_start(&wq, &dw, (size_t)qcap, &g_snap_abandoned); g_dm_wq.cap = qcap; }
     { const char *sl = getenv("S2A_SNAP_TEST_WQ_SLOW_MS"); g_dm_slow_us = sl ? (useconds_t)atoi(sl) * 1000 : 0; if (g_dm_slow_us) wq.delay = dm_test_slow; }   // 实测用：写盘线程每段写之前停这么多毫秒（模拟盘慢，看放开后游戏受不受影响）
     // 2) 并行压缩、按序交写盘队列（每批 64 段）
@@ -553,12 +551,11 @@ static _Atomic uint64_t g_snap_tick;
 static _Atomic int g_snap_done_once, g_snap_abandoned, g_snap_dog_on;
 static _Atomic uint64_t g_snap_early_ns;   // 诊断：这次存档读完就放开游戏的时刻（snap_plat_now_ns 纳秒；0 = 没放开 / 已收尾），看门狗据此抓「放开后迟迟写不完」的线程现场
 // 逐层实占（存档途中被系统按内存收掉的诊断，玩家包也开）：每层一行「进入时实占 / 层内峰值 / 层内离上限最少」，层内长循环的进度报点顺手采样。
-//   一次存档约 20 行。离上限 = s2a_host_mem_avail（iPhone：os_proc_available_memory；Mac：系统随时能收回给本进程的部分）。只在存档 / 恢复线程上调（两者不同时跑）
-uint64_t s2a_host_mem_avail(void);   // hostmem_apple.c
+//   一次存档约 20 行。离上限 = snap_plat_mem_avail（苹果取 s2a_host_mem_avail；iPhone：os_proc_available_memory；Mac：系统随时能收回给本进程的部分）。只在存档 / 恢复线程上调（两者不同时跑）
 static const char *g_fp_layer; static uint64_t g_fp_in, g_fp_peak, g_fp_minav, g_fp_said;   // g_fp_said：本层上次「涨到」行的实占
 static void snap_fp_sample(uint64_t *fp, uint64_t *av) {
     *fp = snap_plat_footprint_mb();
-    *av = s2a_host_mem_avail() >> 20;
+    *av = snap_plat_mem_avail() >> 20;
 }
 static void snap_fp_flush(void) {
     if (g_fp_layer) LOG("即时存档实占：「%s」进入 %llu MB、层内峰值 %llu MB、层内离上限最少 %llu MB", g_fp_layer,
