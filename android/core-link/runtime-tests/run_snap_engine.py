@@ -234,6 +234,39 @@ if start is not None and UNSETTLED in start: bad.append('苹果段的 s2a_snap_t
 r.stderr += ''.join(x + '\n' for x in bad)
 record('snap-thread-apple', r, r.returncode == 0 and not bad)
 
+# snap-freeze-android / snap-thaw-android / snap-freeze-apple（阶段 3c）：安卓冻结 0.5 秒后每 10 ms 给没到门的线程发 SIGURG，停在游戏代码里的（pmach）
+#   从信号帧取现场（snap_uc_get 成功才记 RUN）；解冻先清 snap_run 再清 g_snap_frz。同上，去掉 #include 后按 __ANDROID__=1 解 #if 核函数体。
+#   苹果段与改动前（b7a26ab80）逐 token 比：存 token 序列的 sha256，浅克隆里没有那个提交也能比
+import hashlib, re
+FREEZE, THAW, GATE = 'int s2a_snap_freeze(int timeout_ms, int *nthr, int *nst)', 'void s2a_snap_thaw(void)', 'void s2a_gate_stop(uint64_t *regs, uint64_t orig)'
+def pp(text, plat):
+    s = ''.join(l for l in text.splitlines(True) if not l.lstrip().startswith('#include'))
+    return subprocess.run([a.cc, '-E', '-P', '-undef', f'-D{plat}=1', '-x', 'c', '-'], input=s, capture_output=True, text=True)
+def order(b, *keys):   # 每个锚点都要找得到（缺锚点算红），再比先后
+    ps = [b.find(k) for k in keys]
+    return [f'找不到 {k}' for k, p in zip(keys, ps) if p < 0] or ([] if ps == sorted(ps) else [f'先后不对：{" < ".join(keys)}（位置 {ps}）'])
+def freeze_bad(text):
+    r = pp(text, '__ANDROID__'); b = fn_body(r.stdout, FREEZE) if r.returncode == 0 else None; g = fn_body(r.stdout, GATE) if r.returncode == 0 else None
+    if b is None or g is None: return [f'预处理失败或找不到 s2a_snap_freeze / s2a_gate_stop：{r.stderr[-300:]}']
+    bad = [f's2a_snap_freeze 缺 {x}' for x in ['pthread_kill(t->pt, SIGURG)', '500000000', '10000000', 't->pmach', 'paused_ack', '!t->exited && t->pt'] if x not in b]
+    bad += order(b, 'if (snap_uc_get(', 'snap_run = 1')
+    bad += [x for x in ['取现场在阶段 3c'] if x in b]
+    bad += [f'没到齐的原因缺「{x}」' for x in ['在系统调用里', 'pmach=0', '信号帧缺 FPSIMD'] if x not in b]
+    bad += ['s2a_gate_stop: ' + x for x in order(g, 'pmach = 0', 'pause_park(')]   # 门里停放不在游戏代码上：上一次抢占留下的 pmach 不能让冻结把旧信号帧当现场
+    return bad
+def thaw_bad(text):
+    r = pp(text, '__ANDROID__'); b = fn_body(r.stdout, THAW) if r.returncode == 0 else None
+    return [f'预处理失败或找不到 s2a_snap_thaw：{r.stderr[-300:]}'] if b is None else order(b, 'snap_run = 0', 'atomic_store(&g_snap_frz, 0)')
+def apple_sha(text):
+    r = pp(text, '__APPLE__'); bs = [fn_body(r.stdout, s) for s in (FREEZE, THAW, GATE)] if r.returncode == 0 else [None]
+    if None in bs: return None
+    return hashlib.sha256('\x00'.join(re.findall(r'"(?:\\.|[^"\\])*"|\w+|\S', ''.join(bs))).encode()).hexdigest()
+APPLE_BASE_SHA = 'b8fc965e0c999e7a557b02b9a92c0532fbc43b062275878a6248c32ff741edee'   # b7a26ab80 上 s2a_snap_freeze + s2a_snap_thaw + s2a_gate_stop 的苹果 token 序列
+tc = thread_c.read_text(encoding='utf-8')
+for case, bad in [('snap-freeze-android', freeze_bad(tc)), ('snap-thaw-android', thaw_bad(tc))]:
+    r = fake(not bad, ''.join(x + '\n' for x in bad)); record(case, r, not bad)
+sha = apple_sha(tc); r = fake(sha == APPLE_BASE_SHA, f'苹果 token 序列 sha256 {sha}，BASE {APPLE_BASE_SHA}\n'); record('snap-freeze-apple', r, sha == APPLE_BASE_SHA)
+
 # uctx-*：信号帧（ucontext_t）与快照寄存器互换（runtime/src/snap_uctx.h），本机编、真信号往返；不是 Linux aarch64 时测试自己打 SKIP 回 0。
 #   -include @SRC：负对照把头文件换成变异体，测试里的 #include "snap_uctx.h" 由同名防重宏挡掉
 uctx_h = root / 'runtime/src/snap_uctx.h'
@@ -276,6 +309,11 @@ try:
     mut('uctx-put-x18', uctx_h, 'if (i != 18) ', '', uctx_cmd, [(['uctx-x18-kept'], {})])
     # uctx：pstate 整个换成快照里的 cpsr → uctx-pstate-nzcv 必须红
     mut('put-pstate-full', uctx_h, 'mc->pstate = (mc->pstate & ~(uint64_t)0xF0000000u) | (regs[33] & 0xF0000000u);', 'mc->pstate = regs[33];', uctx_cmd, [(['uctx-pstate-nzcv'], {})])
+    # 冻结：snap_run = 1 挪到 snap_uc_get( 判断之前 → snap-freeze-android 必须拒；解冻：删掉清 snap_run 那段 → snap-thaw-android 必须拒
+    def tmut(old, new): assert tc.count(old) == 1, f'{old!r} 出现 {tc.count(old)} 次'; return tc.replace(old, new)
+    GET, SET = 'if (snap_uc_get(&t->paused_context', 't->snap_run = 1; LOG("即时存档：线程 id %llu 停在游戏代码 %#llx（忙等不进门），SIGURG'
+    neg.append(('freeze-run-before-get', bool(freeze_bad(tmut(SET, SET[len('t->snap_run = 1; '):]).replace(GET, 't->snap_run = 1; ' + GET)))))
+    neg.append(('thaw-no-clear', bool(thaw_bad(tmut('glock(); for (thr_t *t = g_all; t; t = t->all) t->snap_run = 0; pthread_mutex_unlock(&G);', '')))))
 finally:
     print('【负对照结束】', flush=True)
 for n, ok in neg: print(f'  negative control {n}:', 'PASS (rejected)' if ok else 'FAIL (not rejected)')

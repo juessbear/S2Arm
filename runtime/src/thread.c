@@ -103,7 +103,7 @@ typedef struct thr {
     // 发信号攒到返回游戏前才叫醒（wake_flush）：wl_on = 这次系统调用可以攒，wl = 攒着的；sigs = 还有几次唤醒没发到本线程（最高位 = 已经有人想释放）；
     struct { struct thr *t; int kq; } wl[WL_MAX]; int wl_n, wl_on; _Atomic uint32_t sigs;
     // 即时存档：冻结时停在游戏原代码里（忙等，不进门）的线程被 Mach 挂住，记下完整寄存器现场（恢复时装回、从原指令接着跑）
-    int snap_run; struct snap_mach_ctx *snap_mc;   // 即时存档：Mach 挂住时的现场（用时才分配；开关关着恒空）。安卓不挂起游戏代码里的线程（阶段 3c 取现场），两者恒为 0
+    int snap_run; struct snap_mach_ctx *snap_mc;   // 即时存档：Mach 挂住时的现场（用时才分配；开关关着恒空）。安卓是冻结时 SIGURG 停在游戏代码里、从信号帧取的现场（解冻清 snap_run）
 #if defined(__APPLE__)
     mach_port_t mport;
     int kqw, kqfd; // Apple timed waits use this thread-owned kqueue.
@@ -1700,6 +1700,7 @@ static void on_preempt(int sig, siginfo_t *si, void *ctx) {
     if (atomic_load(&android_vm_epoch) && atomic_load(&android_vm_owner) != me) android_vm_park(me);
     // Capture even ordinary preemption: pause can be requested before the
     // normal-context callback runs. Never export rewritten-stub scratch regs.
+    // 即时存档冻结（s2a_snap_freeze）也靠这里：pmach 时拷下的信号帧就是停住后存进快照的 RUN 现场（snap_uc_get）；补丁岛 PC 不停，冻结方 10 ms 后重发
     me->pmach = pc_in_guest_text(pc);
     if (me->pmach) memcpy(&me->paused_context, uc, sizeof *uc);
     if (s2a_android_fault_redirect_call(ctx, android_preempt_resume, me) != 1) _exit(126);
@@ -2229,6 +2230,10 @@ void s2a_gate_stop(uint64_t *regs, uint64_t orig) {
     if (!atomic_load(&t->pause) && !(atomic_load(&g_frz) && !atomic_load(&g_snap_frz))) return;
     uint64_t *sr = t->svc_regs, sp = t->svc_pc; int had = t->held_core != 0;
     t->svc_regs = regs; t->svc_pc = orig; t->park_at = 0;
+#if !defined(__APPLE__)
+    // 安卓的 pmach 只在 on_preempt 里置、恢复时不清：上一次抢占留下的 1 会让取上下文（thr_context3）与即时存档冻结把旧信号帧当成这次停住的现场
+    t->pmach = 0;
+#endif
     pause_park(t);
     t->svc_regs = sr; t->svc_pc = sp;
     if (had) core_acquire(t);
@@ -2764,10 +2769,10 @@ int s2a_guest_pause_all(void) {
 //   在系统调用里正在处理（in_svc、无等待）或在宿主函数里的算「未到」，继续等；超时不致命，记下未到的线程。返回到齐用时（微秒，-1 = 超时）
 // ---------- 即时存档：冻结到「门里」安全点并抓线程现场 / 句柄表 ----------
 // 安全点只认门里的四种：入口停（park_at 1，门帧是入参）、出口停（2，门帧是返回值）、内核等待中（未被唤醒）、SleepThread 睡着。
-//   不 Mach 挂起游戏代码里的线程（现场不在门帧里），冻结期间它们跑到下一次系统调用入口自己停；宿主函数回客体处不停（s2a_guest_return 看 g_snap_frz）。
+//   0.5 秒后还没到门、停在游戏原代码里忙等的：苹果 Mach 挂住取现场，安卓发 SIGURG 让它停进 pause_park、从信号帧取现场（RUN）；宿主函数回客体处不停（s2a_guest_return 看 g_snap_frz）。
 // 成功回 0 并保持冻结（g_frz、g_snap_frz 不清；调用方存完就退出进程）；超时回 -1 并放开
 static uint64_t tsd_slot(thr_t *t, pthread_key_t k);
-enum { SNAP_T_ENTRY = 1, SNAP_T_EXIT = 2, SNAP_T_WAIT = 3, SNAP_T_SLEEP = 4, SNAP_T_DEAD = 5, SNAP_T_UNSTARTED = 6, SNAP_T_RUN = 7 };   // RUN：停在游戏原代码里、Mach 挂住
+enum { SNAP_T_ENTRY = 1, SNAP_T_EXIT = 2, SNAP_T_WAIT = 3, SNAP_T_SLEEP = 4, SNAP_T_DEAD = 5, SNAP_T_UNSTARTED = 6, SNAP_T_RUN = 7 };   // RUN：停在游戏原代码里（苹果 Mach 挂住，安卓 SIGURG 停住）
 static int snap_state_raw(thr_t *t);
 // 门帧没有切栈槽 = 在宿主栈上进的门（如 NVN 命令内存回调里调游戏函数、游戏函数再进门）：帧下面是宿主返回地址，快照存不下，不算安全点，等它出来再冻
 static int snap_state(thr_t *t) {   // 持 G
@@ -2801,6 +2806,9 @@ void s2a_snap_thaw(void) {
 #if defined(__APPLE__)
     // 冻结时代放过核的（off_guest 标着）：放开前先挂抢占信号，回游戏代码执行任何指令前先进 tramp 按优先级取核（同 thr_unpause）
     glock(); for (thr_t *t = g_all; t; t = t->all) if (t->snap_run) { t->snap_run = 0; snap_run_resume(t); } pthread_mutex_unlock(&G);
+#else
+    // SIGURG 停住记成 RUN 的：清掉标记（不留到下一次冻结当已到齐）。它们停在 pause_park，下面放开冻结时被广播唤醒，android_preempt_resume 取核后回到被打断的指令
+    glock(); for (thr_t *t = g_all; t; t = t->all) t->snap_run = 0; pthread_mutex_unlock(&G);
 #endif
     glock(); atomic_store(&g_snap_frz, 0); frz_recalc_locked(); pthread_mutex_unlock(&G);
 }
@@ -2810,6 +2818,9 @@ void s2a_where(uint64_t a, char *b, size_t n); int s2a_frames_of(uint64_t fp, ui
 int s2a_snap_freeze(int timeout_ms, int *nthr, int *nst) {
     glock(); atomic_store(&g_snap_frz, 1); atomic_store(&g_frz, 1); pthread_mutex_unlock(&G);
     uint64_t t0 = now_ns(), dl = t0 + (uint64_t)timeout_ms * 1000000;
+#if !defined(__APPLE__)
+    uint64_t kick_t = 0;   // 本次冻结里上一次发 SIGURG 的时刻
+#endif
     for (;;) {
         int n = 0, left = 0; memset(nst, 0, sizeof(int) * 8);
         glock();
@@ -2843,6 +2854,24 @@ int s2a_snap_freeze(int timeout_ms, int *nthr, int *nst) {
         //   不放的话同核另一条线程若正卡在出口取核（in_svc 还是 1、不算安全点）永远等不到，冻结到超时、这次存档失败
         for (int i = 0; i < nrel; i++) core_release(rel[i]);
         glock();
+#else
+        // 0.5 秒还没到门的：安卓没有 Mach 挂起，改发 SIGURG 让它自己停——信号到时在游戏原代码上（pmach），on_preempt 拷下信号帧，
+        //   android_preempt_resume 放核后停进 pause_park（paused_ack、park_at 0）；从信号帧取现场，成功才当作安全点（RUN）。
+        //   信号到时在补丁岛 / 宿主代码里的不停，每 10 ms 再发一次；到时限还没停住的按没到齐报。核已在停之前放掉，不用代放
+        if (now_ns() - t0 > 500000000ull) {
+            int kick = now_ns() - kick_t >= 10000000ull; if (kick) kick_t = now_ns();
+            for (thr_t *t = g_all; t; t = t->all) {
+                if (snap_state(t) || t->snap_run || atomic_load(&t->in_svc)) continue;
+                if (atomic_load(&t->paused_ack) && t->park_at == 0 && t->pmach) {   // 已停在游戏代码里：取现场。分配失败 / 信号帧缺 FPSIMD 就不记，到时限按没到齐报
+                    if (!t->snap_mc && !(t->snap_mc = calloc(1, sizeof *t->snap_mc))) continue;
+                    struct snap_mach_ctx *mc = t->snap_mc;
+                    if (snap_uc_get(&t->paused_context, mc->regs, mc->neon, &mc->fpsr, &mc->fpcr)) continue;
+                    t->snap_run = 1; LOG("即时存档：线程 id %llu 停在游戏代码 %#llx（忙等不进门），SIGURG 停住取现场", (unsigned long long)t->id, (unsigned long long)mc->regs[32]);
+                    continue;
+                }
+                if (kick && t->started && !t->exited && t->pt) pthread_kill(t->pt, SIGURG);   // 持 G、确认没退出才发（同 thr_pause）
+            }
+        }
 #endif
         pthread_mutex_unlock(&G);
         if (now_ns() > dl) {   // 没到齐：逐条说清哪条线程、停在哪、为什么不算安全点（定因用）
@@ -2851,8 +2880,10 @@ int s2a_snap_freeze(int timeout_ms, int *nthr, int *nst) {
                 if (k++ < 8) LOG("即时存档诊断：线程 id %llu 没到安全点（原始停法 %d、在系统调用 %d、最近 svc %#x、等待种类 %d、门帧%s切栈槽）", (unsigned long long)t->id, raw, atomic_load(&t->in_svc), t->last_svc, t->wkind,
                                  t->svc_regs ? (((const uint64_t *)t->svc_regs)[816 / 8] ? "有" : "没有") : "（无）");
 #if !defined(__APPLE__)
-                // 安卓没有 Mach 挂起取现场（上面苹果那段 0.5 秒后的挂起不编）：被 SIGURG 停在游戏代码里的（pmach）到时限也到不了门，逐条打红，冻结失败
-                if (t->pmach) LOG("【红】安卓冻结只等到门：线程 %#x 停在游戏代码里没到门（取现场在阶段 3c）", t->handle);
+                // 没停住的原因：在系统调用里（不发信号，等它回门）；停住了但没取到现场；其余是信号到时不在游戏原代码里、没停
+                if (k <= 8) LOG("【红】即时存档冻结：线程 id %llu 没停住：%s", (unsigned long long)t->id, atomic_load(&t->in_svc) ? "在系统调用里"
+                                : atomic_load(&t->paused_ack) && t->park_at == 0 && t->pmach ? "停住了但取不到现场（信号帧缺 FPSIMD 或分配失败）"
+                                : "信号到时不在游戏原代码里（补丁岛 / 宿主代码），pmach=0");
 #endif
 #if defined(__APPLE__) && !defined(S2A_UNIT_TEST)   // 单测单独链本文件、不链 crash.c
                 // 停在宿主函数里的（门里调宿主、宿主那边等着）：挂一下只取 pc 与帧链（只读内存、不取锁），放开后再符号化打日志——
