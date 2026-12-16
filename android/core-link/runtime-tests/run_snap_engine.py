@@ -165,6 +165,26 @@ if r.returncode == 0:
             r = subprocess.run([str(ng), fn, want], capture_output=True, text=True, timeout=30, env=clean_env | env)
             record(f'nogfx-{fn}-{label}', r, r.returncode == 0 and '【红】' in r.stderr)
 
+# nvn-handout：hle_nvn.c 真编真链（-D__ANDROID__，其余符号放过），查安卓 NVN 取函数地址的登记与恢复时按名字回桩。
+#   宿主没有 clang：gcc 不认 snapfmt.h 的 __builtin_dump_struct（只用于布局指纹，本段不走），用宏吃掉；名字表照 gen_nvn_names.cmake 的格式从 names.txt 生成（没有 cmake 的机器也能跑）
+nvn_dir = root / 'graphics/nvn/gfx/nvn'
+nvn_inc = []
+for d in ['android/native/nvn/compat', 'android/native/direct', 'android/native/nvn', 'android/native', 'graphics/nvn/gfx/nvn', 'graphics/nvn/gfx/nvn/include', 'graphics/nvn/gfx/nvn/host', 'graphics/nvn', 'runtime/include']:
+    nvn_inc += ['-I', str(root / d)]
+nvn_names = out / 'nvn_names_test.c'
+nvn_names.write_text('#include "nvn_count.h"\nvoid *nvn_thunk[NVN_NFUNC];\nconst char *nvn_names[NVN_NFUNC] = {\n'
+                     + ''.join(f'"{n}",\n' for n in (x.strip() for x in (nvn_dir / 'names.txt').read_text().splitlines()) if n) + '};\n')
+nvn_test = test.with_name('snap_nvn_handout_test.c')
+nvn_cmd = [a.cc, '-std=gnu11', '-D_GNU_SOURCE', '-D__ANDROID__', '-D__builtin_dump_struct(a,b)=', '-pthread', '-w', '-no-pie', '-O0'] + nvn_inc + [str(nvn_test), '@SRC', str(nvn_names), '-o', '@OUT', '-Wl,--unresolved-symbols=ignore-all']
+nvn_exe = out / 'snap-nvn-handout'
+r = subprocess.run([x.replace('@SRC', str(nvn_dir / 'hle_nvn.c')).replace('@OUT', str(nvn_exe)) for x in nvn_cmd], capture_output=True, text=True)
+record('nvn-handout-build', r, r.returncode == 0)
+NVN_CASES = ['nvn-before-xwrap', 'nvn-roundtrip', 'nvn-unknown', 'nvn-mode-off']
+if r.returncode == 0:
+    for case in NVN_CASES:
+        r = subprocess.run([str(nvn_exe), case], capture_output=True, text=True, timeout=30, env=clean_env)
+        record(case, r, r.returncode == 0)
+
 # 负对照（本段新用例）：批里去掉 snap_far_none.o 必须报缺定义；同一个目标文件放两份必须报重复；定时线程去掉开关判断 / 一次性标志、图形占位改成「非空即跳过」都必须被对应用例拒掉。
 print('【负对照开始】', flush=True)
 neg = []
@@ -187,6 +207,10 @@ try:
     mut('timer-no-once', snapc, 'if (atomic_exchange(&g_snap_timer_armed, 1)) return;', '', tcmd, [(['late', '1'], {'S2A_TEST_SNAP_PROP': '1'})])
     gcmd = [a.cc, '-std=gnu11'] + inc + [str(test.with_name('snap_nogfx_test.c')), '@SRC', '-o', '@OUT']
     mut('nogfx-any-nonempty', root / 'android/native/nvn/nvn_snap_android.c', 'return v && !strcmp(v, "1");', 'return v && *v;', gcmd, [(['save', '-1'], {'S2A_SNAP_NO_GFX': 'true'})])
+    # nvn-handout：安卓不登记 → nvn-roundtrip 必须红；没包也回槽里的裸实现 → nvn-before-xwrap 必须红
+    hle = nvn_dir / 'hle_nvn.c'
+    mut('nvn-no-register', hle, '"nvn:%s:f", name); s2a_snap_handout_id(', '"nvn:%s:f", name); (void)(', nvn_cmd, [(['nvn-roundtrip'], {})])
+    mut('nvn-proc-no-xwrap-gate', hle, 'if (!g_nvn_xwrapped) return 0;', '', nvn_cmd, [(['nvn-before-xwrap'], {})])
 finally:
     print('【负对照结束】', flush=True)
 for n, ok in neg: print(f'  negative control {n}:', 'PASS (rejected)' if ok else 'FAIL (not rejected)')

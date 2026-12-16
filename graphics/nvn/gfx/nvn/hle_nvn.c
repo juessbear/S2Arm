@@ -156,10 +156,19 @@ static void nvn_init_slots(void) {
     g_nsem = hit;
 }
 
+#if defined(__ANDROID__) || defined(__OHOS__)
+static int g_nvn_xwrapped;   // s2a_nvn_set_xwrap 是否已包过整表（定义在这里：nvn_snap_proc 要先看见它）
+#endif
 // 即时存档恢复（跨版本换算交出的宿主指针）：本版里这个 NVN 函数名对应的 thunk 地址（counting = 计数版），没有 = 0
+//   安卓 / 鸿蒙：没有 thunk，交给游戏的是槽里的函数（包过大宿主栈的桩）；桩的地址按先到先得分配，所以身份只能是名字。
+//   没包（g_nvn_xwrapped 为 0）回 0：存档局交给游戏的是包过的桩，回裸实现会让游戏在游戏栈上直接进宿主函数；回 0 由引擎打红、恢复失败。counting 不用
 uint64_t nvn_snap_proc(const char *name, int counting) {
 #if defined(__ANDROID__) || defined(__OHOS__)
-    (void)name; (void)counting; return 0;
+    (void)counting;
+    nvn_init_slots();
+    if (!g_nvn_xwrapped) return 0;
+    for (unsigned i = 0; i < NVN_NFUNC; i++) if (!strcmp(nvn_names[i], name)) return (uint64_t)(uintptr_t)nvn_slot[i].fn;
+    return 0;
 #else
     nvn_init_slots();
     for (unsigned i = 0; i < NVN_NFUNC; i++) if (!strcmp(nvn_names[i], name)) return (uint64_t)(uintptr_t)(counting ? nvn_thunk[i] : nvn_thunk_fast[i]);
@@ -171,7 +180,10 @@ static void *nvn_lookup(const char *name) {
     for (unsigned i = 0; i < NVN_NFUNC; i++)
         if (!strcmp(nvn_names[i], name)) {
 #if defined(__ANDROID__) || defined(__OHOS__)
-            return nvn_slot[i].fn;   // Android 直接返回强类型实现，避免 Apple 汇编 thunk
+            // Android 直接返回强类型实现，避免 Apple 汇编 thunk；即时存档：登记交给游戏的宿主指针（后缀固定 f：snapshot.c 按最后一个冒号拆）
+            { void s2a_snap_handout_id(uint64_t, const char *) __attribute__((weak)); int s2a_snap_mode(void) __attribute__((weak)); void *fn = nvn_slot[i].fn;
+              if (s2a_snap_handout_id && s2a_snap_mode && s2a_snap_mode()) { char id[128]; snprintf(id, sizeof id, "nvn:%s:f", name); s2a_snap_handout_id((uint64_t)(uintptr_t)fn, id); }
+              return fn; }
 #else
             { void s2a_snap_handout_id(uint64_t, const char *) __attribute__((weak)); int c = nvn_counting(); void *fn = c ? nvn_thunk[i] : nvn_thunk_fast[i];
               int s2a_snap_mode(void) __attribute__((weak));
@@ -3946,7 +3958,6 @@ __attribute__((constructor)) static void nvn_nops_register(void) {
 //   交给客机前调一次（本 .so 链不到 xstack，sw_xstack_wrap 只能以函数指针进来）。
 //   幂等：整表只包一次（重包会把桩再喂给包装器叠桩）。未注入时 nvn_lookup 照发裸实现——
 //   宿主单测/诊断路径用。
-static int g_nvn_xwrapped;
 void s2a_nvn_set_xwrap(void *(*w)(const char *, void *)) {
     if (!w || g_nvn_xwrapped) return;
     g_nvn_xwrapped = 1;
