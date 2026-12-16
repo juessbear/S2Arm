@@ -68,6 +68,13 @@ def adapt(root,out):
     at=text.index('static uint32_t thr_pause('); guard=text.rindex('#if defined(__APPLE__)\n',0,at)
     if '#endif' in text[guard:at] or '#else' in text[guard:at]: raise SystemExit('adapter: Apple thr_pause guard not found')
     text=text[:guard]+'#if 0\n'+text[guard+len('#if defined(__APPLE__)\n'):]
+    # 即时存档线程段两端都编以后（4d22f214b），苹果 thr_unpause 另起一块 `#if defined(__APPLE__)`，安卓 thr_pause / thr_unpause 在它的 #else 里：
+    #   这块也得翻，否则 Darwin 上安卓 thr_pause 编不进来（case 0x32 报 thr_pause 未声明）
+    at=text.index('static uint32_t thr_unpause('); guard=text.rindex('#if defined(__APPLE__)\n',0,at)
+    if '#endif' in text[guard:at] or '#else' in text[guard:at]: raise SystemExit('adapter: Apple thr_unpause guard not found')
+    nxt=text.index('static uint32_t thr_pause(',at); other=text.index('#else\n',at)
+    if not other<nxt or '#endif' in text[at:nxt]: raise SystemExit('adapter: Android thr_pause not in the #else after Apple thr_unpause')
+    text=text[:guard]+'#if 0\n'+text[guard+len('#if defined(__APPLE__)\n'):]
     text=must(text,'#if !defined(__APPLE__)\n    case 0x32:', '#if 1\n    case 0x32:')
     # Android timed waits sleep in thread_condition_wait (= android_condition_wait here); the Apple kqueue timer path (d31766f46) never sets vm_wait_safe
     text=must(text,'#if defined(__APPLE__)\n    // 带超时：在本线程 kqueue','#if 0\n    // 带超时：在本线程 kqueue')
