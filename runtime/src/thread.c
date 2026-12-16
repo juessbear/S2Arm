@@ -3325,6 +3325,13 @@ int s2a_snap_threads_start(void) {
         // 等它就位再起下一条（等待先后不乱）
         uint64_t dl = now_ns() + 2000000000ull;
         while (atomic_load(&g_snap_settled) < started && now_ns() < dl) usleep(50);
+#if !defined(__APPLE__)
+        // 没就位（准入时已在停局、线程在就位前收掉，或 2 秒内没走到就位）：恢复失败，不起剩下的线程、不报全部就位
+        if (atomic_load(&g_snap_settled) < started) {
+            LOG("【红】即时存档恢复：线程 id %llu 2 秒内没就位（停局标志 %d），恢复失败", (unsigned long long)t->id, (int)atomic_load(&g_session_stop));
+            free(ord); return -1;
+        }
+#endif
         if (r->state == SNAP_T_WAIT) { dl = now_ns() + 200000000ull; while (now_ns() < dl) { glock(); int in = t->wkind != 0 || atomic_load(&t->paused_ack); pthread_mutex_unlock(&G); if (in) break; usleep(50); } }
     }
     free(ord);

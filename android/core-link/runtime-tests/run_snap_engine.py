@@ -211,11 +211,26 @@ if body is not None:
     else: bad += [f'thread_host_android 里重复调 {f}' for f in ['s2a_crash_thread_init(', 'preempt_stack_init(', 'guest_thread_init('] if f in host]
 r.stderr += ''.join(x + '\n' for x in bad)
 record('snap-thread-admit', r, r.returncode == 0 and not bad)
+# snap-thread-unsettled：安卓上恢复线程没就位（准入时已在停局、先收掉了）→ s2a_snap_threads_start 报红回 -1，不起剩下的、不报「全部就位」。
+#   带头文件预处理会把 atomic_load / LOG 展开，这条按去掉 #include 后 __ANDROID__=1 解 #if 的源码核（同下面苹果的办法）
+UNSETTLED = 'if (atomic_load(&g_snap_settled) < started)'
 src = ''.join(l for l in thread_c.read_text(encoding='utf-8').splitlines(True) if not l.lstrip().startswith('#include'))
+r = subprocess.run([a.cc, '-E', '-P', '-undef', '-D__ANDROID__=1', '-x', 'c', '-'], input=src, capture_output=True, text=True)
+start = fn_body(r.stdout, 'int s2a_snap_threads_start(void)') if r.returncode == 0 else None
+bad = ['预处理结果里找不到 s2a_snap_threads_start'] if r.returncode == 0 and start is None else []
+if start is not None:
+    w = start.find('while (atomic_load(&g_snap_settled) < started'); u = start.find(UNSETTLED, w + 1) if w >= 0 else -1
+    blk = fn_body(start[u:], UNSETTLED) if u >= 0 else None
+    if blk is None: bad.append(f'等就位的循环之后没有「{UNSETTLED}」分支')
+    else: bad += [f'没就位分支里缺 {x}' for x in ['【红】', 'free(ord)', 'return -1'] if x not in blk]
+r.stderr += ''.join(x + '\n' for x in bad)
+record('snap-thread-unsettled', r, r.returncode == 0 and not bad)
 r = subprocess.run([a.cc, '-E', '-P', '-undef', '-D__APPLE__=1', '-x', 'c', '-'], input=src, capture_output=True, text=True)
 body = fn_body(r.stdout, 'snap_thread_main(void *arg)') if r.returncode == 0 else None
 bad = ['预处理结果里找不到 snap_thread_main'] if r.returncode == 0 and body is None else []
 if body is not None: bad += [f'苹果段出现 {f}' for f in ['thread_host_android(', 'guest_admit_android('] if f in body]
+start = fn_body(r.stdout, 'int s2a_snap_threads_start(void)') if r.returncode == 0 else None
+if start is not None and UNSETTLED in start: bad.append('苹果段的 s2a_snap_threads_start 出现没就位分支（苹果不改）')
 r.stderr += ''.join(x + '\n' for x in bad)
 record('snap-thread-apple', r, r.returncode == 0 and not bad)
 
