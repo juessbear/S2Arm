@@ -37,6 +37,15 @@ int s2a_gate_inflight(void) { session_unbacked(); return -1; }
 // 即时存档：服务层 SnapLog.cs 每条请求前后设当前请求序号（游戏目标由 runtime/src/thread.c 提供）；诊断目标没有线程核心、快照恒关，不做事
 void s2a_snap_hctx(int seq) { (void)seq; }
 void s2a_snap_hcommit(int seq) { (void)seq; }   // 同上：请求完成、追加进请求日志时设（日志按完成先后）
+// 即时存档：句柄日志的 8 个导入（SnapLog.cs）。诊断目标不链 runtime/src/thread.c，C# 的导入也要有符号；游戏目标的真实现在 thread.c。诊断库快照恒关，全是空实现
+int s2a_snap_need_handle(uint32_t h) { (void)h; return 0; }
+int s2a_snap_adopt_session_handle(uint64_t cookie) { (void)cookie; return 0; }
+int s2a_snap_replay_begin(int seq) { (void)seq; return 0; }
+int s2a_snap_replay_end(int seq) { (void)seq; return 0; }
+int s2a_snap_seq_live(int seq) { (void)seq; return 0; }
+void s2a_snap_hlog_forget(int seq) { (void)seq; }
+int s2a_snap_handle_use(uint32_t h, uint32_t *uid) { (void)h; *uid = 0; return -1; }
+void s2a_snap_handle_unuse(uint32_t uid) { (void)uid; }
 
 void s2a_android_set_screen_w(int width) { atomic_store(&g_screen_w, width); }
 const char *s2a_android_last_boot_mark(void) { return g_boot_mark; }
