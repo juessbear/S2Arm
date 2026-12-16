@@ -26,6 +26,7 @@ typedef struct thr {
     _Atomic int pause, paused_ack, held_core, in_svc;
     _Atomic unsigned vm_ack;
     int vm_wait_safe, pmach, exited, wkind, woke, pwait;
+    int park_at;   /* sleep_wait_boundary 停放前清 0（thread.c，即时存档冻结不把它当门里安全点）；夹具不读 */
     unsigned nsig;
     uint64_t *svc_regs;   /* fields the production functions now touch (thread.c thr_t); unused by the fixture */
     int64_t wres;
