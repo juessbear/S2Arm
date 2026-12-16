@@ -39,6 +39,7 @@
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #include <limits.h>   // 快照段的 INT_MIN / INT_MAX（苹果经 mach 头文件间接带进）
+#include "snap_uctx.h"
 #endif
 #include <signal.h>
 #include <sys/ucontext.h>
@@ -3475,13 +3476,7 @@ static void thr_context3(thr_t *t, uint8_t *out) {
 #else
         const mcontext_t *mc = &t->paused_context.uc_mcontext;
         memcpy(x, mc->regs, sizeof x); fp = mc->regs[29]; lr = mc->regs[30]; sp = mc->sp; pc = mc->pc; psr = (uint32_t)mc->pstate;
-        const struct fpsimd_context *fpstate = NULL;
-        for (size_t offset = 0; offset + sizeof(struct _aarch64_ctx) <= sizeof mc->__reserved;) {
-            const struct _aarch64_ctx *record = (const void *)(mc->__reserved + offset);
-            if (!record->magic || record->size < sizeof *record || record->size > sizeof mc->__reserved - offset) break;
-            if (record->magic == FPSIMD_MAGIC && record->size == sizeof(struct fpsimd_context)) { fpstate = (const void *)record; break; }
-            offset += record->size;
-        }
+        const struct fpsimd_context *fpstate = snap_uc_fpsimd(&t->paused_context.uc_mcontext);
         if (!fpstate) die("Android paused context lacks FPSIMD");
         memcpy(v, fpstate->vregs, sizeof v); fpcr = fpstate->fpcr; fpsr = fpstate->fpsr;
 #endif

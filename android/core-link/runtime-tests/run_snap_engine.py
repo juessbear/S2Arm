@@ -234,7 +234,19 @@ if start is not None and UNSETTLED in start: bad.append('苹果段的 s2a_snap_t
 r.stderr += ''.join(x + '\n' for x in bad)
 record('snap-thread-apple', r, r.returncode == 0 and not bad)
 
-# 负对照（本段新用例）：批里去掉 snap_far_none.o 必须报缺定义；同一个目标文件放两份必须报重复；定时线程去掉开关判断 / 一次性标志、图形占位改成「非空即跳过」都必须被对应用例拒掉。
+# uctx-*：信号帧（ucontext_t）与快照寄存器互换（runtime/src/snap_uctx.h），本机编、真信号往返；不是 Linux aarch64 时测试自己打 SKIP 回 0。
+#   -include @SRC：负对照把头文件换成变异体，测试里的 #include "snap_uctx.h" 由同名防重宏挡掉
+uctx_h = root / 'runtime/src/snap_uctx.h'
+uctx_cmd = [a.cc, '-std=gnu11', '-D_GNU_SOURCE', '-Wall', '-Wextra', '-Werror', '-include', '@SRC', '-I', str(root / 'runtime/src'), str(test.with_name('snap_uctx_test.c')), '-o', '@OUT']
+uctx_exe = out / 'snap-uctx'
+r = subprocess.run([x.replace('@SRC', str(uctx_h)).replace('@OUT', str(uctx_exe)) for x in uctx_cmd], capture_output=True, text=True)
+record('uctx-build', r, r.returncode == 0)
+if r.returncode == 0:
+    for case in ['uctx-roundtrip', 'uctx-x18-kept', 'uctx-no-fpsimd']:
+        r = subprocess.run([str(uctx_exe), case], capture_output=True, text=True, timeout=30, env=clean_env)
+        record(case, r, r.returncode == 0)
+
+# 负对照（本段新用例）：批里去掉 snap_far_none.o 必须报缺定义；同一个目标文件放两份必须报重复；定时线程去掉开关判断 / 一次性标志、图形占位改成「非空即跳过」、装回写 x18 都必须被对应用例拒掉。
 print('【负对照开始】', flush=True)
 neg = []
 try:
@@ -260,6 +272,8 @@ try:
     hle = nvn_dir / 'hle_nvn.c'
     mut('nvn-no-register', hle, '"nvn:%s:f", name); s2a_snap_handout_id(', '"nvn:%s:f", name); (void)(', nvn_cmd, [(['nvn-roundtrip'], {})])
     mut('nvn-proc-no-xwrap-gate', hle, 'if (!g_nvn_xwrapped) return 0;', '', nvn_cmd, [(['nvn-before-xwrap'], {})])
+    # uctx：装回时也写 x18 → uctx-x18-kept 必须红
+    mut('uctx-put-x18', uctx_h, 'if (i != 18) ', '', uctx_cmd, [(['uctx-x18-kept'], {})])
 finally:
     print('【负对照结束】', flush=True)
 for n, ok in neg: print(f'  negative control {n}:', 'PASS (rejected)' if ok else 'FAIL (not rejected)')
