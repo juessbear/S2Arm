@@ -3294,9 +3294,10 @@ static void snap_run_load_android(thr_t *t) {
     pthread_kill(pthread_self(), SIGURG);
     // 走到这里说明信号帧没写成（帧里没有 FPSIMD 记录）：放核，等停局收掉
     t_snap_load = NULL;
-    LOG("【红】即时存档恢复：线程 id %llu 装不回寄存器现场", (unsigned long long)t->id);
+    LOG("【红】即时存档恢复：线程 id %llu 装不回寄存器现场，本线程不再运行，等玩家退出", (unsigned long long)t->id);
     atomic_store(&t->off_guest, 1); core_release(t);
-    while (!atomic_load(&g_session_stop)) usleep(1000);
+    // 在 g_pause_cv 上等（停局时广播）：thread_condition_wait 等待期间置 vm_wait_safe，停世界普查算它停住；usleep 轮询不算，此后每次普查都会等满预算超时
+    glock(); while (!atomic_load(&g_session_stop)) thread_condition_wait(t, &g_pause_cv, NULL); pthread_mutex_unlock(&G);
     s2a_thread_terminal_stop_point();   // 不返回
 }
 #endif
@@ -3347,7 +3348,7 @@ static void *snap_thread_main(void *arg) {
     if (r->state == SNAP_T_RUN) {   // 就位之前备好要装回的现场；分配失败不算就位，由 s2a_snap_threads_start 的「2 秒内没就位」让恢复失败
         if (!t->snap_mc && !(t->snap_mc = calloc(1, sizeof *t->snap_mc))) {
             LOG("【红】即时存档恢复：线程 id %llu 分配寄存器现场失败", (unsigned long long)t->id);
-            while (!atomic_load(&g_session_stop)) usleep(1000);
+            glock(); while (!atomic_load(&g_session_stop)) thread_condition_wait(t, &g_pause_cv, NULL); pthread_mutex_unlock(&G);   // 同 snap_run_load_android 装不回：停世界普查算它停住
             s2a_thread_terminal_stop_point();   // 不返回
         }
         memcpy(t->snap_mc->regs, r->rregs, sizeof t->snap_mc->regs); memcpy(t->snap_mc->neon, r->rneon, sizeof t->snap_mc->neon);

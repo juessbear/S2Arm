@@ -287,6 +287,14 @@ def run_load_bad(text):
     bad += ['snap_run_load_android: ' + x for x in order(l, 'thread_condition_wait(t, &g_pause_cv', 's2a_thread_terminal_stop_point(')]   # 等冻结放开在 g_pause_cv 上（frz_recalc_locked 全放开时广播）
     k = l.rfind('pthread_kill(')
     if k < 0 or 's2a_thread_terminal_stop_point(' not in l[k:] or '【红】' not in l[k:]: bad.append('snap_run_load_android: 最后一次 pthread_kill 之后没有打红 + s2a_thread_terminal_stop_point')
+    # 失败路径等停局要在 g_pause_cv 上（thread_condition_wait 置 vm_wait_safe，停世界普查算它停住），不能 usleep 轮询
+    def fail_wait(name, seg):
+        e = seg.find('s2a_thread_terminal_stop_point(')
+        w = seg[:e] if e >= 0 else seg
+        return [] if 'thread_condition_wait(t, &g_pause_cv' in w and 'usleep(' not in w else [f'{name}: 失败路径在停点之前不是 thread_condition_wait(t, &g_pause_cv 等停局（或用了 usleep）']
+    if k >= 0: bad += fail_wait('snap_run_load_android 装不回', l[k:])
+    c = m.find('t->snap_mc = calloc(')
+    if c >= 0: bad += fail_wait('snap_thread_main 分配失败', m[c:])
     bad += ['s2a_snap_unfreeze: ' + x for x in order(u, '放开冻结后各自装回快照现场接着跑', 'atomic_store(&g_snap_frz, 0)')]
     return bad
 def preempt_load_bad(text):
@@ -356,6 +364,13 @@ try:
     PCCHK = ('    for (uint32_t i = 0; i < g_snap_nthr; i++) { snap_thr_rec *r = &g_snap_thr[i]; if (r->state != SNAP_T_RUN || pc_in_guest_text(r->rregs[32])) continue;\n'
              '        LOG("【红】即时存档恢复：线程 id %llu 的现场 PC %#llx 不在本局游戏代码里", (unsigned long long)r->id, (unsigned long long)r->rregs[32]); return -1; }\n')
     neg.append(('run-no-pc-check', bool(run_pc_bad(tmut(PCCHK, '')))))
+    # 失败路径改回 usleep 轮询等停局（停世界普查不算它停住）→ snap-run-load 必须拒；装不回、分配失败两处各变一次
+    CVW = 'glock(); while (!atomic_load(&g_session_stop)) thread_condition_wait(t, &g_pause_cv, NULL); pthread_mutex_unlock(&G);'
+    SLP = 'while (!atomic_load(&g_session_stop)) usleep(1000);'
+    assert tc.count(CVW) == 2, f'{CVW!r} 出现 {tc.count(CVW)} 次'
+    i1 = tc.index(CVW); i2 = tc.index(CVW, i1 + 1)
+    neg.append(('run-fail-wait-usleep-load', bool(run_load_bad(tc[:i1] + SLP + tc[i1 + len(CVW):]))))
+    neg.append(('run-fail-wait-usleep-alloc', bool(run_load_bad(tc[:i2] + SLP + tc[i2 + len(CVW):]))))
 finally:
     print('【负对照结束】', flush=True)
 for n, ok in neg: print(f'  negative control {n}:', 'PASS (rejected)' if ok else 'FAIL (not rejected)')
