@@ -409,6 +409,11 @@ static int run_common(const struct s2a_android_runtime_request *r,
         pthread_attr_destroy(&attr);
         if (!s2a_android_host_try_enter_guest()) return failed(S2A_RUNTIME_STOP, 0, "stop before snapshot restore");
         if (s2a_snap_restore(snap_dir)) {
+            if (stop_requested()) {   // 恢复线程准入时遇到停局（guest_admit_android 取到 STOPPING）也会回 -1：这是玩家停局打断了恢复，不是恢复自己失败
+                fprintf(stderr, "[s2a] 即时存档恢复被停局请求打断：恢复没有完成，不起游戏，结束这一局\n");
+                s2a_snap_result_midway(0);   // 恢复没完成，游戏内存可能已动过：照常记「恢复中途失败」
+                return failed(S2A_RUNTIME_STOP, 0, "stop during snapshot restore");
+            }
             fprintf(stderr, "[s2a] 【红】即时存档恢复失败（原因见上面的红行）：不起游戏，结束这一局\n");
             s2a_snap_result_midway(0);
             return failed(S2A_RUNTIME_THREAD, 0, "snapshot restore failed; guest not started");

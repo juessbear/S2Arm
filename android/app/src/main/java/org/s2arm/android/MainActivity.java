@@ -258,7 +258,8 @@ public class MainActivity extends Activity
                 return;
             }
         }
-        if (gameMode) {   // 即时存档恢复调试入口：S2A_SNAP_RESTORE 必须在装载原生库（loadRuntime）之前写进进程环境
+        // 即时存档恢复调试入口：S2A_SNAP_RESTORE 必须在装载原生库（loadRuntime）之前写进进程环境
+        if (gameMode && state == null) {   // 只在全新启动时处理：进程被杀后系统带原 intent 重建 Activity（state 非 null），重复处理会再回滚一次存档
             String snapExtra = getIntent().getStringExtra(DebugSnapRestore.EXTRA);
             String snapDir = DebugSnapRestore.dir(BuildConfig.DEBUG, snapExtra);
             if (snapDir != null) {
@@ -269,7 +270,7 @@ public class MainActivity extends Activity
                     Log.e("S2Arm", "Snapshot restore env not set", error);
                 }
             } else if (getIntent().hasExtra(DebugSnapRestore.EXTRA)) {
-                Log.e("S2Arm", "Snapshot restore path must be absolute");
+                Log.e("S2Arm", "Snapshot restore path rejected: must be an absolute path without .. segments in a debug build");
             }
         }
         String runtimeRejected = loadRuntime(getIntent());

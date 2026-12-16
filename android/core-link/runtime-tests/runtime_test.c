@@ -64,7 +64,11 @@ static int g_snap_calls, g_note[2], g_midway;
 static int snap_env(const char *name) { const char *v = getenv(name); return v ? atoi(v) : 0; }
 const char *s2a_snap_path(const char *v) { return v; }
 int s2a_snap_restore_check(const char *dir) { g_snap_calls++; assert(!strcmp(dir, "/x")); record("check"); return snap_env("T_SNAP_CHECK"); }
-int s2a_snap_restore(const char *dir) { g_snap_calls++; assert(!strcmp(dir, "/x")); record("restore"); return snap_env("T_SNAP_RESTORE"); }
+int s2a_snap_restore(const char *dir) {
+    g_snap_calls++; assert(!strcmp(dir, "/x")); record("restore");
+    if (is("snap-stop-during")) assert(!s2a_android_runtime_request_stop(session));   // 恢复线程准入时遇到停局：先请求停局，再返回 -1（同 s2a_snap_threads_start 的失败回法）
+    return snap_env("T_SNAP_RESTORE");
+}
 void s2a_snap_result_note(int ok) { g_snap_calls++; g_note[!!ok]++; }
 void s2a_snap_result_midway(int restarting) { g_snap_calls++; assert(!restarting); g_midway++; }
 static const s2a_host_stop_v1 stop_table = {{sizeof stop_table,S2A_HOST_API_ABI_VERSION},stop};
@@ -382,7 +386,7 @@ int main(int argc,char **argv) {
             .module_dir="/frozen/modules",.module_names=names,.module_count=2,.program_id=pid};
         if (!is("snap-none")) setenv("S2A_SNAP_RESTORE", "/x", 1);
         if (is("snap-check-fail")) setenv("T_SNAP_CHECK", "-1", 1);
-        if (is("snap-restore-fail")) setenv("T_SNAP_RESTORE", "-1", 1);
+        if (is("snap-restore-fail") || is("snap-stop-during")) setenv("T_SNAP_RESTORE", "-1", 1);
         struct s2a_android_runtime_status s;
         if (is("snap-ok")) {
             pthread_t th; assert(!pthread_create(&th, NULL, snap_run_thread, &r));
@@ -407,6 +411,10 @@ int main(int argc,char **argv) {
         } else if (is("snap-restore-fail")) {
             // 恢复中途失败：记 midway(0)、不起游戏主线程、回 THREAD
             assert(rc == S2A_RUNTIME_THREAD && g_midway == 1 && !g_note[0] && !g_note[1] && s.state == S2A_RUNTIME_FAILED);
+            assert(!guest_calls && !strstr(trace, "xstack") && !strstr(trace, "thread") && strstr(trace, "check services timer restore ") && !g_publish_calls);
+        } else if (is("snap-stop-during")) {
+            // 恢复中收到停局、恢复随后回 -1：回 STOP（不是 THREAD）、状态 STOP_REQUESTED；恢复没完成，midway(0) 照记；不起游戏主线程、不发布运行态
+            assert(rc == S2A_RUNTIME_STOP && g_midway == 1 && !g_note[0] && !g_note[1] && s.state == S2A_RUNTIME_STOP_REQUESTED);
             assert(!guest_calls && !strstr(trace, "xstack") && !strstr(trace, "thread") && strstr(trace, "check services timer restore ") && !g_publish_calls);
         } else if (is("snap-stop-before")) {
             // 核对和服务层都过了、恢复前才有停局：不调恢复、回 STOP
