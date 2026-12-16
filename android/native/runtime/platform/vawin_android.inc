@@ -12,9 +12,6 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <unistd.h>
-#if defined(__ANDROID__)
-#include <sys/system_properties.h>
-#endif
 
 static int g_ok;
 static uint64_t g_base, g_size, g_res;
@@ -26,13 +23,13 @@ __attribute__((weak)) int s2a_snap_manifest_win(uint64_t *base, uint64_t *size) 
 __attribute__((weak)) int s2a_snap_manifest_u64(const char *key, uint64_t *a, uint64_t *b) { (void)key; (void)a; (void)b; return -1; }
 
 // 开关 debug.s2a.snap：只认 1（true / on / 01 按关）。宿主单测读环境变量 S2A_TEST_SNAP_PROP；鸿蒙不接这个开关（兼容头能把 debug.s2a.* 接到环境变量 DEBUG_S2A_*，本阶段只在安卓验证），恒关，只看恢复局。
+int s2a_snap_prop_on(void);
 static int snap_pin_prop(void) {
-#if defined(__ANDROID__)
-    char v[PROP_VALUE_MAX];
-    return __system_property_get("debug.s2a.snap", v) > 0 && v[0] == '1' && !v[1];
-#elif defined(S2A_UNIT_TEST)
+#if defined(S2A_UNIT_TEST)
     const char *v = getenv("S2A_TEST_SNAP_PROP");
     return v && v[0] == '1' && !v[1];
+#elif defined(__ANDROID__)
+    return s2a_snap_prop_on();   // runtime/src/snapsw.c（开关的唯一定义处）
 #else
     return 0;
 #endif
