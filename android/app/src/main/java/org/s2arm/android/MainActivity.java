@@ -102,7 +102,7 @@ public class MainActivity extends Activity
     private static final java.util.Set<String> CONTROL_EXTRAS = new java.util.HashSet<>(java.util.Arrays.asList(
         "s2arm.finish", "s2arm.fps", "s2arm.fps_pos", "s2arm.orientation", "s2arm.panel", "s2arm.touchpad", "s2arm.touchlog", "s2arm.gamemap",
         DebugEnvironment.EXTRA, "s2arm.experimental_touch", "s2arm.release_stall_ms", "s2arm.stop_stall_ms", "s2arm.request_stop",
-        GameActivity.ICON_RESUME_EXTRA));
+        GameActivity.ICON_RESUME_EXTRA, DebugSnapRestore.EXTRA));
     /** NativeBridge.load succeeded; otherwise the Activity only shows why, and nothing native runs. */
     private boolean runtimeLoaded;
     private final android.os.Handler lifecycleProbe = new android.os.Handler(android.os.Looper.getMainLooper());
@@ -256,6 +256,20 @@ public class MainActivity extends Activity
                 startActivity(GameActivity.launch(this, getIntent(), titleId));
                 finish();
                 return;
+            }
+        }
+        if (gameMode) {   // 即时存档恢复调试入口：S2A_SNAP_RESTORE 必须在装载原生库（loadRuntime）之前写进进程环境
+            String snapExtra = getIntent().getStringExtra(DebugSnapRestore.EXTRA);
+            String snapDir = DebugSnapRestore.dir(BuildConfig.DEBUG, snapExtra);
+            if (snapDir != null) {
+                try {
+                    android.system.Os.setenv("S2A_SNAP_RESTORE", snapDir, true);
+                    Log.i("S2Arm", "Snapshot restore requested: S2A_SNAP_RESTORE=" + snapDir);
+                } catch (android.system.ErrnoException error) {
+                    Log.e("S2Arm", "Snapshot restore env not set", error);
+                }
+            } else if (getIntent().hasExtra(DebugSnapRestore.EXTRA)) {
+                Log.e("S2Arm", "Snapshot restore path must be absolute");
             }
         }
         String runtimeRejected = loadRuntime(getIntent());
@@ -1163,6 +1177,8 @@ public class MainActivity extends Activity
         try {
             if (BuildConfig.DEBUG && intent != null && intent.hasExtra(DebugEnvironment.EXTRA))
                 throw new IllegalStateException("Debug environment requires a fresh process");
+            if (BuildConfig.DEBUG && intent != null && intent.hasExtra(DebugSnapRestore.EXTRA))
+                throw new IllegalStateException("Snapshot restore requires a fresh process");
             consoleModeFromIntent(intent, false);
             if (intent != null && intent.hasExtra("s2arm.experimental_dma_preserve_read"))
                 throw new IllegalStateException("DMA preserve-read request requires a cold start");

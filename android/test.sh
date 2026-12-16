@@ -837,6 +837,11 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/PlayerKeys.java" \
     "$android_dir/tests/PlayerKeysTest.java"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.PlayerKeysTest
+# 即时存档恢复调试入口的路径核对：纯函数，不依赖 Android
+s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/DebugSnapRestore.java" \
+    "$android_dir/tests/DebugSnapRestoreTest.java"
+s2a_gate_step java -cp "$out/java" org.s2arm.android.DebugSnapRestoreTest
 echo "App 纯 Java 类编译：ok"
 # 运行时现场改写 NRO 的头转换（android/native/nro_nso.c）与出包侧 runtime/rewriter/nro_to_nso.py 逐字节对拍（合成 NRO + 负对照）
 s2a_gate_step "$PY" "$android_dir/tests/nro_nso_c_test.py"
