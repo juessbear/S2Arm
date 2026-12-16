@@ -82,15 +82,3 @@ int s2a_snap_logging(void) { int v = atomic_load(&g_snap_live); if (v < 0) { v =
 //   界面要明确说「这一局记录太长，暂时不能即时存档」，不能报成「稍后再试」让玩家以为再点就能存；-1 其他不能存（没开 / 恢复中）
 int s2a_snap_save_gate(void) { if (g_snap_off == 2) return -3; return s2a_snap_logging() ? 0 : -1; }
 void s2a_snap_live_set(int on) { atomic_store(&g_snap_live, on ? 1 : 0); }
-#if !defined(__APPLE__)
-// 安卓：快照引擎（thread.c / snapshot.c 的苹果段）不编，开关恒关，服务层 C#（SnapLog.cs）不会真调下面三个；
-//   NativeAOT 静态链接要求它 P/Invoke 的符号都有定义，给不做事的实现
-int s2a_snap_need_handle(uint32_t h) { (void)h; return 0; }
-int s2a_snap_adopt_session_handle(uint64_t cookie) { (void)cookie; return 0; }
-int s2a_snap_replay_begin(int seq) { (void)seq; return 0; }
-int s2a_snap_replay_end(int seq) { (void)seq; return 0; }
-int s2a_snap_seq_live(int seq) { (void)seq; return 0; }
-void s2a_snap_hlog_forget(int seq) { (void)seq; }
-int s2a_snap_handle_use(uint32_t h, uint32_t *uid) { (void)h; *uid = 0; return -1; }
-void s2a_snap_handle_unuse(uint32_t uid) { (void)uid; }
-#endif

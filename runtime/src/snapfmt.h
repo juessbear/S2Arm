@@ -7,6 +7,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(__APPLE__) && !defined(weak_import)
+// ELF 上弱引用的写法是 weak：gcc 不认 weak_import（报 -Wattributes 并把声明当强引用，链接时缺定义就报错）。本头被 thread.c / svc_mem.c / far.c / snapshot.c 直接包含，定义放这里才对所有包含方生效
+#define weak_import weak
+#endif
 
 typedef struct { FILE *f; int err; uint32_t nf; long at; } sfw;   // 写：记录的字段数在记录结束时回填
 static inline int sf_w(sfw *w, const void *p, size_t n) { if (!w->err && fwrite(p, 1, n, w->f) != n) w->err = 1; return w->err; }

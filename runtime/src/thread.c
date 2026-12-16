@@ -38,6 +38,7 @@
 #endif
 #include <linux/futex.h>
 #include <sys/syscall.h>
+#include <limits.h>   // 快照段的 INT_MIN / INT_MAX（苹果经 mach 头文件间接带进）
 #endif
 #include <signal.h>
 #include <sys/ucontext.h>
@@ -100,11 +101,11 @@ typedef struct thr {
     pthread_t pt; pthread_cond_t cv;
     // 发信号攒到返回游戏前才叫醒（wake_flush）：wl_on = 这次系统调用可以攒，wl = 攒着的；sigs = 还有几次唤醒没发到本线程（最高位 = 已经有人想释放）；
     struct { struct thr *t; int kq; } wl[WL_MAX]; int wl_n, wl_on; _Atomic uint32_t sigs;
+    // 即时存档：冻结时停在游戏原代码里（忙等，不进门）的线程被 Mach 挂住，记下完整寄存器现场（恢复时装回、从原指令接着跑）
+    int snap_run; struct snap_mach_ctx *snap_mc;   // 即时存档：Mach 挂住时的现场（用时才分配；开关关着恒空）。安卓不挂起游戏代码里的线程（阶段 3c 取现场），两者恒为 0
 #if defined(__APPLE__)
     mach_port_t mport;
     int kqw, kqfd; // Apple timed waits use this thread-owned kqueue.
-    // 即时存档：冻结时停在游戏原代码里（忙等，不进门）的线程被 Mach 挂住，记下完整寄存器现场（恢复时装回、从原指令接着跑）
-    int snap_run; struct snap_mach_ctx *snap_mc;   // 即时存档：Mach 挂住时的现场（用时才分配；开关关着恒空）
     // 停稳 ack（同安卓同名字段，审计 P1-49）：持 G 写。目标自己进 pause_park 时置；pwait = 暂停方代置（目标在系统调用里 / Mach 挂在游戏代码里），恢复方收回
     _Atomic int paused_ack; int pwait;
 #else
@@ -301,13 +302,12 @@ static uint32_t g_proxy_closed[256]; static int g_nproxy;   // 即时存档恢�
 static __thread const uint32_t *t_force; static __thread int t_nforce, t_iforce;
 int s2a_snap_mode(void); int s2a_snap_logging(void);
 // 单独链本文件的线程单测（t_thread / t_thread_plat / t_thread_wait_diag，含安卓适配层那份）没有快照引擎：弱缺省 = 快照关、不记；
-//   放在苹果专属段外面（安卓适配层把那段整个关掉，hlog_add / svc_thread 照样引用）。宿主 / iOS 壳链进 snapshot.c / snapsw.c 的真定义
+//   放在快照段外面（hlog_add / svc_thread 照样引用）。宿主 / iOS 壳链进 snapshot.c / snapsw.c 的真定义
 __attribute__((weak)) void s2a_snap_mark_old(void) {}
 __attribute__((weak)) int s2a_snap_restoring(void) { return 0; }
 __attribute__((weak)) int s2a_snap_logging(void) { return 0; }
 void s2a_snap_hctx(int seq) { t_snap_ctx = seq; thr_t *t = thread_current_or_null(); if (t) t->cs_seq = seq; }   // C# 请求开始时设本线程的请求序号（结束设 -2）
-// 请求日志收住用的四个导出：安卓快照恒关不调，安卓那份由 snapsw.c 给空实现（两边都定义会重复）
-#if defined(__APPLE__)
+// 请求日志收住用的四个导出：苹果、安卓、鸿蒙都编这一份（安卓 / 鸿蒙开关关着时服务层不调）
 // 恢复局接着记：快照里的句柄日志整份当开头，只接一次（读进快照日志后第一次用到时接）。
 //   服务层重建请求表（SnapLog.cs RebuildTable，在重放收尾里、早于 snapshot.c snap_live_after_restore）就要问「第 N 条建的句柄还活着吗」、
 //   删掉的请求要连它的句柄日志一起删：原先这时还没接，问的是空日志，一律答「没活着的」——已关会话上建过活句柄的请求被收掉
@@ -517,12 +517,6 @@ void s2a_snap_handle_unuse(uint32_t uid) {
     }
     pthread_mutex_unlock(&G);
 }
-#else   // 没有即时存档句柄日志的构建（安卓等）：空实现，有的平台用不到 hseq_clear，标 unused 免 -Werror=unused-function
-static inline __attribute__((unused)) void hseq_clear(void) {}
-static inline void hseq_on_create(uint32_t h, int32_t ctx) { (void)h; (void)ctx; }
-static inline void hseq_on_non_cs_create(uint32_t h) { (void)h; }
-static inline void hseq_on_close(uint32_t h) { (void)h; }
-#endif
 void s2a_snap_hcommit(int seq) { if (seq >= 0) atomic_store(&g_snap_lastseq, seq); }   // C# 请求完成、追加进日志时设：此后的关闭记在它之后（日志按完成先后，SnapLog.cs）
 void s2a_snap_force(const uint32_t *v, int n) { t_force = v; t_nforce = n; t_iforce = 0; }        // 恢复重放：本线程接下来服务层建的句柄按这串值分
 int s2a_snap_force_left(void) { return t_nforce - t_iforce; }
@@ -1654,7 +1648,9 @@ static void android_preempt_resume(void *argument) {
     core_release(me);
     // A pause request may arrive after SIGURG took its snapshot. Only the
     // target owns the context kind; a patch-stub PC is retried until real text.
-    if ((atomic_load(&me->pause) || atomic_load(&g_frz)) && me->pmach) pause_park(me);
+    // park_at 是上一次停进 pause_park 的位置（系统调用入口 1 / 出口 2），这里停在游戏代码里、不在门里：清成 0（其他），
+    //   否则即时存档冻结（snap_state_raw）按 paused_ack + 旧 park_at 把它当成入口 / 出口安全点，存下的门帧是上一次系统调用的
+    if ((atomic_load(&me->pause) || atomic_load(&g_frz)) && me->pmach) { me->park_at = 0; pause_park(me); }
     android_vm_barrier(me);
     core_acquire(me);
     atomic_store(&me->off_guest, 0);
@@ -2743,6 +2739,7 @@ int s2a_guest_pause_all(void) {
     for (int i = 0; i < n; i++) { if (thr_pause(v[i]) == 0) ok++; thr_unpin(v[i]); }
     return ok;
 }
+#endif
 // 即时存档可行性：冻结不退出探针（快照开时才开：苹果端缺省开、S2A_SNAP_MODE=0 关，或恢复局 S2A_SNAP_RESTORE）。置全局冻结，轮询直到每条游戏线程都到安全点：
 //   ① 自己停进 pause_park（系统调用出入口 / 回客体）；② 阻塞在内核等待里（in_svc 且 wkind≠0、未被唤醒）；③ 在游戏代码里被 Mach 挂住。
 //   在系统调用里正在处理（in_svc、无等待）或在宿主函数里的算「未到」，继续等；超时不致命，记下未到的线程。返回到齐用时（微秒，-1 = 超时）
@@ -2765,9 +2762,7 @@ static int snap_cs_blocked(thr_t *t) { return atomic_load(&t->in_svc) && t->cs_s
 static int snap_state_raw(thr_t *t) {   // 持 G
     if (t->exited) return SNAP_T_DEAD;
     if (!t->started && !t->is_main) return SNAP_T_UNSTARTED;
-#if defined(__APPLE__)
     if (t->snap_run) return SNAP_T_RUN;
-#endif
     if (atomic_load(&t->paused_ack) && (t->park_at == 1 || t->park_at == 2)) return t->park_at == 1 ? SNAP_T_ENTRY : SNAP_T_EXIT;
     int ins = atomic_load(&t->in_svc);
     if (ins && t->wkind && !t->woke) return SNAP_T_WAIT;
@@ -2836,6 +2831,10 @@ int s2a_snap_freeze(int timeout_ms, int *nthr, int *nst) {
             for (thr_t *t = g_all; t; t = t->all) { if (snap_state(t)) continue; int raw = snap_state_raw(t);
                 if (k++ < 8) LOG("即时存档诊断：线程 id %llu 没到安全点（原始停法 %d、在系统调用 %d、最近 svc %#x、等待种类 %d、门帧%s切栈槽）", (unsigned long long)t->id, raw, atomic_load(&t->in_svc), t->last_svc, t->wkind,
                                  t->svc_regs ? (((const uint64_t *)t->svc_regs)[816 / 8] ? "有" : "没有") : "（无）");
+#if !defined(__APPLE__)
+                // 安卓没有 Mach 挂起取现场（上面苹果那段 0.5 秒后的挂起不编）：被 SIGURG 停在游戏代码里的（pmach）到时限也到不了门，逐条打红，冻结失败
+                if (t->pmach) LOG("【红】安卓冻结只等到门：线程 %#x 停在游戏代码里没到门（取现场在阶段 3c）", t->handle);
+#endif
 #if defined(__APPLE__) && !defined(S2A_UNIT_TEST)   // 单测单独链本文件、不链 crash.c
                 // 停在宿主函数里的（门里调宿主、宿主那边等着）：挂一下只取 pc 与帧链（只读内存、不取锁），放开后再符号化打日志——
                 //   挂着时打日志会和被挂线程手里的锁（malloc / dyld）互等。定因用：说清卡在哪个宿主函数
@@ -2971,9 +2970,7 @@ int s2a_snap_kernel_save(FILE *f) {
         else if ((r.state >= SNAP_T_ENTRY && r.state <= SNAP_T_SLEEP) && t->svc_regs) memcpy(r.frame, t->svc_regs, sizeof r.frame);
         else if (r.state >= SNAP_T_ENTRY && r.state <= SNAP_T_SLEEP) bad++;
         if (!r.state) bad++;   // 不在安全点的线程绝不写成空现场（上面已判齐，这里只是兜住）
-#if defined(__APPLE__)
         if (r.state == SNAP_T_RUN) { if (t->snap_mc) { memcpy(r.rregs, t->snap_mc->regs, sizeof r.rregs); memcpy(r.rneon, t->snap_mc->neon, sizeof r.rneon); r.rfpsr = t->snap_mc->fpsr; r.rfpcr = t->snap_mc->fpcr; } else bad++; }
-#endif
         if (r.last_svc == 0x18 && r.state >= SNAP_T_ENTRY && r.state <= SNAP_T_SLEEP) { uint64_t *fr = (uint64_t *)r.frame;   // 诊断：0x18 的入参
             LOG("即时存档诊断：线程 id %llu 停法 %u svc 0x18 x0 %#llx x1 %#llx x2 %llu 首句柄 %#x", (unsigned long long)r.id, r.state, (unsigned long long)fr[0], (unsigned long long)fr[1], (unsigned long long)fr[2], fr[1] ? *(uint32_t *)(uintptr_t)fr[1] : 0); }
         if (r.state >= SNAP_T_ENTRY && r.state <= SNAP_T_SLEEP) { uint64_t sl; memcpy(&sl, r.frame + 816, 8); if (!sl) { nslot0++;
@@ -3215,10 +3212,8 @@ __attribute__((weak)) void sw_xstack_snap_enter(uint64_t *F) { (void)F; }
 __attribute__((weak, noreturn)) void sw_snap_resume(void *frame) { (void)frame; abort(); }
 static _Atomic int g_snap_settled;
 // 恢复的游戏线程：绑宿主、按快照装 TSD / TLR，宿主栈上做一个门帧，按停法续跑。全程 g_frz 开着：续跑出来的线程都停回门里，等全体就位后统一放开
-#if defined(__APPLE__)
-// 弱缺省定义：真定义在 GL 出图层 graphics/nvn/gfx/gl/egl.m（线程本地的当前上下文按快照接回，同一个程序里强定义盖过它）；不链图形库的宿主构建与只链 thread.c 的单测用这份空实现
+// 弱缺省定义：真定义在 GL 出图层 graphics/nvn/gfx/gl/egl.m（线程本地的当前上下文按快照接回，同一个程序里强定义盖过它）；不链图形库的宿主构建与只链 thread.c 的单测用这份空实现（安卓没有 GL 出图层，恒用这份）
 __attribute__((weak)) void gl_snap_thread_bind(uint64_t tid) { (void)tid; }
-#endif
 // 当前线程的客体线程号（不是游戏线程回 0）：GL 出图层按它记各线程的当前上下文（即时存档）
 uint64_t s2a_snap_thread_self(void) { thr_t *t = thread_current_or_null(); return t ? t->id : 0; }
 static void *snap_thread_main(void *arg) {
@@ -3229,13 +3224,20 @@ static void *snap_thread_main(void *arg) {
     if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(t->is_main ? 0 : (t->mask == (1ull << 3) ? 4 : 2));
 #endif
     if (pthread_setspecific(g_keythr, t)) die("恢复线程 TSD 失败");
-    { char nm[24]; snprintf(nm, sizeof nm, "nx-%llu", (unsigned long long)t->id); pthread_setname_np(nm); }
-    t->mport = pthread_mach_thread_np(pthread_self()); t->tsd = plat_tsd_base(); t->pt = pthread_self();
+    { char nm[24]; snprintf(nm, sizeof nm, "nx-%llu", (unsigned long long)t->id);
+#if defined(__APPLE__)
+      pthread_setname_np(nm);
+#else
+      pthread_setname_np(pthread_self(), nm);
+#endif
+    }
+#if defined(__APPLE__)
+    t->mport = pthread_mach_thread_np(pthread_self());
+#endif
+    t->tsd = plat_tsd_base(); t->pt = pthread_self();
     s2a_crash_thread_init();
     preempt_stack_init(t);
-#if defined(__APPLE__)
     gl_snap_thread_bind(t->id);
-#endif
     pthread_setspecific(g_keygate, (void *)sw_gate);
     pthread_setspecific(g_key18, (void *)(uintptr_t)r->k18);
     pthread_setspecific(g_keytls, (void *)(uintptr_t)r->ktls);
@@ -3250,12 +3252,10 @@ static void *snap_thread_main(void *arg) {
     t->svc_regs = F; t->last_svc = (int)r->last_svc;
     int reblock = r->state == SNAP_T_WAIT && (r->last_svc == 0x1C || (r->last_svc == 0x34 && r->wtype == 1));
     atomic_fetch_add(&g_snap_settled, 1);   // 已就位（下面的动作都会停回门里 / 挂进等待）
-#if defined(__APPLE__)
     if (r->state == SNAP_T_RUN) {   // 停在游戏代码里的：TSD / 切栈槽已按本进程设好；在内核里等着，放开冻结时由 s2a_snap_unfreeze 写入快照现场、从原指令接着跑
         atomic_store(&t->in_svc, 0); t->snap_run = 1;
         for (;;) pause();
     }
-#endif
     if (r->state == SNAP_T_EXIT) {
         svc_exit(t);                                  // 冻结中：先停在出口，放开后取核、清 in_svc
     } else if (reblock) {
@@ -3272,6 +3272,11 @@ static void *snap_thread_main(void *arg) {
 }
 // 起全部恢复的线程（冻结开着）；回 0 = 全部就位
 int s2a_snap_threads_start(void) {
+#if !defined(__APPLE__)
+    // 停在游戏代码里的（RUN，苹果 Mach 挂住取的现场）安卓装不回（s2a_snap_unfreeze 的写回寄存器只有苹果段）：起线程之前报红、回 -1，不跳过
+    for (uint32_t i = 0; i < g_snap_nthr; i++) if (g_snap_thr[i].state == SNAP_T_RUN) {
+        LOG("【红】即时存档恢复：线程 id %llu 停在游戏代码里，安卓恢复运行中线程未接（阶段 3c）", (unsigned long long)g_snap_thr[i].id); return -1; }
+#endif
     glock(); atomic_store(&g_snap_frz, 1); atomic_store(&g_frz, 1); pthread_mutex_unlock(&G);
     // 等待中的按原等待先后起（同优先级先到先醒的次序靠它），其余在后
     uint32_t n = g_snap_nthr, *ord = calloc(n ? n : 1, sizeof *ord), k = 0;
@@ -3284,7 +3289,9 @@ int s2a_snap_threads_start(void) {
         uint32_t i = ord[j]; snap_thr_rec *r = &g_snap_thr[i]; thr_t *t = g_snap_t[i];
         if (r->state == SNAP_T_DEAD) continue;
         pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 8u << 20);
+#if defined(__APPLE__)   // 退出等齐计数只有苹果有（thread_main 苹果段减）
         atomic_fetch_add(&g_live_threads, 1);
+#endif
         int rc = r->state == SNAP_T_UNSTARTED ? pthread_create(&t->pt, &a, thread_main, t) : pthread_create(&t->pt, &a, snap_thread_main, (void *)(uintptr_t)i);
         pthread_attr_destroy(&a);
         if (rc) { LOG("【红】即时存档恢复：起线程 id %llu 失败 rc=%d", (unsigned long long)t->id, rc); free(ord); return -1; }
@@ -3317,6 +3324,7 @@ void s2a_snap_unfreeze(void) {
     if (nrun || nbad) LOG("%s即时存档恢复：停在游戏代码里的线程 %d 条按快照现场接着跑（失败 %d）", nbad ? "【红】" : "", nrun, nbad);
 #endif
     glock(); atomic_store(&g_snap_frz, 0); frz_recalc_locked(); pthread_mutex_unlock(&G); LOG("即时存档恢复：放开冻结%s", atomic_load(&g_frz) ? "（生命周期冻结还在：等回前台再跑）" : "，游戏接着跑"); }
+#if defined(__APPLE__)
 static uint32_t thr_unpause(thr_t *t) {
     glock();
     if (!atomic_load(&t->pause)) { pthread_mutex_unlock(&G); return R_BAD_STATE; }

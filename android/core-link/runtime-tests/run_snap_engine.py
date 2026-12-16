@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""即时存档开关（runtime/src/snapsw.c）：安卓按 debug.s2a.snap 决定能存（只认 1，缺省关），鸿蒙恒关。宿主单测读 S2A_TEST_SNAP_PROP。Linux 直接跑。"""
+"""即时存档开关（runtime/src/snapsw.c）：安卓按 debug.s2a.snap 决定能存（只认 1，缺省关），鸿蒙恒关。宿主单测读 S2A_TEST_SNAP_PROP。另查 thread.c 快照段在安卓 / 鸿蒙编出定义、snapsw.c 不再给句柄空实现（nm）。Linux 直接跑。"""
 import argparse, json, os, pathlib, subprocess
 p = argparse.ArgumentParser(); p.add_argument('--out', type=pathlib.Path, required=True); p.add_argument('--cc', default='cc'); a = p.parse_args()
 root = pathlib.Path(__file__).resolve().parents[3]; out = a.out.resolve(); out.mkdir(parents=True, exist_ok=True)
@@ -30,6 +30,32 @@ r = run(droid, 'restore-only', {'S2A_SNAP_RESTORE': '/x'}); record('restore-only
 # 鸿蒙：同样带单测宏，不带 __ANDROID__，设了 1 也不开。
 ohos = build('snap-engine-ohos', extra=['-D__OHOS__'])
 r = run(ohos, 'ohos-off', {'S2A_TEST_SNAP_PROP': '1'}); record('ohos-off', r, r.returncode == 0)
+
+# 线程段两端都编（thread.c 冻结 / 内核账 / 句柄日志；snapsw.c 不再给句柄空实现）：编成目标文件，nm 查符号。
+#   -Wno-misleading-indentation / -Wno-format-truncation：源码按 clang 写，thread.c 一行多句、snapfmt.h sl_printf 自己判截断的 snprintf 在宿主 gcc 上报这两条（同 writers-gate / shmem-source 的 runner），与本段无关
+HLOG = ['s2a_snap_need_handle', 's2a_snap_adopt_session_handle', 's2a_snap_replay_begin', 's2a_snap_replay_end',
+        's2a_snap_seq_live', 's2a_snap_hlog_forget', 's2a_snap_handle_use', 's2a_snap_handle_unuse']
+THREAD_SYMS = ['s2a_snap_freeze', 's2a_snap_thaw', 's2a_snap_unfreeze', 's2a_snap_threads_start', 's2a_snap_cs_moved',
+               's2a_snap_kernel_save', 's2a_snap_kernel_load', 's2a_snap_kernel_post', 's2a_snap_kernel_fresh',
+               's2a_snap_hlog_load', 's2a_snap_hlog_continue', 's2a_snap_skip_cs', 's2a_snap_replay_prelude', 's2a_snap_defer_finish'] + HLOG
+inc = []
+for d in ['.', 'runtime/include', 'runtime/src', 'android/native', 'android/native/runtime']: inc += ['-I', str(root / d)]
+def nm_defs(label, src, extra):
+    obj = out / f'{label}.o'
+    r = subprocess.run([a.cc, '-std=gnu11', '-D_GNU_SOURCE', '-Wall', '-Wextra', '-Werror', '-pthread', '-Wno-misleading-indentation', '-Wno-format-truncation']
+                       + inc + list(extra) + ['-c', str(src), '-o', str(obj)], capture_output=True, text=True)
+    if r.returncode: return r, None
+    n = subprocess.run(['nm', str(obj)], capture_output=True, text=True, check=True)
+    return r, {f[2]: f[1] for f in (l.split() for l in n.stdout.splitlines()) if len(f) == 3}
+for label, extra in [('thread-android', ['-D__ANDROID__']), ('thread-ohos', ['-D__OHOS__', '-I', str(root / 'ohos/native/compat_android')])]:
+    r, syms = nm_defs(label, root / 'runtime/src/thread.c', extra)
+    miss = [s for s in THREAD_SYMS if not syms or syms.get(s) != 'T']
+    if miss: r.stderr += f'缺定义（nm 不是 T）：{miss}\n'
+    record(label, r, not miss)
+r, syms = nm_defs('snapsw-no-stub', snapsw, ['-D__ANDROID__', '-DS2A_UNIT_TEST'])
+dup = [s for s in HLOG if syms is None or s in syms]
+if dup: r.stderr += f'snapsw.c 仍有（或编不过）：{dup}\n'
+record('snapsw-no-stub', r, not dup)
 
 # 负对照：判值换成「非空即开」，off-values 必须在这份上失败。
 old = 'v[0] == \'1\' && !v[1]'
