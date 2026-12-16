@@ -100,8 +100,8 @@ int main(void) {
           CK(strstr(s, "if (hoall || snap_hofix_range_used(g_hor[i].lo, g_hor[i].n)) e |= fwrite(&g_hor[i]") != NULL, "存档没有只写用过的段");
           CK(strstr(s, "fwrite(g_hor, sizeof g_hor[0], (size_t)g_nhor, f)") == NULL, "存档还在整表写宿主数据段");
           CK(strstr(s, "fden[k2] = (uint8_t)snap_hofix_class_dense(he.id)") != NULL && strstr(s, "hd[j] = fden[i]") != NULL, "恢复没登记成片类");
-          CK(strstr(s, "return snap_hofix_words(&hofix, p, nw, ga, hoskip);") != NULL && strstr(s, "snap_hofix_on() ? hd : NULL") != NULL, "恢复的换算没走 snap_hofix_words / 没带成片类");
-          CK(strstr(s, "ptrfix((uint64_t *)rv[i].a, rv[i].n / 8, rv[i].a)") != NULL && strstr(s, "ptrfix((uint64_t *)buf, rv[i].n / 8, rv[i].a)") != NULL, "两处换算没带游戏地址");
+          CK(strstr(s, ".hofix = &hofix, .hoskip = hoskip") != NULL && strstr(s, "snap_hofix_on() ? hd : NULL") != NULL, "恢复的换算没走 snap_hofix_words / 没带成片类");
+          CK(strstr(s, "snap_hofix_words(c->hofix, (uint64_t *)rv[i].a, rv[i].n / 8, rv[i].a, c->hoskip)") != NULL && strstr(s, "snap_hofix_words(c->hofix, (uint64_t *)buf, rv[i].n / 8, rv[i].a, c->hoskip)") != NULL, "两处换算没带游戏地址");
           CK(strstr(s, "当游戏数据没有换算") != NULL, "没换的没报黄");
           CK(strstr(s, "s2a_window_get(&wb, &ws); const s2a_layout *ly = s2a_layout_get();") != NULL, "游戏地址范围没并上整个窗口 / 别名区");
           free(s); } }

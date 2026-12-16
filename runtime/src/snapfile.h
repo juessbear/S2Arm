@@ -11,17 +11,13 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include "snap_plat.h"   // 按块查：snap_plat_file_extent（苹果 F_LOG2PHYS_EXT，Linux SEEK_DATA / SEEK_HOLE）；驻留：snap_plat_residency / SNAP_RES_*
 
 // 后备文件从 off 起这一段：有数据回 1、空洞回 0（*len = 这一段连续多长，≤ max）；查不了回 -1
-static inline int snap_file_extent(int fd, off_t off, off_t max, off_t *len) {
-    struct log2phys l = {0}; l.l2p_contigbytes = max; l.l2p_devoffset = off;
-    if (fcntl(fd, F_LOG2PHYS_EXT, &l) || l.l2p_contigbytes <= 0) return -1;
-    *len = l.l2p_contigbytes < max ? l.l2p_contigbytes : max;
-    return l.l2p_devoffset != -1;
-}
+static inline int snap_file_extent(int fd, off_t off, off_t max, off_t *len) { return snap_plat_file_extent(fd, off, max, len); }
 
 typedef struct { uint64_t nfile, next, bext; int fallback, err; } snap_file_stat;
-// 文件偏移 foff 起 np 页（每页 pg 字节）对应 vec（mincore 结果）：文件里有数据、不驻留也不换出的页补上 MINCORE_PAGED_OUT（= 要读、要存）。
+// 文件偏移 foff 起 np 页（每页 pg 字节）对应 vec（mincore 结果）：文件里有数据、不驻留也不换出的页补上 SNAP_RES_PAGED_OUT（= 要读、要存）。
 //   查不了（文件系统不支持 / 被拒）剩下整段按有数据（慢，但不漏写回过的页），st->fallback 计次、st->err 记首个 errno。
 //   progress：每段回调一次（看门狗）；broken：单测负对照用，1 = 一页都不标（应测出漏页）
 static inline void snap_file_mark(int fd, off_t foff, size_t np, uint64_t pg, char *vec, snap_file_stat *st, void (*progress)(void), int broken) {
@@ -31,7 +27,7 @@ static inline void snap_file_mark(int fd, off_t foff, size_t np, uint64_t pg, ch
         if (data < 0) { if (!st->fallback++) st->err = errno; data = 1; len = end - o; }
         else if (data) { st->next++; st->bext += (uint64_t)len; }
         if (data && !broken) for (off_t q = o & ~(off_t)(pg - 1); q < o + len; q += pg) { size_t i = (size_t)((uint64_t)(q - foff) / pg);
-            if (i < np && !(vec[i] & (MINCORE_INCORE | MINCORE_PAGED_OUT))) { vec[i] |= MINCORE_PAGED_OUT; st->nfile++; } }
+            if (i < np && !(vec[i] & (SNAP_RES_INCORE | SNAP_RES_PAGED_OUT))) { vec[i] |= SNAP_RES_PAGED_OUT; st->nfile++; } }
         o += len;
     }
 }
@@ -53,19 +49,19 @@ static inline int s2a_snap_extent_selftest(const char *dir, int broken, char *ms
     for (size_t k = 0; k < sizeof zw / sizeof *zw; k++) memset(m + zw[k] * pg, 0, pg), m[zw[k] * pg] = 1, m[zw[k] * pg] = 0;   // 写过（分配了块）但内容是零
     msync(m, N * pg, MS_SYNC); msync(m, N * pg, MS_INVALIDATE);
     memset(m + 30 * pg, 0x77, pg);   // 驻留脏页（不写回）
-    char vec[N], vold[N], vnew[N]; if (mincore(m, N * pg, vec)) { munmap(m, N * pg); close(fd); snprintf(msg, msgn, "mincore 失败 errno %d", errno); return -1; }
-    int nres = 0; for (int i = 0; i < N; i++) nres += !!(vec[i] & MINCORE_INCORE);
+    char vec[N], vold[N], vnew[N]; if (snap_plat_residency((uint64_t)(uintptr_t)m, N * pg, vec)) { munmap(m, N * pg); close(fd); snprintf(msg, msgn, "mincore 失败 errno %d", errno); return -1; }
+    int nres = 0; for (int i = 0; i < N; i++) nres += !!(vec[i] & SNAP_RES_INCORE);
     memcpy(vold, vec, N); memcpy(vnew, vec, N);
     for (off_t o = 0, end = (off_t)(N * pg); o < end; ) {   // 旧方法
         off_t d = lseek(fd, o, SEEK_DATA); if (d < 0 || d >= end) break;
         off_t h = lseek(fd, d, SEEK_HOLE); if (h < 0 || h > end) h = end;
-        for (off_t q = d & ~(off_t)(pg - 1); q < h; q += pg) { size_t i = (size_t)((uint64_t)q / pg); if (i < N && !(vold[i] & (MINCORE_INCORE | MINCORE_PAGED_OUT))) vold[i] |= MINCORE_PAGED_OUT; }
+        for (off_t q = d & ~(off_t)(pg - 1); q < h; q += pg) { size_t i = (size_t)((uint64_t)q / pg); if (i < N && !(vold[i] & (SNAP_RES_INCORE | SNAP_RES_PAGED_OUT))) vold[i] |= SNAP_RES_PAGED_OUT; }
         o = h; }
     snap_file_stat st = {0}; snap_file_mark(fd, 0, N, pg, vnew, &st, NULL, broken);
     int old_nz = 0, new_nz = 0, miss = 0, marked = 0, bad_nz = 0, bad_mark = 0;
     for (int i = 0; i < N; i++) {
-        int z = snap_page_zero(m + i * pg, pg), so = !!(vold[i] & (MINCORE_INCORE | MINCORE_PAGED_OUT)), sn = !!(vnew[i] & (MINCORE_INCORE | MINCORE_PAGED_OUT));
-        int mk = !(vec[i] & (MINCORE_INCORE | MINCORE_PAGED_OUT)) && (vnew[i] & MINCORE_PAGED_OUT);
+        int z = snap_page_zero(m + i * pg, pg), so = !!(vold[i] & (SNAP_RES_INCORE | SNAP_RES_PAGED_OUT)), sn = !!(vnew[i] & (SNAP_RES_INCORE | SNAP_RES_PAGED_OUT));
+        int mk = !(vec[i] & (SNAP_RES_INCORE | SNAP_RES_PAGED_OUT)) && (vnew[i] & SNAP_RES_PAGED_OUT);
         int want_nz = i == 1 || i == 5 || i == 6 || i == 20 || i == 30 || i == 47, want_mk = i == 1 || i == 5 || i == 6 || i == 10 || i == 11 || i == 20 || i == 47;
         old_nz += so && !z; new_nz += sn && !z; miss += so && !z && !sn; marked += mk;
         bad_nz += (sn && !z) != want_nz; bad_mark += mk != want_mk;

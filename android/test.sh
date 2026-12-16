@@ -906,10 +906,13 @@ if [ "$(uname -s)" = Linux ]; then
         --ndk-include "${ndk_cc%/bin/*}/sysroot/usr/include"
     # 即时存档地址固定（阶段 2）：memory.c 只占地址两原语（reserve_at / reserve_ladder，含跨进程基址一致、老内核 NOREPLACE 当提示）+ 命令记录区切块（cmd_arena_cut.inc，含搬出 vawin.c 的核对）+ 安卓窗口占确定基址 / 恢复局原址占（vawin_android.inc，含占不到的红行与占位页不被盖）共 31 例 + 2 个变异负对照（reserve_at 换 MAP_FIXED、窗口两处原址占换 MAP_FIXED）
     s2a_gate_step "$PY" "$android_dir/core-link/runtime-tests/run_snap_pin.py" --out "$out/snap-pin"
+    # 即时存档平台接缝（runtime/src/snap_plat.h）Linux 段主机单测：时钟 / 并行 / 线程 / 进程信息、内存（驻留 / 映射区 / 只读别名 / 安全读）、
+    #   文件（块查询 / 存档树复制）、LZ4，外加 runtime/src/snapshot.c 的 Linux 编译检查
+    s2a_gate_step "$PY" "$android_dir/core-link/runtime-tests/run_snap_plat.py" --out "$out/snap-plat"
     # 游戏进程宿主日志直取口（android/native/logpull.c，不经 logcat）：6 项正例 + 去掉对端身份检查 / 忽略偏移两个变异负对照
     s2a_gate_step "$PY" "$android_dir/core-link/runtime-tests/logpull/run.py" --out "$out/logpull"
 else
-    s2a_gate_note "未测：run_save_running.py / run.py / run_stop_admission.py / run_shutdown_result.py / run_thread_gate.py / run_snap_pin.py / logpull/run.py（安卓组合层）需 Linux（GNU ld --wrap、eventfd、glibc 声明）"
+    s2a_gate_note "未测：run_save_running.py / run.py / run_stop_admission.py / run_shutdown_result.py / run_thread_gate.py / run_snap_pin.py / run_snap_plat.py / logpull/run.py（安卓组合层）需 Linux（GNU ld --wrap、eventfd、glibc 声明）"
 fi
 # Q19/#530：C# 绑定入口 vs Android 单库实际链接定义（fixture + 当前树正例）。
 s2a_gate_step python3 "$android_dir/core-link/link_symbols.py"

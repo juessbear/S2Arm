@@ -179,7 +179,14 @@ int main(void) {
              has(body, "if (pc == 1 || (!pc && page_zero(pp))) continue;") && has(body, "pc == 2 ? ps_h[i - ps_i0] : page_hash(pp)") && has(body, "uint8_t pc = i - ps_i0 < ps_n ? ps_cls[i - ps_i0] : 0;"),
              "⑪ 逐页循环里没接多核先判零（或没查表）");
           CK(has(body, "snap_wq_start(&wq, &dw,") && has(body, "snap_wq_put(&wq, s.a, s.n, cl, out[k])"), "③ 记录头 / 数据没经写盘队列（队列里经 snap_dw_put 写，见 snap_wq.h）");
-          CK(!has(body, "(const uint8_t *)s.a"), "③ 又直接读游戏内存写（压缩时每段经只读别名拷进 out[k]，压不了的也是）");
+          // 压缩每段在 dm_comp_one（dump_mem 经 snap_plat_apply 调）：直接读游戏内存的检查对全文做，经别名读的检查对 dm_comp_one 体做
+          CK(has(body, "snap_plat_apply((size_t)bn, &cc, dm_comp_one)"), "③ dump_mem 的并行压缩没交给 dm_comp_one");
+          CK(!has(s, "(const uint8_t *)s.a"), "③ 又直接读游戏内存写（压缩时每段经只读别名拷进 out[k]，压不了的也是）");
+          { const char *dc = strstr(s, "static void dm_comp_one("), *dce = dc ? strstr(dc, "\n}\n") : NULL; CK(dc && dce, "③ 找不到 dm_comp_one");
+            if (dc && dce) { size_t cl = (size_t)(dce - dc); char *cb = malloc(cl + 1); memcpy(cb, dc, cl); cb[cl] = 0;
+              CK(has(cb, "const uint8_t *src = snap_alias_map(&al, s.a, s.n);") && has(cb, "snap_plat_lz4_encode(out[k], s.n, src, s.n)") && has(cb, "memcpy(out[k], src, s.n)") && has(cb, "snap_alias_unmap(&al);"),
+                 "③ dm_comp_one 没经只读别名读（压缩 / 压不了原样拷都要从别名 src 读）");
+              free(cb); } }
           CK(has(body, "snap_dw_put(&dw, &z, 8)") && has(body, "snap_dw_end(&dw)"), "③ 结束标记 / 收尾没经 snap_dw");
           CK(has(body, "if (atomic_load(&g_snap_abandoned)) { e = 1; break; }") && has(body, "if (e) snap_dw_cancel(&dw);"), "③ 出错 / 放弃后没作废写入");
           CK(!has(body, ", f) != 1") && !has(body, ", f) != cl"), "③ dump_mem 里还有直接 fwrite 到 f 的写");
