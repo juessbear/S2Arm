@@ -173,6 +173,7 @@ hdr runtime/include/s2a_widen_remember.h
 hdr runtime/include/s2a_window.h
 hdr runtime/ns2pro/include/NS2Transport.h
 hdr runtime/src/as_type.h
+hdr runtime/src/cmd_arena_cut.inc
 hdr runtime/src/det_mring.h
 hdr runtime/src/dev_facilities.h
 hdr runtime/src/far_slow.h
