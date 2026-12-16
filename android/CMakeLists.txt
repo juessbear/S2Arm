@@ -140,9 +140,10 @@ if(ANDROID)
                 message(FATAL_ERROR "S2A_ANDROID_CODEC_LIBS entry does not exist: ${codec_lib}")
             endif()
         endforeach()
+        # 改写器依赖目录（S2A_REWRITER_DEPS）先找定：game_sources 里有同一份钉版 LZ4 源码（即时存档压缩用）
+        s2a_android_link_rewriter(s2arm_android)
         s2a_android_game_sources(game_sources)
         target_sources(s2arm_android PRIVATE ${game_sources})
-        s2a_android_link_rewriter(s2arm_android)
         if(S2A_ANDROID_PGO STREQUAL "GEN")
             target_sources(s2arm_android PRIVATE native/runtime/platform/pgo_android.c)
             set_property(SOURCE "${S2A_ANDROID_RUNTIME_ROOT}/runtime/src/lifecycle.c" APPEND PROPERTY
@@ -152,6 +153,9 @@ if(ANDROID)
         # 要装载器的模块表（game 模式才有）和共用前端（VK 引擎才编）都在，所以放在这里而不是前端源列表。
         if(S2A_ANDROID_VK_ENGINE)
             target_sources(s2arm_android PRIVATE native/nvn/nvn_drvinfo_android.c)
+            # 即时存档的图形层占位（阶段 4 换真实现）：snapshot.c 弱引用 nvn_snap_save / nvn_snap_restore，没有它存档会悄悄少一层；占位存 / 恢复都失败并打红（只有调试开关 S2A_SNAP_NO_GFX=1 跳过）。
+            #   鸿蒙的游戏目标（ohos/native）不编 snapshot.c 的调用方、开关恒关，不需要这份
+            target_sources(s2arm_android PRIVATE native/nvn/nvn_snap_android.c)
             # Switch 2：宿主触发的 SystemEvent 与 nn::vi::GetDisplayVsyncEvent 的宿主实现（构造函数登记进 nvn2.c 的接管表；不链则游戏走 sdk 原路径要 nn::gs，
             #   起局后崩，D-3XCK）。要装载器的 guest_sym（game 模式才有），所以同 nvn_drvinfo_android.c 放这里，不进共用前端源列表
             target_sources(s2arm_android PRIVATE ../graphics/nvn/gfx/nvn/nvn2_vi.c)
@@ -166,6 +170,11 @@ if(ANDROID)
         set_property(SOURCE "${S2A_ANDROID_RUNTIME_ROOT}/runtime/src/crash.c" APPEND PROPERTY COMPILE_DEFINITIONS _GNU_SOURCE)
         # thread.c 用到 pthread_getname_np（bionic 在 _GNU_SOURCE 下才声明），与 crash.c 同一处理。
         set_property(SOURCE "${S2A_ANDROID_RUNTIME_ROOT}/runtime/src/thread.c" APPEND PROPERTY COMPILE_DEFINITIONS _GNU_SOURCE)
+        # 即时存档引擎：snap_plat.h 的 Linux 段用 process_vm_readv / SEEK_DATA（bionic 同样要 _GNU_SOURCE，见 snap_plat.h 头注释），与上面两个同一处理。
+        foreach(snap_src snapshot snapdel snaprelaunch)
+            set_property(SOURCE "${S2A_ANDROID_RUNTIME_ROOT}/runtime/src/${snap_src}.c" APPEND PROPERTY COMPILE_DEFINITIONS _GNU_SOURCE)
+        endforeach()
+        set_property(SOURCE "${S2A_ANDROID_RUNTIME_ROOT}/android/native/runtime/snap_far_none.c" APPEND PROPERTY COMPILE_DEFINITIONS _GNU_SOURCE)
         target_include_directories(s2arm_android PRIVATE .. ../runtime/src native ../graphics/track)
         target_compile_definitions(s2arm_android PRIVATE S2A_ANDROID_GAME_RUNTIME=1)
         # Reuse the shared layout policy. Balanced trades alias capacity for a larger heap;

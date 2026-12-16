@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """即时存档开关（runtime/src/snapsw.c）：安卓按 debug.s2a.snap 决定能存（只认 1，缺省关），鸿蒙恒关。宿主单测读 S2A_TEST_SNAP_PROP。另查 thread.c 快照段在安卓 / 鸿蒙编出定义、snapsw.c 不再给句柄空实现（nm）。Linux 直接跑。"""
 import argparse, json, os, pathlib, subprocess
-p = argparse.ArgumentParser(); p.add_argument('--out', type=pathlib.Path, required=True); p.add_argument('--cc', default='cc'); a = p.parse_args()
+p = argparse.ArgumentParser(); p.add_argument('--out', type=pathlib.Path, required=True); p.add_argument('--cc', default='cc'); p.add_argument('--lz4-dir', type=pathlib.Path); a = p.parse_args()
 root = pathlib.Path(__file__).resolve().parents[3]; out = a.out.resolve(); out.mkdir(parents=True, exist_ok=True)
 test = pathlib.Path(__file__).with_name('snap_engine_test.c'); snapsw = root / 'runtime/src/snapsw.c'
 flags = [a.cc, '-std=gnu11', '-D_GNU_SOURCE', '-Wall', '-Wextra', '-Werror', '-DS2A_UNIT_TEST']
@@ -70,6 +70,124 @@ r, syms = nm_defs('snapsw-no-stub', snapsw, ['-D__ANDROID__', '-DS2A_UNIT_TEST']
 dup = [s for s in HLOG if syms is None or s in syms]
 if dup: r.stderr += f'snapsw.c 仍有（或编不过）：{dup}\n'
 record('snapsw-no-stub', r, not dup)
+
+
+# ---- 编进安卓构建：链接闭包 / 鸿蒙编过 / 调试定时存档开关关不起线程 / 图形层占位 ----
+def find_lz4():
+    cands = [pathlib.Path(os.environ['S2A_REWRITER_DEPS'])] if os.environ.get('S2A_REWRITER_DEPS') else []
+    cands += [root / 'build/rewriter-deps', pathlib.Path(os.environ.get('S2A_RUN_ROOT', str(pathlib.Path.home() / '.s2arm/run'))) / 's2arm/deps/rewriter-deps']
+    for c in cands:
+        if (c / 'lz4-4.4.5/lz4libs/lz4.c').is_file(): return c / 'lz4-4.4.5/lz4libs'
+    raise SystemExit('缺 LZ4 4.4.5 源码：先跑 python3 runtime/rewriter/prepare_deps.py build/rewriter-deps（或 --lz4-dir）')
+lz4 = a.lz4_dir.resolve() if a.lz4_dir else find_lz4()
+# 游戏目标的运行时源（Runtime.cmake）：本批在宿主上逐个编成目标文件。不带 -Werror：gcc 不认 snapdel.c 的 weak_import（NDK clang 认，crash.c / loader.c 同写法）
+BATCH = [('runtime/src/' + n + '.c') for n in ['snapshot', 'snapdel', 'snaprelaunch', 'thread', 'svc_mem', 'loader', 'snapsw', 'vawin']] + ['android/native/runtime/snap_far_none.c']
+OTHER = ['android/native/memory.c']   # 照 prebuilt_host.sh：vawin_android.inc 要 memory.c（s2a_android_reserve_at / _ladder）；它在独立目标 s2arm_android_memory，不在 Runtime.cmake 的核心源里
+LZ4C = lz4 / 'lz4.c'
+def compile_batch(tag, plat_flags):
+    """回 (失败的 (源, stderr) 列表, 目标文件列表)"""
+    fails, objs = [], []
+    for rel in BATCH + OTHER + [LZ4C]:
+        src = rel if isinstance(rel, pathlib.Path) else root / rel
+        obj = out / f'{tag}-{src.stem}.o'
+        # snapsw.c：安卓段要 bionic 的 sys/system_properties.h，宿主没有，走单测宏（读环境变量，符号集合不变）
+        ex = ['-DS2A_UNIT_TEST'] if src.name == 'snapsw.c' and '-D__ANDROID__' in plat_flags else []
+        r = subprocess.run([a.cc, '-std=gnu11', '-D_GNU_SOURCE', '-pthread', '-Wno-attributes', '-Wno-format-truncation', '-Wno-misleading-indentation']
+                           + plat_flags + ex + inc + ['-I', str(lz4)] + ['-c', str(src), '-o', str(obj)], capture_output=True, text=True)
+        if r.returncode: fails.append((src.name, r.stderr))
+        else: objs.append(obj)
+    return fails, objs
+def nm_rows(obj): return [l.split() for l in subprocess.run(['nm', str(obj)], capture_output=True, text=True, check=True).stdout.splitlines() if l.split()]
+def fake(ok, err=''): return subprocess.CompletedProcess([], 0 if ok else 1, '', err)
+clean_env = {k: v for k, v in os.environ.items() if not k.startswith('S2A_')}
+
+# Runtime.cmake 的清单与这批一致（没有 cmake 的机器上按文本核；有 cmake 的机器 test_game_core_closure.py 会真列清单）
+cm = (root / 'android/core-link/Runtime.cmake').read_text(encoding='utf-8')
+gs = cm.split('function(s2a_android_game_sources', 1)[1].split('endfunction', 1)[0]   # 游戏源清单函数体（鸿蒙经同一个函数）
+core_words = gs.split('set(core', 1)[1].split(')', 1)[0].split() if 'set(core' in gs else []
+miss = [f'core 列表缺 {n}' for n in ['thread', 'svc_mem', 'loader', 'snapsw', 'vawin', 'snapshot', 'snapdel', 'snaprelaunch'] if n not in core_words]
+miss += [f'源表缺 {x}' for x in ['android/native/runtime/snap_far_none.c', 'lz4-4.4.5/lz4libs/lz4.c'] if x not in gs]
+props = cm.split('function(s2a_android_snap_options', 1)[1].split('endfunction', 1)[0] if 'function(s2a_android_snap_options' in cm else ''
+if not ('set_source_files_properties' in props and 'INCLUDE_DIRECTORIES' in props and 'snapshot.c' in props and 'lz4.c' in props): miss.append('s2a_android_snap_options 没给 snapshot.c / lz4.c 配 lz4libs 的 INCLUDE_DIRECTORIES')
+if 's2a_android_snap_options(' not in cm.split('function(s2a_android_link_rewriter', 1)[-1]: miss.append('s2a_android_link_rewriter 没调 s2a_android_snap_options')
+record('runtime-cmake', fake(not miss, f'Runtime.cmake 缺：{miss}\n'), not miss)
+
+droid_fails, droid_objs = compile_batch('lc-android', ['-D__ANDROID__'])
+bad = ''.join(f'{n} 编不过：\n{e}' for n, e in droid_fails)
+def closure_check(objs):
+    """回 (snapshot.o / snapdel.o 强引用而这批里没有定义的名字, 同名强定义)：全由 nm 算出来"""
+    rows = [(o, nm_rows(o)) for o in objs]   # 列表不是字典：同一个目标文件放两份要算两份
+    defs = {r[2] for _, rs in rows for r in rs if len(r) == 3 and r[1] in 'TDB'}
+    gate = lambda n: n.startswith(('s2a_snap_', 's2a_far_')) or n == 's2a_guest_fd'
+    unresolved = sorted({r[1] for o, rs in rows if o.stem in ('lc-android-snapshot', 'lc-android-snapdel') for r in rs if len(r) == 2 and r[0] == 'U' and gate(r[1])} - defs)
+    owners = {}
+    for o, rs in rows:
+        for r in rs:
+            if len(r) == 3 and r[1] == 'T': owners.setdefault(r[2], []).append(o.stem)
+    return unresolved, {n: v for n, v in owners.items() if len(v) > 1}
+if not droid_fails:
+    unresolved, dups = closure_check(droid_objs)
+    if unresolved: bad += f'snapshot.o / snapdel.o 强引用、这批里没有定义：{unresolved}\n'
+    if dups: bad += f'这批目标文件有同名强定义：{dups}\n'
+    # runtime.c 起游戏线程前弱引用 s2a_snap_timer_arm：只链本文件的单测没有它，所以弱；游戏目标里必须有强定义，这里单查
+    if not any(len(r) == 3 and r[1] == 'T' and r[2] == 's2a_snap_timer_arm' for o in droid_objs for r in nm_rows(o)): bad += '这批里没有 s2a_snap_timer_arm 的强定义（runtime.c 弱引用它）\n'
+record('link-closure', fake(not bad, bad), not bad)
+ohos_fails, _ = compile_batch('lc-ohos', ['-D__OHOS__', '-I', str(root / 'ohos/native/compat_android')])
+record('ohos-compile', fake(not ohos_fails, ''.join(f'{n} 编不过：\n{e}' for n, e in ohos_fails)), not ohos_fails)
+
+# timer-off：snapshot.c 真编真链（其余符号放过），--wrap=pthread_create 计数。开关关：构造期与 main 里的两次 arm 都不起线程；开关开：一个进程最多一个（构造期读到就在构造期起、main 里补设才在 main 里起）
+tm = out / 'snap-timer'
+r = subprocess.run([a.cc, '-std=gnu11', '-D_GNU_SOURCE', '-D__ANDROID__', '-DS2A_UNIT_TEST', '-pthread', '-w', '-no-pie'] + inc + ['-I', str(lz4),
+                    str(test.with_name('snap_timer_test.c')), str(root / 'runtime/src/snapshot.c'), str(snapsw), '-o', str(tm),
+                    '-Wl,--wrap=pthread_create,--wrap=pthread_detach,--unresolved-symbols=ignore-all'], capture_output=True, text=True)
+arm_def = r.returncode == 0 and any(x[1:] == ['T', 's2a_snap_timer_arm'] for x in nm_rows(tm))   # ignore-all 会放过缺定义，这里单查
+if r.returncode == 0 and not arm_def: r.stderr += 'snapshot.c 没有 s2a_snap_timer_arm 的强定义\n'
+record('timer-build', r, r.returncode == 0 and arm_def)
+if r.returncode == 0 and arm_def:
+    d = {'S2A_SNAP_AT': '1', 'S2A_SNAP_DIR': '/tmp/s2a-snap-timer-test-unused'}
+    for label, when, want, env in [('timer-off-early', 'early', '0', dict(d)), ('timer-off-late', 'late', '0', {}),
+                                   ('timer-on-early', 'early', '1', dict(d, S2A_TEST_SNAP_PROP='1')), ('timer-on-late', 'late', '1', {'S2A_TEST_SNAP_PROP': '1'}),
+                                   ('timer-on-no-dir', 'late', '0', {'S2A_TEST_SNAP_PROP': '1', 'S2A_TEST_NO_DIR': '1'}),
+                                   ('timer-on-no-at', 'early', '0', {'S2A_TEST_SNAP_PROP': '1'})]:
+        r = subprocess.run([str(tm), when, want], capture_output=True, text=True, timeout=30, env=clean_env | env)
+        record(label, r, r.returncode == 0)
+
+# nogfx：图形存档占位（不设 / 非 "1" 回 -1；恰好 "1" 回 0；三种都打【红】）
+ng = out / 'snap-nogfx'
+r = subprocess.run([a.cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror'] + inc + [str(test.with_name('snap_nogfx_test.c')), str(root / 'android/native/nvn/nvn_snap_android.c'), '-o', str(ng)], capture_output=True, text=True)
+record('nogfx-build', r, r.returncode == 0)
+if r.returncode == 0:
+    for fn in ['save', 'restore']:
+        for label, want, env in [('unset', '-1', {}), ('1', '0', {'S2A_SNAP_NO_GFX': '1'}), ('true', '-1', {'S2A_SNAP_NO_GFX': 'true'}), ('empty', '-1', {'S2A_SNAP_NO_GFX': ''}), ('11', '-1', {'S2A_SNAP_NO_GFX': '11'})]:
+            r = subprocess.run([str(ng), fn, want], capture_output=True, text=True, timeout=30, env=clean_env | env)
+            record(f'nogfx-{fn}-{label}', r, r.returncode == 0 and '【红】' in r.stderr)
+
+# 负对照（本段新用例）：批里去掉 snap_far_none.o 必须报缺定义；同一个目标文件放两份必须报重复；定时线程去掉开关判断 / 一次性标志、图形占位改成「非空即跳过」都必须被对应用例拒掉。
+print('【负对照开始】', flush=True)
+neg = []
+try:
+    if not droid_fails:
+        un, _ = closure_check([o for o in droid_objs if o.stem != 'lc-android-snap_far_none'])
+        _, du = closure_check(droid_objs + [o for o in droid_objs if o.stem == 'lc-android-snap_far_none'])
+        neg += [('link-closure/去掉 snap_far_none', bool(un)), ('link-closure/重复目标文件', bool(du))]
+    def mut(name, src, old, new, build_cmd, runs):
+        t = src.read_text(); assert t.count(old) == 1, f'{name}: {old!r} 出现 {t.count(old)} 次'
+        m = out / f'mut-{name}{src.suffix}'; m.write_text(t.replace(old, new)); exe = out / f'mut-{name}'
+        b = subprocess.run([x.replace('@SRC', str(m)).replace('@OUT', str(exe)) for x in build_cmd], capture_output=True, text=True)
+        if b.returncode: neg.append((name, False)); print(b.stderr); return
+        neg.append((name, any(subprocess.run([str(exe)] + args, capture_output=True, text=True, timeout=30, env=clean_env | env).returncode == 1 for args, env in runs)))
+    snapc = root / 'runtime/src/snapshot.c'
+    tcmd = [a.cc, '-std=gnu11', '-D_GNU_SOURCE', '-D__ANDROID__', '-DS2A_UNIT_TEST', '-pthread', '-w', '-no-pie'] + inc + ['-I', str(lz4), str(test.with_name('snap_timer_test.c')), '@SRC', str(snapsw), '-o', '@OUT',
+            '-Wl,--wrap=pthread_create,--wrap=pthread_detach,--unresolved-symbols=ignore-all']
+    d0 = {'S2A_SNAP_AT': '1', 'S2A_SNAP_DIR': '/tmp/s2a-snap-timer-test-unused'}
+    mut('timer-no-switch', snapc, 'if (!at || !*at || !s2a_snap_saving()) return;', 'if (!at || !*at) return;', tcmd, [(['early', '0'], d0), (['late', '0'], {})])
+    mut('timer-no-once', snapc, 'if (atomic_exchange(&g_snap_timer_armed, 1)) return;', '', tcmd, [(['late', '1'], {'S2A_TEST_SNAP_PROP': '1'})])
+    gcmd = [a.cc, '-std=gnu11'] + inc + [str(test.with_name('snap_nogfx_test.c')), '@SRC', '-o', '@OUT']
+    mut('nogfx-any-nonempty', root / 'android/native/nvn/nvn_snap_android.c', 'return v && !strcmp(v, "1");', 'return v && *v;', gcmd, [(['save', '-1'], {'S2A_SNAP_NO_GFX': 'true'})])
+finally:
+    print('【负对照结束】', flush=True)
+for n, ok in neg: print(f'  negative control {n}:', 'PASS (rejected)' if ok else 'FAIL (not rejected)')
+if not all(ok for _, ok in neg): raise SystemExit('FAIL: 新用例的负对照没被拒掉：' + str([n for n, ok in neg if not ok]))
 
 # 负对照：判值换成「非空即开」，off-values 必须在这份上失败。
 old = 'v[0] == \'1\' && !v[1]'

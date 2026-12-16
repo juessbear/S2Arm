@@ -8,6 +8,12 @@ endif()
 get_filename_component(S2A_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 include("${S2A_ROOT}/android/core-link/Runtime.cmake")
 s2a_android_game_sources(S2A_CORE_SOURCES)
+# 即时存档引擎（snapshot.c，开关恒关）带进来的钉版 LZ4 源码与头目录：同安卓（android/CMakeLists.txt 经 s2a_android_link_rewriter 设）。找不到就在这里报红，不留到编译期才缺 lz4.h
+s2a_android_find_rewriter_deps(S2A_SNAP_LZ4_DEPS)
+if(NOT S2A_SNAP_LZ4_DEPS)
+    message(FATAL_ERROR "即时存档引擎要钉版 LZ4 4.4.5 源码：查过 S2A_REWRITER_DEPS、${S2A_ROOT}/build/rewriter-deps、~/.s2arm/run/s2arm/deps/rewriter-deps。先跑 python3 runtime/rewriter/prepare_deps.py <目录>，构建本身不下载")
+endif()
+s2a_android_snap_options("${S2A_SNAP_LZ4_DEPS}")
 # OHOS keeps the managed ABI but selects its bounded fresh-slot reader.
 list(REMOVE_ITEM S2A_CORE_SOURCES "${S2A_ROOT}/android/native/runtime/tracking/readonly_copy.c")
 add_library(s2arm_ohos_native STATIC

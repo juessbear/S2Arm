@@ -367,6 +367,9 @@ static int run_common(const struct s2a_android_runtime_request *r,
     if (pthread_attr_init(&attr)) return failed(S2A_RUNTIME_THREAD, 0, "guest thread attributes unavailable");
     rc = pthread_attr_setstacksize(&attr, 8u << 20);
     pthread_t guest;
+    // 调试定时存档（S2A_SNAP_AT / S2A_SNAP_DIR）：这两个变量由调试入口 s2arm.debug_env 在库装载之后才写进环境，构造期读不到，所以在起游戏线程前再让它读一次。
+    //   开关 debug.s2a.snap 关时不起线程；构造期已起过也不重复（runtime/src/snapshot.c）。弱引用：只链本文件的单测没有引擎；游戏目标一定有（Runtime.cmake 的 core 列表有 snapshot）
+    { void s2a_snap_timer_arm(void) __attribute__((weak)); if (s2a_snap_timer_arm) s2a_snap_timer_arm(); }
     if (!rc) rc = pthread_create(&guest, &attr, enter_guest, &g_guest_args);
     pthread_attr_destroy(&attr);
     if (rc) return failed(S2A_RUNTIME_THREAD, 0, "guest thread creation failed");

@@ -877,12 +877,18 @@ __attribute__((constructor)) static void snap_restart_ctor(void) {
     if (!at || !*at || !dir || !*dir) return;
     pthread_t th; pthread_create(&th, NULL, snap_restart_timer, NULL); pthread_detach(th);
 }
-__attribute__((constructor)) static void snap_ctor(void) {
+// 调试定时存档：S2A_SNAP_AT 秒后存到 S2A_SNAP_DIR。一个进程最多起一个定时线程（g_snap_timer_armed）。
+//   苹果：环境变量进程启动就有，构造函数调一次。安卓：S2A_SNAP_AT / S2A_SNAP_DIR 由调试入口 s2arm.debug_env 在库装载之后才写进环境，构造期读不到，
+//   所以 android/native/runtime/runtime.c 起游戏主线程前再调一次（构造期已经起过就不再起）。开关关（s2a_snap_saving() 为 0）不起
+void s2a_snap_timer_arm(void) {
+    static _Atomic int g_snap_timer_armed;
     const char *at = getenv("S2A_SNAP_AT"), *dir = getenv("S2A_SNAP_DIR");
     if (!at || !*at || !s2a_snap_saving()) return;
     if (!dir || !*dir) { fprintf(stderr, "【红】即时存档：设了 S2A_SNAP_AT 没设 S2A_SNAP_DIR，不存\n"); return; }
+    if (atomic_exchange(&g_snap_timer_armed, 1)) return;
     pthread_t th; pthread_create(&th, NULL, snap_timer, NULL); pthread_detach(th);
 }
+__attribute__((constructor)) static void snap_ctor(void) { s2a_snap_timer_arm(); }
 
 // ---------- 恢复前校验 ----------
 static int man_get(const char *dir, const char *key, char *out, size_t n) {
