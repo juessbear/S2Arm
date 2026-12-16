@@ -1050,6 +1050,7 @@ static int disk_case(const char *mode) {
     assert(!munmap(a, 2*pg));
     return 0;
 }
+int s2a_snap_svcmem_shared(void);
 int main(int argc,char **argv) {
     assert(argc==2); const char *mode=argv[1];
     if (!strcmp(mode,"disk-budget")) return disk_budget();
@@ -1372,6 +1373,13 @@ int main(int argc,char **argv) {
         assert(!rc && target[7]==0x7a && maps_perm(target)==3);
         if (alias4k) assert(last_prot_address==(uintptr_t)target && last_prot_size==logical_size);
         target[8]=0x3c; assert(source[8]==0x3c); // 真共享物理页，不能以复制冒充alias。
+        if (!strcmp(mode,"shared-4k-snap")) {
+            // 即时存档恢复重接（s2a_snap_svcmem_shared）：4 KB 页宿主上共享内存 n=0x1000，跨度必须与开局 0x13 同口径按宿主页取整（0x1000）；
+            //   按 16 KB 取整会多映 12 KB，盖掉目标后面相邻的独立页（target[0x1000]）、越过后备对象末尾
+            assert(!s2a_snap_svcmem_shared());
+            assert(maps_perm(target)==3 && target[7]==source[7] && target[8]==0x3c);
+            assert(maps_perm(target-0x1000)==3 && maps_perm(target+0x1000)==3 && target[-1]==0x51 && target[0x1000]==0x62);
+        }
         expected_source=0; expected_mapped=0;
         if (!strcmp(mode,"unmap-fail") || !strcmp(mode,"shared-4k-unmap-fail")) { fail_unmap=1; expected_mapped=1; }
         rc=code ? call(0x4c,73,2,(uint64_t)target,logical_size,0) : call(transfer?0x52:0x14,transfer?72:71,(uint64_t)target,logical_size,0,0);

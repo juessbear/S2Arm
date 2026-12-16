@@ -3102,13 +3102,17 @@ int s2a_snap_svcmem_shared(void) {
     for (int i = 0; i < g_nmap; i++) if (g_map[i].state == ST_SHARED) {
         uint64_t sz = 0; uint8_t *buf = s2a_shmem_lookup(g_map[i].h, &sz);
         if (!buf) { LOG("【红】即时存档恢复：共享内存句柄 %#x 在 B 里没有对象", g_map[i].h); e = -1; continue; }
-        uint64_t span = (g_map[i].size + HPG - 1) & ~(HPG - 1);
 #if (defined(__ANDROID__) || defined(__OHOS__))
-        // 安卓 / 鸿蒙：同 alias_map 的平台分支（plat_vm_alias，三者按宿主页对齐、权限一并设好）；失败打红、不悄悄跳过
+        // 安卓 / 鸿蒙：同 alias_map 的平台分支（plat_vm_alias，三者按宿主页对齐、权限一并设好）；失败打红、不悄悄跳过。
+        //   跨度按实际宿主页取整，与开局 MapSharedMemory（0x13）同口径：HPG 取整在 4 KB 页宿主上会多映 12 KB，盖掉别的游戏映射、越过后备对象末尾
+        size_t page = plat_page_size();
+        if (!page) { LOG("【红】即时存档恢复：宿主页大小取不到，共享内存句柄 %#x 无法重新别名映射", g_map[i].h); e = -1; continue; }
+        uint64_t span = (g_map[i].size + page - 1) & ~((uint64_t)page - 1);
         int prot = (g_map[i].perm & 1 ? PROT_READ : 0) | (g_map[i].perm & 2 ? PROT_WRITE : 0);
         if (alias_map(g_map[i].base, (uint64_t)(uintptr_t)buf, span, prot)) { LOG("【红】即时存档恢复：共享内存句柄 %#x 在 %#llx 重新别名映射失败", g_map[i].h, (unsigned long long)g_map[i].base); e = -1; continue; }
         n++;
 #else
+        uint64_t span = (g_map[i].size + HPG - 1) & ~(HPG - 1);
         vm_address_t a = (vm_address_t)g_map[i].base; vm_prot_t cur, max;
         if (vm_remap(mach_task_self(), &a, (vm_size_t)span, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)buf, FALSE, &cur, &max, VM_INHERIT_SHARE) != KERN_SUCCESS) { e = -1; continue; }
         int prot = (g_map[i].perm & 1 ? VM_PROT_READ : 0) | (g_map[i].perm & 2 ? VM_PROT_WRITE : 0);
