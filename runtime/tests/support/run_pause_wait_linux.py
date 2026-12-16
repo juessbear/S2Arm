@@ -93,7 +93,7 @@ def main():
     binary = build("candidate", source)
     env = dict(os.environ, S2A_ANDROID_WAIT_PAUSE="1")
     for case in args.case or ["basic", "vm-first", "pause-first", "vm-first-masked", "pause-first-masked", "deadline", "expired",
-                              "sleep-basic", "sleep-vm-first", "sleep-pause-first", "sleep-deadline", "sleep-expired"]:
+                              "sleep-basic", "sleep-vm-first", "sleep-pause-first", "sleep-deadline", "sleep-expired", "park-at"]:
         run(case, [binary, case], env=env, contains="PASS Linux host protocol")
     if not args.case:
         for state in (None, "0", "invalid"):
@@ -128,6 +128,8 @@ def main():
              "basic", "FAIL original Result preserved"),
             ("no-return-barrier", "android_vm_barrier_poll(thread, condition!=&g_pause_cv && android_wait_pause_on()\n                           ? android_wait_pause_poll : NULL);",
              "/* removed return barrier */", "vm-first", "FAIL target reaches actual futex return barrier"),
+            ("no-park-at-clear", "    t->park_at = 0;\n#endif\n    pthread_mutex_unlock(&G); }", "#endif\n    pthread_mutex_unlock(&G); }",
+             "park-at", "FAIL park_at cleared on leaving the park"),
         ]
         for name, before, after, case, expected in mutations:
             if source.count(before) != 1:

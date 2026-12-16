@@ -26,7 +26,7 @@ typedef struct thr {
     _Atomic int pause, paused_ack, held_core, in_svc;
     _Atomic unsigned vm_ack;
     int vm_wait_safe, pmach, exited, wkind, woke, pwait;
-    int park_at;   /* sleep_wait_boundary 停放前清 0（thread.c，即时存档冻结不把它当门里安全点）；夹具不读 */
+    int park_at;   /* 生产 pause_park 离开停放时清 0；park-at 用例读它 */
     unsigned nsig;
     uint64_t *svc_regs;   /* fields the production functions now touch (thread.c thr_t); unused by the fixture */
     int64_t wres;
@@ -152,12 +152,34 @@ static int pause_target(struct job *j) {
     check(!result && atomic_load(&j->thread.paused_ack), "target acknowledges pause within original 2s");
     return !result;
 }
+/* park-at：目标以 park_at=1 自己停进 pause_park（门入口），停放期间仍是 1；离开停放后必须是 0，
+ * 否则之后非门里的代停（pwait）置 paused_ack 时，即时存档冻结按旧的 1 把它当成入口安全点 */
+static void *park_worker(void *arg) {
+    thr_t *t = arg; self = t; t->pt = pthread_self();
+    t->park_at = 1; pause_park(t);
+    return NULL;
+}
+static int park_at_case(void) {
+    thr_t t = {0}; pthread_cond_init(&t.cv, NULL); pthread_t p;
+    atomic_store(&t.pause, 1);
+    check(!pthread_create(&p, NULL, park_worker, &t), "park worker starts");
+    uint64_t end = now_ns() + 1000000000ull; int acked = 0;
+    while (!acked && now_ns() < end) { glock(); acked = atomic_load(&t.paused_ack); pthread_mutex_unlock(&G); if (!acked) usleep(100); }
+    check(acked, "target parks itself");
+    glock(); check(t.park_at == 1, "park_at holds while parked at the gate"); pthread_mutex_unlock(&G);
+    glock(); atomic_store(&t.pause, 0); pthread_cond_broadcast(&g_pause_cv); pthread_mutex_unlock(&G);
+    check(!pthread_join(p, NULL), "park worker joins");
+    check(t.park_at == 0, "park_at cleared on leaving the park");
+    printf("%s Linux host protocol mode=park-at checks=%d failures=%d\n", failures ? "FAIL" : "PASS", checks, failures);
+    return failures ? 1 : 0;
+}
 static void resume_target(struct job *j) { check(!thr_unpause(&j->thread), "resume succeeds"); }
 int main(int argc, char **argv) {
     alarm(15);
     struct sigaction sa = {0}; sa.sa_handler = interrupt_wait; sigemptyset(&sa.sa_mask);
     check(!sigaction(SIGURG, &sa, NULL), "signal install");
     const char *mode = argc > 1 ? argv[1] : "basic";
+    if (!strcmp(mode, "park-at")) return park_at_case();
     int sleeping = !strncmp(mode, "sleep-", 6);
     int vm_first = strstr(mode, "vm-first") != NULL, pause_first = strstr(mode, "pause-first") != NULL;
     int timed = strstr(mode, "deadline") != NULL, expired = strstr(mode, "expired") != NULL;

@@ -2179,6 +2179,11 @@ static void pause_park(thr_t *t) {
 #endif
     while (!atomic_load(&g_session_stop) && (atomic_load(&t->pause) || atomic_load(&g_frz))) thread_condition_wait(t, &g_pause_cv, NULL);
     atomic_store(&t->paused_ack, 0);
+#if !defined(__APPLE__)
+    // park_at 只表示「此刻停在门入口 / 出口」；离开停放就清掉，免得非门里的代停（thr_pause 的 pwait、android_wait_pause_locked）
+    // 置 paused_ack 时 snap_state_raw 读到上一次停放留下的 1 / 2，把阻塞在 WAIT 里的线程误判成入口 / 出口。苹果不变
+    t->park_at = 0;
+#endif
     pthread_mutex_unlock(&G); }
 #if defined(__APPLE__)
 // 出系统调用回游戏代码前的最后一次认暂停（苹果，审计 P1-49）：清 in_svc 之后再查一次 pause / 冻结。
