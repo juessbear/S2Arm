@@ -2238,7 +2238,8 @@ void s2a_guest_return(void) {
 #if !defined(__APPLE__)
 static void sleep_wait_boundary(thr_t *t) {
     // 复用既有pause/ack/CV合同；已ack的暂停正在条件等待返回屏障中时，不嵌套暂停。
-    if (!atomic_load(&t->paused_ack) && (atomic_load(&t->pause) || atomic_load(&g_frz))) pause_park(t);
+    // 这里不是系统调用入口 / 出口的门里停放：park_at 清成 0，免得即时存档冻结按旧的 1 / 2 当安全点（同 android_preempt_resume 那处）
+    if (!atomic_load(&t->paused_ack) && (atomic_load(&t->pause) || atomic_load(&g_frz))) { t->park_at = 0; pause_park(t); }
 }
 #endif
 // 同步类系统调用操作的游戏地址（地址就是宿主地址）：ArbitrateLock 在 x1，ArbitrateUnlock / WaitProcessWideKeyAtomic / WaitForAddress / SignalToAddress 在 x0
@@ -2301,7 +2302,8 @@ void s2a_android_memory_svc_enter(int num, uint64_t *regs) {
     android_memory_previous.last_lr = t->last_lr;
     t->svc_regs = regs; t->last_svc = num; t->last_lr = regs[30];
     atomic_store(&t->in_svc, 1);
-    if (atomic_load(&t->pause) || atomic_load(&g_frz)) pause_park(t);
+    // 内存系统调用入口的停放不是 svc_enter 的门里入口：park_at 清成 0，免得即时存档冻结按旧的 1 / 2 当安全点（同 android_preempt_resume 那处）
+    if (atomic_load(&t->pause) || atomic_load(&g_frz)) { t->park_at = 0; pause_park(t); }
 }
 void s2a_android_memory_svc_unhandled(void) {
     if (!android_vm_memory_scope) die("Android memory SVC撤销没有入口");
