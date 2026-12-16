@@ -217,6 +217,60 @@ static int t_region_16k(void) {
     return 0;
 }
 
+// 按 dump_mem 的走法（a = r.hi 逐段推进）遍历一块 memfd 共享映射，逐 4 KB 页给定权限：
+//   ① 每个非代码页都落在某个非代码区里（混合单元算数据，不能因代码段取整丢数据）；② 每个 16 KB 单元至多出现在一个区里（不重复）；
+//   ③ 区的 lo / hi 都按 16 KB 对齐、a 严格推进（不空转）；④ 代码区只含整个单元都是代码的单元
+#define X PROT_EXEC
+static int cover_check(const char *tag, size_t units, const int *pp) {
+    int fd = memfd_create("snap-cover", 0); size_t np = units * U / 4096; snap_region r;
+    if (fd < 0 || ftruncate(fd, (off_t)(units * U))) FAIL("%s：memfd 失败 errno=%d", tag, errno);
+    uint8_t *p = map16(units, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); uint64_t b = (uint64_t)(uintptr_t)p, e = b + units * U;
+    if (!p) FAIL("%s：mmap 失败 errno=%d", tag, errno);
+    for (size_t i = 0; i < np; i++) if (mprotect(p + i * 4096, 4096, pp[i])) FAIL("%s：mprotect 页 %zu 失败 errno=%d", tag, i, errno);
+    int cnt[64] = {0}, codeu[64] = {0}; int it = 0;
+    for (uint64_t a = b; a < e; ) {
+        if (++it > 32) FAIL("%s：走了 32 步还没走完（a=%#llx 不推进？）", tag, (unsigned long long)a);
+        if (snap_plat_region_next(a, &r) != 0 || r.lo >= e) break;
+        if ((r.lo | r.hi) & (U - 1) || r.hi <= a || r.lo < b || r.hi > e) FAIL("%s：区 [%#llx, %#llx) 越界 / 没按 16 KB 对齐 / 不推进（a=%#llx，映射 [%#llx, %#llx)）", tag, (unsigned long long)r.lo, (unsigned long long)r.hi, (unsigned long long)a, (unsigned long long)b, (unsigned long long)e);
+        int code = s2a_prot_is_code((int)r.prot, (int)r.maxprot);
+        for (uint64_t u = r.lo; u < r.hi; u += U) { cnt[(u - b) / U]++; codeu[(u - b) / U] = code; }
+        a = r.hi;
+    }
+    for (size_t u = 0; u < units; u++) {
+        if (cnt[u] > 1) FAIL("%s：单元 %zu 出现在 %d 个区里，期望至多 1 个", tag, u, cnt[u]);
+        int allcode = 1;
+        for (size_t i = u * 4; i < u * 4 + 4; i++) { int c = (pp[i] & X) && !(pp[i] & PROT_WRITE); allcode &= c; if (!c && !(cnt[u] && !codeu[u])) FAIL("%s：非代码页 %zu（权限 %d）没落进任何非代码区（单元 %zu 被丢 / 被当代码）", tag, i, pp[i], u); }
+        if (cnt[u] && codeu[u] && !allcode) FAIL("%s：单元 %zu 含非代码页却在代码区里", tag, u);
+    }
+    munmap(p, units * U); close(fd);
+    return 0;
+}
+#define R_ PROT_READ
+#define RW (PROT_READ | PROT_WRITE)
+#define RX (PROT_READ | PROT_EXEC)
+// 代码段后面紧跟数据段、数据段起点在同一个 16 KB 单元里：[0, 0x5000) R-X、[0x5000, 0x8000) RW、[0x8000, 0x10000) r--。
+//   代码区向内取整只含单元 0；单元 1（0x4000–0x8000，含 1 页代码 + 3 页数据）算数据，不能被代码区吞掉
+static int t_region_16k_code(void) {
+    if (getpagesize() != 4096) { fprintf(stderr, "未测：宿主页不是 4 KB\n"); return 77; }
+    int pp[16]; for (int i = 0; i < 16; i++) pp[i] = i < 5 ? RX : i < 8 ? RW : R_;
+    return cover_check("region-16k-code", 4, pp);
+}
+// 相邻两个非代码段在单元内按 4 KB 切开（[0, 0x1000) RW、[0x1000, 0x8000) r--）：单元 0 只能出现在一个区里
+static int t_region_16k_nodup(void) {
+    if (getpagesize() != 4096) { fprintf(stderr, "未测：宿主页不是 4 KB\n"); return 77; }
+    int pp[8]; for (int i = 0; i < 8; i++) pp[i] = i < 1 ? RW : R_;
+    return cover_check("region-16k-nodup", 2, pp);
+}
+// 4 KB 的代码段整个落在一个单元里、前后是数据（RW / R-X / r--）：向内取整后不足一个单元，不产生空区、a 照常推进，这个单元按数据算
+static int t_region_16k_tinycode(void) {
+    if (getpagesize() != 4096) { fprintf(stderr, "未测：宿主页不是 4 KB\n"); return 77; }
+    int pp[12]; for (int i = 0; i < 12; i++) pp[i] = i == 1 ? RX : i < 8 ? RW : R_;
+    int rc = cover_check("region-16k-tinycode", 3, pp);
+    if (rc) return rc;
+    int q[8]; for (int i = 0; i < 8; i++) q[i] = i == 0 ? RX : R_;   // 代码页在单元开头、后面是数据
+    return cover_check("region-16k-tinycode", 2, q);
+}
+
 // 32 KB 占位（PROT_NONE 私有匿名）里前 16 KB 换成 memfd 共享映射：别名前半是 0xAB、后半（保留占位）是零；
 //   后半换成可读写私有匿名（可能有数据）则必须回 NULL / EINVAL，不能悄悄存成零
 static uint8_t *reserve_with_shared_head(int *fdout) {
@@ -462,7 +516,7 @@ int main(int argc, char **argv) {
         {"apply", t_apply}, {"apply-nothread", t_apply_nothread}, {"cond", t_cond},
         {"exe", t_exe}, {"free", t_free}, {"footprint", t_footprint},
         {"res-unit", t_res_unit}, {"res-swap", t_res_swap}, {"region", t_region}, {"obj", t_obj}, {"alias", t_alias}, {"alias-span", t_alias_span}, {"probe", t_probe},
-        {"region-16k", t_region_16k}, {"alias-reserve-zero", t_alias_reserve_zero}, {"alias-private-data", t_alias_private_data},
+        {"region-16k", t_region_16k}, {"region-16k-code", t_region_16k_code}, {"region-16k-nodup", t_region_16k_nodup}, {"region-16k-tinycode", t_region_16k_tinycode}, {"alias-reserve-zero", t_alias_reserve_zero}, {"alias-private-data", t_alias_private_data},
         {"far-none-roundtrip", t_far_none_roundtrip}, {"far-none-reject", t_far_none_reject}, {"swap-in", t_swap_in},
         {"extent-memfd", t_extent_memfd}, {"extent-tail", t_extent_tail}, {"nocache", t_nocache}, {"clone", t_clone}, {"lz4", t_lz4},
     };

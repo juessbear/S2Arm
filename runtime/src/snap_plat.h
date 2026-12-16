@@ -258,15 +258,24 @@ static inline int snap_plat_maps_find(uint64_t addr, uint64_t *lo, uint64_t *hi,
     if (rc) errno = ENOENT;
     return rc;
 }
-// maxprot：Linux 没有「最大权限」，可执行段取当前权限（R|X 段因此算代码页，见 imgpack.h s2a_prot_is_code），其余取 R|W
-// 区间按 16 KB（快照格式单位）取整：lo 向下、hi 向上，prot / maxprot 取包含 addr 的那一段的。宿主页是 4 KB 的机型上 Switch 段界按 4 KB 对齐，
-//   一个 16 KB 单位会跨两个 maps 段；不取整的话尾页（段尾不满 16 KB 的部分）读不到、被丢。相邻段取整后会重叠一页，dump_mem 按页去重，重存一页没有副作用
+// 区间按 16 KB（快照格式单位）取整，规则让「dump_mem 从窗口基址起 a = r.hi 逐段推进」满足：每个非代码字节都落在某个非代码区里，
+//   每个 16 KB 单元至多出现在一个区里。宿主页是 4 KB 的机型上 Switch 段界按 4 KB 对齐，一个单元会跨几个 maps 段；规则：
+//   - 含任何非代码页的单元算数据（混合单元）：非代码段 lo 向下、hi 向上取整（尾页不丢）；
+//   - 代码段（可执行且不可写，同 imgpack.h s2a_prot_is_code）向内取整：lo 向上、hi 向下，只含整个单元都是代码的单元（代码区被 dump_mem 整个跳过，
+//     取整向外会把相邻数据页一起吞掉、恢复成零）；向内取整后不足一个单元的代码段不返回，接着找下一段（它的单元归相邻的数据段）；
+//   - lo 不低于 addr 所在单元的起点：上一个区的 hi 已经是单元边界，后面的段与它共用的单元不再出现第二次（dump_mem 不会把同一单元存两遍）。
+//   prot / maxprot 取返回的那一段的（maxprot：Linux 没有「最大权限」，可执行段取当前权限，其余取 R|W）
 static inline int snap_plat_region_next(uint64_t addr, snap_region *r) {
-    uint64_t obj, off;
-    if (snap_plat_maps_find(addr, &r->lo, &r->hi, &r->prot, &obj, &off)) return -1;
-    r->lo &= ~(uint64_t)(SNAP_PLAT_UNIT - 1); r->hi = (r->hi + SNAP_PLAT_UNIT - 1) & ~(uint64_t)(SNAP_PLAT_UNIT - 1);
-    r->maxprot = (r->prot & 4) ? r->prot : (1 | 2);
-    return 0;
+    const uint64_t m = SNAP_PLAT_UNIT - 1, from = addr & ~m;
+    for (uint64_t cur = addr; ; ) {
+        uint64_t l, h, obj, off; uint32_t prot;
+        if (snap_plat_maps_find(cur, &l, &h, &prot, &obj, &off)) return -1;
+        int code = (prot & 4) && !(prot & 2);
+        uint64_t lo = code ? (l + m) & ~m : l & ~m, hi = code ? h & ~m : (h + m) & ~m;
+        if (lo < from) lo = from;
+        if (lo < hi) { r->lo = lo; r->hi = hi; r->prot = prot; r->maxprot = (prot & 4) ? prot : (1 | 2); return 0; }
+        cur = h;   // 不足一个整单元的代码段
+    }
 }
 static inline int snap_plat_region_obj(uint64_t addr, snap_region_obj *r) { return snap_plat_maps_find(addr, &r->lo, &r->hi, &r->prot, &r->obj, &r->off); }
 static inline uint64_t snap_plat_fd_obj(int fd) {
