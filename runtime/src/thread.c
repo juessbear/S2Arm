@@ -1074,26 +1074,44 @@ static void preempt_stack_init(thr_t *t) {
 #else
 static void preempt_stack_init(thr_t *t) { (void)t; }
 #endif
-static void thread_bind_host(thr_t *t) {
 #if !defined(__APPLE__)
+// 新线程（thread_bind_host）与即时存档恢复的线程（snap_thread_main）共用：锁下发布 pthread、VM 屏障、按核掩码绑核。
+//   不含 s2a_crash_thread_init / preempt_stack_init / guest_thread_init，两处调用方各自调
+static void thread_host_android(thr_t *t) {
     // Publish pthread lifetime under the same roster lock as the VM census.
     glock(); t->pt = pthread_self(); pthread_mutex_unlock(&G);
-#endif
-    if (pthread_setspecific(g_keythr, t)) die("guest thread TSD 失败");
-#if !defined(__APPLE__)
     // A child may have been created after the VM census. It must not initialize
     // any guest TLS/stack memory while the replacement epoch is active.
     android_vm_barrier(t);
+    extern void s2a_capacity_pin_guest_cluster(void) __attribute__((weak));
+    extern void s2a_capacity_pin_little(void) __attribute__((weak));
+    if (!t->is_main && t->mask == (1ull << 3) && s2a_capacity_pin_little) s2a_capacity_pin_little();
+    else if (s2a_capacity_pin_guest_cluster) s2a_capacity_pin_guest_cluster();
+}
+// 服务层挂接线程、缺页自检、跟踪准入（新线程与恢复的线程共用）。须在 sw_xstack_thread_init 之后调：NativeAOT 不能在独立映射的栈上调用（同 guest_main.c）
+static void guest_admit_android(void) {
+#if (defined(__ANDROID__) || defined(__OHOS__))
+    int s2a_android_runtime_enter_guest_thread(void);
+    int admit = s2a_android_runtime_enter_guest_thread();
+    if (admit == S2A_GUEST_ADMIT_STOPPING) {   // 玩家正在退出：宿主已请求停局，服务层不收新线程。等停局标志立起来，照常收掉本线程，不当故障停
+        void s2a_thread_terminal_stop_point(void);
+        while (!atomic_load(&g_session_stop)) usleep(1000);
+        s2a_thread_terminal_stop_point();   // 不返回
+    }
+    if (admit) die("Android guest线程准入失败 %d", admit);
+#endif
+}
+#endif
+static void thread_bind_host(thr_t *t) {
+    if (pthread_setspecific(g_keythr, t)) die("guest thread TSD 失败");
+#if !defined(__APPLE__)
+    thread_host_android(t);
 #endif
     { char nm[24]; snprintf(nm, sizeof nm, "nx-%llu", (unsigned long long)t->id);
 #if defined(__APPLE__)
     pthread_setname_np(nm);
 #else
     pthread_setname_np(pthread_self(), nm);
-    extern void s2a_capacity_pin_guest_cluster(void) __attribute__((weak));
-    extern void s2a_capacity_pin_little(void) __attribute__((weak));
-    if (!t->is_main && t->mask == (1ull << 3) && s2a_capacity_pin_little) s2a_capacity_pin_little();
-    else if (s2a_capacity_pin_guest_cluster) s2a_capacity_pin_guest_cluster();
 #endif
  }   // 线程名 = 游戏线程 id（同线程表）：能耗 / sample 拆账直接对上游戏线程
 #if defined(__APPLE__)
@@ -1120,15 +1138,8 @@ static void *thread_main(void *p) {
     uint64_t here = ((uint64_t)__builtin_frame_address(0) - 0x400) & ~0xfull;
     sw_xstack_thread_init(here, hostent ? 0 : t->stack_top);
     s2a_thread_stop_point();
-#if (defined(__ANDROID__) || defined(__OHOS__))
-    int s2a_android_runtime_enter_guest_thread(void);
-    int admit = s2a_android_runtime_enter_guest_thread();
-    if (admit == S2A_GUEST_ADMIT_STOPPING) {   // 玩家正在退出：宿主已请求停局，服务层不收新线程。等停局标志立起来，照常收掉本线程，不当故障停
-        void s2a_thread_terminal_stop_point(void);
-        while (!atomic_load(&g_session_stop)) usleep(1000);
-        s2a_thread_terminal_stop_point();   // 不返回
-    }
-    if (admit) die("Android guest线程准入失败 %d", admit);
+#if !defined(__APPLE__)
+    guest_admit_android();
 #endif
     // S2A_CORES：进游戏代码前先取核（同 Horizon：线程被调度上核才开始跑）；原先到第一次系统调用才取，期间不持核在跑、同核可 ≥2（调度计数 / t_thread ⑯ 抓到）。
     // 走系统调用出口同一条路：等核期间算在系统调用里（暂停方不去 Mach 挂起它），出来前认暂停
@@ -3231,6 +3242,9 @@ static void *snap_thread_main(void *arg) {
     if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(t->is_main ? 0 : (t->mask == (1ull << 3) ? 4 : 2));
 #endif
     if (pthread_setspecific(g_keythr, t)) die("恢复线程 TSD 失败");
+#if !defined(__APPLE__)
+    thread_host_android(t);   // 同新线程：锁下发布 pthread、VM 屏障、绑核（不调 guest_thread_init：TLS / 线程对象用快照里的 own_tls / own_obj）
+#endif
     { char nm[24]; snprintf(nm, sizeof nm, "nx-%llu", (unsigned long long)t->id);
 #if defined(__APPLE__)
       pthread_setname_np(nm);
@@ -3240,8 +3254,10 @@ static void *snap_thread_main(void *arg) {
     }
 #if defined(__APPLE__)
     t->mport = pthread_mach_thread_np(pthread_self());
-#endif
     t->tsd = plat_tsd_base(); t->pt = pthread_self();
+#else
+    t->tsd = plat_tsd_base();   // t->pt 已由 thread_host_android 在 G 下发布
+#endif
     s2a_crash_thread_init();
     preempt_stack_init(t);
     gl_snap_thread_bind(t->id);
@@ -3254,6 +3270,9 @@ static void *snap_thread_main(void *arg) {
     uint64_t here = ((uint64_t)__builtin_frame_address(0) - 0x400) & ~0xfull;   // 门帧 F 在本帧里、比 here 高；切栈游标从 here 往下用
     // 旧快照里主线程栈顶是 0（见 s2a_thread_main_stack）：主线程一定在客体栈上跑，按「有客体栈、栈顶不限」登记（拷栈参数不封顶，同 0），会话停止才能在门上停住它
     sw_xstack_thread_init(here, t->stack_top ? t->stack_top : t->is_main ? UINT64_MAX : 0);
+#if !defined(__APPLE__)
+    guest_admit_android();   // 切栈游标设好之后（同 thread_main）
+#endif
     memcpy(F, r->frame, sizeof F);
     sw_xstack_snap_enter(F);
     t->svc_regs = F; t->last_svc = (int)r->last_svc;

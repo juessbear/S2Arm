@@ -185,6 +185,40 @@ if r.returncode == 0:
         r = subprocess.run([str(nvn_exe), case], capture_output=True, text=True, timeout=30, env=clean_env)
         record(case, r, r.returncode == 0)
 
+# snap-thread-admit / snap-thread-apple：恢复的线程（snap_thread_main）在安卓上走与新线程（thread_main）同一套准入，苹果不走。
+#   宿主跑不了 thread.c 的安卓线程（fault/tests/run_thread.py 缺 NDK 头），按预处理后的函数体核结构。苹果缺 mach 等头文件：去掉 #include 后按 __APPLE__=1 解 #if
+thread_c = root / 'runtime/src/thread.c'
+def fn_body(text, sig):
+    i = text.find(sig)
+    if i < 0: return None
+    j = text.index('{', i); d = 0
+    for k in range(j, len(text)):
+        d += {'{': 1, '}': -1}.get(text[k], 0)
+        if d == 0: return text[j:k + 1]
+r = subprocess.run([a.cc, '-std=gnu11', '-D_GNU_SOURCE', '-D__ANDROID__', '-E', '-P'] + inc + [str(thread_c)], capture_output=True, text=True)
+body = fn_body(r.stdout, 'snap_thread_main(void *arg)') if r.returncode == 0 else None
+host = fn_body(r.stdout, 'static void thread_host_android(thr_t *t)') if r.returncode == 0 else None
+bad = []
+if r.returncode == 0 and body is None: bad.append('预处理结果里找不到 snap_thread_main')
+if body is not None:
+    pos = lambda s: body.find(s)
+    if body.count('thread_host_android(') != 1 or body.count('guest_admit_android(') != 1: bad.append(f'thread_host_android( {body.count("thread_host_android(")} 次、guest_admit_android( {body.count("guest_admit_android(")} 次（应各 1 次）')
+    elif not pos('pthread_setspecific(g_keythr') < pos('thread_host_android('): bad.append('thread_host_android 不在 pthread_setspecific(g_keythr, t) 之后')
+    elif not pos('sw_xstack_thread_init(') < pos('guest_admit_android(') < pos('sw_xstack_snap_enter('): bad.append('guest_admit_android 不在 sw_xstack_thread_init 之后、sw_xstack_snap_enter 之前')
+    if __import__('re').search(r't->pt\s*=\s*pthread_self', body): bad.append('锁外仍写 t->pt = pthread_self()')
+    if 'guest_thread_init(' in body: bad.append('调了 guest_thread_init（恢复线程用快照里的 own_tls / own_obj）')
+    if host is None: bad.append('找不到 thread_host_android 的定义')
+    else: bad += [f'thread_host_android 里重复调 {f}' for f in ['s2a_crash_thread_init(', 'preempt_stack_init(', 'guest_thread_init('] if f in host]
+r.stderr += ''.join(x + '\n' for x in bad)
+record('snap-thread-admit', r, r.returncode == 0 and not bad)
+src = ''.join(l for l in thread_c.read_text(encoding='utf-8').splitlines(True) if not l.lstrip().startswith('#include'))
+r = subprocess.run([a.cc, '-E', '-P', '-undef', '-D__APPLE__=1', '-x', 'c', '-'], input=src, capture_output=True, text=True)
+body = fn_body(r.stdout, 'snap_thread_main(void *arg)') if r.returncode == 0 else None
+bad = ['预处理结果里找不到 snap_thread_main'] if r.returncode == 0 and body is None else []
+if body is not None: bad += [f'苹果段出现 {f}' for f in ['thread_host_android(', 'guest_admit_android('] if f in body]
+r.stderr += ''.join(x + '\n' for x in bad)
+record('snap-thread-apple', r, r.returncode == 0 and not bad)
+
 # 负对照（本段新用例）：批里去掉 snap_far_none.o 必须报缺定义；同一个目标文件放两份必须报重复；定时线程去掉开关判断 / 一次性标志、图形占位改成「非空即跳过」都必须被对应用例拒掉。
 print('【负对照开始】', flush=True)
 neg = []
