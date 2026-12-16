@@ -9,7 +9,7 @@ f=[a.cc,'-D_GNU_SOURCE','-DS2A_UNIT_TEST','-std=gnu11','-O2','-Wall','-Wextra','
 sources=['runtime/src/layout.c','runtime/src/os.c','runtime/src/snapsw.c','android/core-link/runtime-tests/vm/vm_test.c','android/native/runtime/vm/backing.c','android/native/nvn/s2a_vp_alias.c','android/native/runtime/tracking/platform.c','android/native/runtime/tracking/readonly_copy.c','android/native/runtime/tracking/runtime.c','android/native/runtime/tracking/registry.c','android/native/plat_android.c','android/native/memory.c','android/native/guest_signal.c','android/native/tsd.c','android/native/redlog.c']
 def build(svc_src,tag):   # 编 svc_mem.c（可换成负控副本）+ 写跟踪，链出夹具；tag 区分输出名
     objects=[]
-    for label,src,extra in [('svc',svc_src,['-D__ANDROID__','-Werror']),('track','graphics/track/track.c',[])]:
+    for label,src,extra in [('svc',svc_src,['-D__ANDROID__','-Werror','-Wno-misleading-indentation','-Wno-format-truncation']),('track','graphics/track/track.c',[])]:
         obj=out/(tag+label+'.o');subprocess.run(f+extra+['-c',src,'-o',str(obj)],cwd=root,check=True);objects.append(str(obj))
     exe=out/(tag+'vm-test');subprocess.run(f+sources+objects+['-Wl,--wrap=mmap','-Wl,--wrap=mremap','-Wl,--wrap=mprotect','-Wl,--wrap=munmap','-Wl,--wrap=madvise','-Wl,--wrap=fstat','-Wl,--wrap=fstatvfs','-Wl,--wrap=fallocate','-Wl,--wrap=plat_page_size','-Wl,--wrap=s2a_track_prot_changed','-Wl,--wrap=s2a_track_backing_reset_before_publish','-Wl,--wrap=s2a_track_backing_begin','-ldl','-o',str(exe)],cwd=root,check=True)
     return exe

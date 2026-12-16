@@ -52,6 +52,20 @@ for label, extra in [('thread-android', ['-D__ANDROID__']), ('thread-ohos', ['-D
     miss = [s for s in THREAD_SYMS if not syms or syms.get(s) != 'T']
     if miss: r.stderr += f'缺定义（nm 不是 T）：{miss}\n'
     record(label, r, not miss)
+# 内存账与键页段两端都编（svc_mem.c / loader.c）：安卓共享内存重接走 plat_vm_alias、键页权限读 /proc；不再引用 mach 的 vm_remap / vm_protect / vm_region_64
+SVCMEM_SYMS = ['s2a_snap_svcmem_save', 's2a_snap_svcmem_load', 's2a_snap_svcmem_perms', 's2a_snap_svcmem_shared',
+               's2a_snap_shared_ranges', 's2a_snap_heap', 's2a_snap_scratch_map', 's2a_snap_scratch_unmap']
+LOADER_SYMS = ['s2a_snap_keypages_reapply', 's2a_snap_ro_resolve', 's2a_snap_nro_save', 's2a_snap_nro_preload']
+def undef(obj): return {l.split()[-1] for l in subprocess.run(['nm', '-u', str(obj)], capture_output=True, text=True, check=True).stdout.splitlines() if l.split()}
+for src, syms_want, banned in [('svc_mem.c', SVCMEM_SYMS, ['vm_remap', 'vm_protect']), ('loader.c', LOADER_SYMS, ['vm_region_64'])]:
+    for tag, extra in [('android', ['-D__ANDROID__']), ('ohos', ['-D__OHOS__', '-I', str(root / 'ohos/native/compat_android')])]:
+        label = f'{src.split(".")[0].replace("_", "")}-{tag}'
+        r, syms = nm_defs(label, root / 'runtime/src' / src, extra)
+        miss = [s for s in syms_want if not syms or syms.get(s) != 'T']
+        if miss: r.stderr += f'缺定义（nm 不是 T）：{miss}\n'
+        bad = [] if syms is None else sorted(undef(out / f'{label}.o') & set(banned))
+        if bad: r.stderr += f'仍引用苹果专有符号：{bad}\n'
+        record(label, r, not miss and not bad)
 r, syms = nm_defs('snapsw-no-stub', snapsw, ['-D__ANDROID__', '-DS2A_UNIT_TEST'])
 dup = [s for s in HLOG if syms is None or s in syms]
 if dup: r.stderr += f'snapsw.c 仍有（或编不过）：{dup}\n'

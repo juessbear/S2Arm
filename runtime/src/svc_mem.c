@@ -2962,7 +2962,6 @@ int svc_mem(int num, uint64_t *regs, uint64_t orig) {
 #endif
 }
 
-#if !defined(__ANDROID__) && !defined(__OHOS__)   // 即时存档只在苹果平台（安卓不编 snapshot.c，开关恒关：runtime/src/snapsw.c）
 // ---------- 即时存档：内存账导出 ----------
 // 冻结后调（全部游戏线程已停在安全点）。把 svc_mem 的全部账写成一块：布局 L、堆、物理映射掩码（只写非零字节）、映射表、跨度表、权限 / 属性账、TLR / 确定性 arena。
 //   内容（页数据）由 snapshot.c 按窗口逐段另存；这里只给「重建映射要知道的结构」。恢复（阶段 2）按同一顺序读回
@@ -3071,9 +3070,9 @@ int s2a_snap_svcmem_load(FILE *f) {
     for (int i = 0; i < g_nmap && !e; i++) {
         uint32_t st = g_map[i].state;
         if (st == ST_SHARED) { nshared++; continue; }
-        if (st == ST_STACK && g_map[i].src && g_map[i].h == MAP_ALIAS) { if (alias_map(g_map[i].base, g_map[i].src, g_map[i].size, VM_PROT_READ | VM_PROT_WRITE)) { LOG("【红】即时存档恢复：栈别名 %#llx 重建失败", (unsigned long long)g_map[i].base); e = -1; } nalias++; continue; }
+        if (st == ST_STACK && g_map[i].src && g_map[i].h == MAP_ALIAS) { if (alias_map(g_map[i].base, g_map[i].src, g_map[i].size, PROT_READ | PROT_WRITE)) { LOG("【红】即时存档恢复：栈别名 %#llx 重建失败", (unsigned long long)g_map[i].base); e = -1; } nalias++; continue; }
         if (st == ST_STACK) { e |= snap_rw(g_map[i].base, g_map[i].base + g_map[i].size); ncopy++; continue; }
-        if (st == ST_TMEM || st == ST_TMEM_ISO) { if (alias_map(g_map[i].base, g_map[i].src, g_map[i].size, VM_PROT_READ | VM_PROT_WRITE)) e = -1; nalias++; continue; }
+        if (st == ST_TMEM || st == ST_TMEM_ISO) { if (alias_map(g_map[i].base, g_map[i].src, g_map[i].size, PROT_READ | PROT_WRITE)) e = -1; nalias++; continue; }
         LOG("【红】即时存档恢复：映射表第 %d 项状态 %#x（代码内存等）首版不支持，拒绝恢复", i, st); e = -1;
     }
     // TLR 与确定性 arena（线程 TLS 块 / 线程对象）
@@ -3104,10 +3103,17 @@ int s2a_snap_svcmem_shared(void) {
         uint64_t sz = 0; uint8_t *buf = s2a_shmem_lookup(g_map[i].h, &sz);
         if (!buf) { LOG("【红】即时存档恢复：共享内存句柄 %#x 在 B 里没有对象", g_map[i].h); e = -1; continue; }
         uint64_t span = (g_map[i].size + HPG - 1) & ~(HPG - 1);
+#if (defined(__ANDROID__) || defined(__OHOS__))
+        // 安卓 / 鸿蒙：同 alias_map 的平台分支（plat_vm_alias，三者按宿主页对齐、权限一并设好）；失败打红、不悄悄跳过
+        int prot = (g_map[i].perm & 1 ? PROT_READ : 0) | (g_map[i].perm & 2 ? PROT_WRITE : 0);
+        if (alias_map(g_map[i].base, (uint64_t)(uintptr_t)buf, span, prot)) { LOG("【红】即时存档恢复：共享内存句柄 %#x 在 %#llx 重新别名映射失败", g_map[i].h, (unsigned long long)g_map[i].base); e = -1; continue; }
+        n++;
+#else
         vm_address_t a = (vm_address_t)g_map[i].base; vm_prot_t cur, max;
         if (vm_remap(mach_task_self(), &a, (vm_size_t)span, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)buf, FALSE, &cur, &max, VM_INHERIT_SHARE) != KERN_SUCCESS) { e = -1; continue; }
         int prot = (g_map[i].perm & 1 ? VM_PROT_READ : 0) | (g_map[i].perm & 2 ? VM_PROT_WRITE : 0);
         vm_protect(mach_task_self(), a, (vm_size_t)span, FALSE, prot); n++;
+#endif
     }
     GMU_UNLOCK(); LOG("%s即时存档恢复：共享内存重接 %d 段", e ? "【红】" : "", n); return e;
 }
@@ -3135,4 +3141,3 @@ void s2a_snap_scratch_unmap(uint64_t a, uint64_t n) {
     GMU_LOCK(); int i = map_find(a, n); if (i) map_del(i - 1);
     memset((void *)(uintptr_t)a, 0, (size_t)n); mprotect((void *)(uintptr_t)a, (size_t)n, PROT_NONE); GMU_UNLOCK();
 }
-#endif

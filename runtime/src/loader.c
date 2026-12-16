@@ -400,7 +400,10 @@ static void install_key_page(module_t *m) {
     if (mprotect(page, m->key_page_size, PROT_READ)) die("%s 键页 mprotect", m->name);
 }
 #endif
-#if !defined(__ANDROID__) && !defined(__OHOS__) && !defined(S2A_UNIT_TEST)   // 即时存档（只苹果平台）；单测用桩 mach 头（tests/support/hoststub），没有 vm_region_64
+#if !defined(S2A_UNIT_TEST)   // 即时存档；单测用桩 mach 头（tests/support/hoststub），没有 vm_region_64（安卓读 /proc 的 s2a_track_platform_protection，单测桩里也没有）
+#if (defined(__ANDROID__) || defined(__OHOS__))
+int s2a_track_platform_protection(uintptr_t address);   // android/native/runtime/tracking/platform.c：从 /proc/self/maps 读宿主权限（PROT_* 位，负值 = 查不到）
+#endif
 // 即时存档恢复：游戏内存整块写回后，各模块键页里的线程键 TSD 偏移是 A 进程的（跨版本时宿主线程键的编号可能不同），按本进程重写；
 //   键页里别的槽（宽屏 / 补丁开关等玩家设置写的值）随快照照旧，不动
 int s2a_snap_keypages_reapply(void) {
@@ -408,9 +411,14 @@ int s2a_snap_keypages_reapply(void) {
     for (int i = 0; i < g_nmod; i++) { module_t *m = &g_mod[i]; if (!m->base || !m->key_page_size) continue;
         uint64_t *page = (uint64_t *)(m->base + m->key_page_off);
         // 改前记下当前权限，改完原样还回：键页运行中会被写（宽屏 / 补丁开关槽，s2a_key_page_writable 放开过），不能一律收成只读（11-17 回归：收成只读后补丁岛写键页 SIGBUS）
+#if (defined(__ANDROID__) || defined(__OHOS__))
+        int prot0 = s2a_track_platform_protection((uintptr_t)page);
+        if (prot0 < 0) { LOG("【红】即时存档恢复：%s 键页查不到映射", m->name); return -1; }
+#else
         vm_address_t ra = (vm_address_t)(uintptr_t)page; vm_size_t rs = 0; vm_region_basic_info_data_64_t bi; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t ob;
         if (vm_region_64(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &cnt, &ob) != KERN_SUCCESS || ra > (vm_address_t)(uintptr_t)page) { LOG("【红】即时存档恢复：%s 键页查不到映射", m->name); return -1; }
         int prot0 = (bi.protection & VM_PROT_READ ? PROT_READ : 0) | (bi.protection & VM_PROT_WRITE ? PROT_WRITE : 0) | (bi.protection & VM_PROT_EXECUTE ? PROT_EXEC : 0);
+#endif
         if (mprotect(page, m->key_page_size, PROT_READ | PROT_WRITE)) { LOG("【红】即时存档恢复：%s 键页放不开写（errno %d）", m->name, errno); return -1; }
         for (unsigned k = 0; k < KEY_N; k++) { uint64_t off; if (plat_tsd_offset((uint32_t)key_value(k), &off)) { LOG("【红】即时存档恢复：取 %s 的 TSD 偏移失败", k_keyname[k]); return -1; }
             if (page[m->key_idx[k]] != off) { page[m->key_idx[k]] = off; fix++; } }
@@ -1570,7 +1578,6 @@ __attribute__((visibility("default"), used)) int s2a_nro_map(const uint8_t sha[3
     pthread_mutex_unlock(&g_nro_mu); return rc;
 #endif
 }
-#if !defined(__ANDROID__) && !defined(__OHOS__)   // 即时存档只在苹果平台
 // 即时存档：动态装载的 NRO（nn::ro）。存：按装载先后（模块表序）记每个装过的 NRO 的哈希 / 大小 / bss / 此刻装着没有；
 //   取：在写回游戏内存之前按原顺序重新装（游标顺次前进，落点与存档时相同；门、符号表、导入补绑都由本版装载器重做），
 //   存档时已卸下的随后标卸下；装着的标「等服务层认领」——服务层重放 LoadNro 时回成功 + 同址，它的账本照原样重建
@@ -1587,7 +1594,11 @@ uint64_t s2a_snap_ro_resolve(const char *id) {
     return 0;
 }
 int s2a_snap_nro_save(FILE *f) {
-    pthread_mutex_lock(&g_nro_mu); nro_table(); int n = 0, e = 0;
+    pthread_mutex_lock(&g_nro_mu);
+#if !defined(__OHOS__)
+    nro_table();   // 鸿蒙不装 NRO、没有这张表（g_nnro 恒 -1）：下面的循环一轮都不走，存 0 个
+#endif
+    int n = 0, e = 0;
     for (int m = 0; m < g_nmod; m++) for (int i = 0; i < g_nnro; i++) if (g_nro[i].mod == m) n++;
     e |= fwrite(&n, 4, 1, f) != 1;
     for (int m = 0; m < g_nmod; m++) for (int i = 0; i < g_nnro; i++) if (g_nro[i].mod == m) {
@@ -1619,7 +1630,6 @@ int s2a_snap_nro_preload(FILE *f) {
     LOG("%s即时存档恢复：动态模块按快照顺序预装 %d 个（其中存档时已卸下 %d 个）", bad ? "【红】" : "", n, un);
     return bad ? -1 : 0;
 }
-#endif
 // UnloadNro：标记卸下（映像留在原地址，下次装同一个 NRO 映回同址）。0 = 成功，1 = 这个基址没有装着的 NRO
 __attribute__((visibility("default"), used)) int s2a_nro_unmap(uint64_t base) {
     pthread_mutex_lock(&g_nro_mu); int rc = 1;
