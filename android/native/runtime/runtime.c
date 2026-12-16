@@ -409,9 +409,9 @@ static int run_common(const struct s2a_android_runtime_request *r,
         pthread_attr_destroy(&attr);
         if (!s2a_android_host_try_enter_guest()) return failed(S2A_RUNTIME_STOP, 0, "stop before snapshot restore");
         if (s2a_snap_restore(snap_dir)) {
-            fprintf(stderr, "[s2a] 【红】即时存档恢复失败（原因见上面的红行）：不起游戏，结束这一局；存档目录未被改动\n");
+            fprintf(stderr, "[s2a] 【红】即时存档恢复失败（原因见上面的红行）：不起游戏，结束这一局\n");
             s2a_snap_result_midway(0);
-            return failed(S2A_RUNTIME_THREAD, 0, "snapshot restore failed; guest not started; save dir untouched");
+            return failed(S2A_RUNTIME_THREAD, 0, "snapshot restore failed; guest not started");
         }
         s2a_snap_result_note(1);
         phase(S2A_RUNTIME_GUEST_RUNNING);
