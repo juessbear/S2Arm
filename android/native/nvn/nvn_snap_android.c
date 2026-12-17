@@ -5,6 +5,7 @@
 //   截图：nvn_snap_grab 取下一次出图的整张画面写 PNG（zlib），nvn_snap_thumb 用同一份像素出 cover-fit 缩略图（苹果 nvn_snap.inc 同名两个函数的安卓版）。
 // 其余弱引用（nvn_snap_guest_nvmaps / nvn_snap_redump）不在这里给：snapshot.c 调它们之前都判了空。nvn_be_drain 由回放核 rp_entry.c 给。
 #include "native.h"
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,6 +55,9 @@ static int snap_png_write(const char *path, const uint8_t *rgb, uint32_t w, uint
 }
 
 // 上一次截图（路径 + 像素）：nvn_snap_thumb 只认这一张，不回读 PNG
+//   g_grab_mu 管这四样：恢复后 grab_thread（snapshot.c）按秒截 b_after_*.png 时玩家可以存档，存档线程的 nvn_snap_grab / nvn_snap_thumb 与它并发；
+//   不上锁时缩略图正缩放旧像素，另一边截完把它 free 掉
+static pthread_mutex_t g_grab_mu = PTHREAD_MUTEX_INITIALIZER;
 static char g_grab_path[2048]; static uint8_t *g_grab_rgb; static uint32_t g_grab_w, g_grab_h;
 
 // 取下一次出图写 PNG。每次等 3 秒、最多 3 次（同苹果 nvn_snap_grab：兜出图停住的局）。0 = 写好了
@@ -62,7 +66,9 @@ int nvn_snap_grab(const char *path) {
         uint8_t *rgb = NULL; uint32_t w = 0, h = 0;
         if (rp_snap_grab(&rgb, &w, &h, 3000000000ull)) continue;
         if (snap_png_write(path, rgb, w, h)) { free(rgb); LOG("【红】即时存档：截图 %s 写不进去", path); return -1; }
+        pthread_mutex_lock(&g_grab_mu);
         free(g_grab_rgb); g_grab_rgb = rgb; g_grab_w = w; g_grab_h = h; snprintf(g_grab_path, sizeof g_grab_path, "%s", path);
+        pthread_mutex_unlock(&g_grab_mu);
         LOG("即时存档：截图 %s %ux%u（第 %d 次请求）", path, w, h, attempt);
         return 0;
     }
@@ -95,7 +101,7 @@ static void snap_thumb_scale(const uint8_t *src, uint32_t sw, uint32_t sh, uint8
 }
 
 // 缩略图：src 必须是上一次 nvn_snap_grab 写的那张（像素留在内存里，不回读 PNG）。0 = 写好了
-int nvn_snap_thumb(const char *src, const char *dst, int w, int h) {
+static int snap_thumb_locked(const char *src, const char *dst, int w, int h) {
     if (!g_grab_path[0] || strcmp(src, g_grab_path)) { LOG("【红】即时存档：缩略图的源 %s 不是上一次截图（%s），不出缩略图", src, g_grab_path[0] ? g_grab_path : "还没截过"); return -1; }
     if (w <= 0 || h <= 0 || !g_grab_w || !g_grab_h) { LOG("【红】即时存档：缩略图尺寸 %d×%d / 截图 %ux%u 不对，不出缩略图", w, h, g_grab_w, g_grab_h); return -1; }
     uint8_t *t = malloc((size_t)w * (size_t)h * 3);
@@ -105,4 +111,8 @@ int nvn_snap_thumb(const char *src, const char *dst, int w, int h) {
     if (e) { LOG("【红】即时存档：缩略图 %s 写不进去", dst); return -1; }
     LOG("即时存档：缩略图 %d×%d 存到 %s", w, h, dst);
     return 0;
+}
+int nvn_snap_thumb(const char *src, const char *dst, int w, int h) {
+    pthread_mutex_lock(&g_grab_mu); const int r = snap_thumb_locked(src, dst, w, h); pthread_mutex_unlock(&g_grab_mu);
+    return r;
 }

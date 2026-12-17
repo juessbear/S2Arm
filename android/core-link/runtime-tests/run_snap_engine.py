@@ -187,7 +187,7 @@ def png_case(exe, case):   # 回 (通过, 说明)
     d = out / f'png-{case}'; d.mkdir(exist_ok=True)
     for f in d.iterdir(): f.unlink()
     src, oth, dst = d / 'a_last.png', d / 'other.png', d / 'thumb.png'
-    args = {'png-write': [src], 'png-thumb': [src, dst], 'png-thumb-wrong-src': [src, oth, dst], 'restore-no-session': []}[case]
+    args = {'png-write': [src], 'png-thumb': [src, dst], 'png-thumb-tall': [src, dst], 'png-thumb-wrong-src': [src, oth, dst], 'restore-no-session': []}[case]
     r = subprocess.run([str(exe), case] + [str(x) for x in args], capture_output=True, text=True, timeout=30, env=clean_env)
     if r.returncode: return False, f'退出 {r.returncode}：{r.stderr}'
     try:
@@ -198,10 +198,13 @@ def png_case(exe, case):   # 回 (通过, 说明)
             w, h, rows = png_read(dst); px = [[tuple(row[x * 3:x * 3 + 3]) for x in range(w)] for row in rows]
             ok = (w, h) == (4, 4) and all(px[y][x] == ((200, 0, 0) if x < 2 else (0, 0, 100)) for y in range(4) for x in range(4))
             return ok, f'{w}x{h} {px}'
+        if case == 'png-thumb-tall':   # 4×8 盖满 4×4：按宽放大 1 倍 → 4×8，居中裁 4 行（源第 2–5 行）→ 全 (0,150,0)。按 min 缩（装下）或宽高各缩（拉伸）都会带上首尾行的红 / 蓝
+            w, h, rows = png_read(dst); px = [[tuple(row[x * 3:x * 3 + 3]) for x in range(w)] for row in rows]
+            return (w, h) == (4, 4) and all(p == (0, 150, 0) for r_ in px for p in r_), f'{w}x{h} {px}'
         if case == 'png-thumb-wrong-src': return '【红】' in r.stderr and not dst.exists(), r.stderr
         return '【红】' in r.stderr and '图形会话没开' in r.stderr, r.stderr
     except ValueError as e: return False, str(e)
-PNG_CASES = ['png-write', 'png-thumb', 'png-thumb-wrong-src', 'restore-no-session']
+PNG_CASES = ['png-write', 'png-thumb', 'png-thumb-tall', 'png-thumb-wrong-src', 'restore-no-session']
 png_cmd = [a.cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror'] + inc + ['@SRC', '-o', '@OUT', '-lz']
 png_exe = out / 'snap-png'
 r = subprocess.run([x.replace('@SRC', str(test.with_name('snap_png_test.c'))).replace('@OUT', str(png_exe)) for x in png_cmd], capture_output=True, text=True)
@@ -413,7 +416,7 @@ try:
     gcmd = [x for x in gcmd] + ['-lz']
     mut('nogfx-any-nonempty', root / 'android/native/nvn/nvn_snap_android.c', 'return v && !strcmp(v, "1");', 'return v && *v;', gcmd, [(['save', '7'], {'S2A_SNAP_NO_GFX': 'true'})])
     # png：变异 nvn_snap_android.c（snap_png_test.c 收进的是变异体），对应用例必须被 png_case 拒：CRC 不含类型 / 行首滤波写 1 → png-write；
-    #   缩略图不居中（从左边裁）→ png-thumb；不核源路径 → png-thumb-wrong-src；不查图形会话 → restore-no-session
+    #   缩略图不居中（从左边裁）→ png-thumb；按 min 缩（装下不盖满）→ png-thumb-tall；不核源路径 → png-thumb-wrong-src；不查图形会话 → restore-no-session
     def png_mut(name, old, new, case):
         sa = root / 'android/native/nvn/nvn_snap_android.c'; t = sa.read_text(); assert t.count(old) == 1, f'{name}: {old!r} 出现 {t.count(old)} 次'
         md = out / f'mut-{name}'; (md / 'android/native/nvn').mkdir(parents=True, exist_ok=True); (md / 'android/core-link/runtime-tests').mkdir(parents=True, exist_ok=True)
@@ -426,6 +429,7 @@ try:
     png_mut('png-crc-no-type', 'crc32(crc32(0L, Z_NULL, 0), (const Bytef *)typ, 4)', 'crc32(0L, Z_NULL, 0)', 'png-write')
     png_mut('png-filter-1', 'row[0] = 0;', 'row[0] = 1;', 'png-write')
     png_mut('thumb-no-center', 'ox = (sw * k - w) / 2', 'ox = 0', 'png-thumb')
+    png_mut('thumb-contain', 'k = kx > ky ? kx : ky', 'k = kx < ky ? kx : ky', 'png-thumb-tall')
     png_mut('thumb-any-src', 'if (!g_grab_path[0] || strcmp(src, g_grab_path))', 'if (!g_grab_path[0])', 'png-thumb-wrong-src')
     png_mut('restore-no-session-check', 'if (!nvk_session_ready || !nvk_session_ready())', 'if (!nvk_session_ready)', 'restore-no-session')
     # nvn-handout：安卓不登记 → nvn-roundtrip 必须红；没包也回槽里的裸实现 → nvn-before-xwrap 必须红
