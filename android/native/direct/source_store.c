@@ -712,6 +712,7 @@ void s2a_source_report(char *buf, size_t cap) {
 //   取舍：回调要写文件，持库锁写盘会让着色器线程的 keep / get 等到写完，回调里再调本文件的函数还会自锁；
 //   pin 住的条目不会被淘汰、同 key 同下标重登记时另开新代不顶掉它（s2a_source_keep），所以锁外读 code / control 不用拷贝。
 //   代价：交出期间新登记的条目不在这一份里；pin 期间同 key 同下标的重登记会多占一代，交完放回后照常淘汰。
+//   交出期间每条活条目都 pin 着、一条也淘汰不掉，槽位满时并发的 s2a_source_keep 会失败（只在帧录录制中途会遇到；即时存档在冻结之后交出，没有并发的 keep）。
 //   回调回非 0：立刻停，放回全部 pin，回 -1；成功回交出的条数。
 struct export_ref { uint64_t seq; uint32_t slot; };
 static int export_ref_cmp(const void *a, const void *b) {
