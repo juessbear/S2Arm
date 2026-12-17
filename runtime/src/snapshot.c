@@ -359,6 +359,9 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
     span_t *sp = NULL; int nsp = 0, cap = 0; *nreg = 0;
     int s2a_guest_fd(void); int gfd = s2a_guest_fd(); uint64_t nfile = 0;   // vawin.c：客体内存文件后备的描述符（没开 = -1）
     int nnr = 0, afail = 0; snap_alias blk = {0};   // nnr：不可读段数（只记账）；afail：别名建不出、放弃这次存档；blk：扫描用的滑动别名块
+#if !defined(__APPLE__)
+    uint64_t af_pa = 0, af_lo = 0, af_hi = 0; uint32_t af_prot = 0;   // 别名建不出时那一页与所在段（打红定因用；块的 [b, e) 与原因在 snap_alias_why）
+#endif
     g_ext_n = g_ext_b = g_ext_old_nz = g_ext_new_nz = g_ext_miss = 0; g_ext_fallback = 0; { const char *e = getenv("S2A_SNAP_EXTENT_CHECK"); g_ext_check = e && *e == '1'; }
     g_dump_noread = 0; g_dump_noread_b = 0; g_dump_released = 0; g_ndup = 0;
     size_t hcap = 1 << 16, hn = 0; uint64_t *hk = calloc(hcap, 8), *hv = calloc(hcap, 8); double t_hash = 0;   // 去重表：页哈希 → 首次出现的页地址
@@ -428,7 +431,11 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
             //   原先它们按「不可读但有用」临时加读整段存进快照（iPhone 缺省开文件后备，小游戏释放过的堆全进了快照）
             if (noread && s2a_snap_page_released && s2a_snap_page_released(pa)) { g_dump_released++; continue; }
             if (in_ranges(pa, sb, sn, ns)) continue;
-            const uint8_t *pp = snap_alias_at(&blk, pa, pg, lo, hi, CH); if (!pp) { afail = 1; break; }   // 经别名读（见 snapalias.h）
+            const uint8_t *pp = snap_alias_at(&blk, pa, pg, lo, hi, CH); if (!pp) {
+#if !defined(__APPLE__)
+                af_pa = pa; af_lo = lo; af_hi = hi; af_prot = (uint32_t)vr.prot;
+#endif
+                afail = 1; break; }   // 经别名读（见 snapalias.h）
             if (pc == 1 || (!pc && page_zero(pp))) continue;
             if (hk && hv) {   // 按内容去重（见 page_hash）
                 double th = now_s(); uint64_t h = pc == 2 ? ps_h[i - ps_i0] : page_hash(pp); size_t j = (size_t)(h * 0x9E3779B97F4A7C15ull >> 20) & (hcap - 1); int dup = 0;
@@ -456,6 +463,14 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
         if (afail) break;
     }
     if (afail) LOG("【红】即时存档：游戏内存建只读别名失败（地址空间不够或段不可读），放弃这次存档（游戏照常跑）");
+#if !defined(__APPLE__)
+    // 定因（12-17 小米真机这行红字不带现场，分不出私有段 / 驱动映射 / VMA 到上限）：哪一页、在哪一段、要建的块、哪一步失败、errno、出事那段的 maps 原样行、VMA 数与上限
+    if (afail) { long nv, mv; snap_plat_vma_count(&nv, &mv); char mx[24]; if (mv < 0) snprintf(mx, sizeof mx, "不可读"); else snprintf(mx, sizeof mx, "%ld", mv);
+        LOG("【红】即时存档：别名建不出：页 %#llx 段 [%#llx, %#llx) 权限 %c%c%c 块 [%#llx, %#llx) 步骤「%s」errno %d（%s）段「%s」VMA %ld / 上限 %s",
+            (unsigned long long)af_pa, (unsigned long long)af_lo, (unsigned long long)af_hi, af_prot & 1 ? 'r' : '-', af_prot & 2 ? 'w' : '-', af_prot & 4 ? 'x' : '-',
+            (unsigned long long)snap_alias_why.addr, (unsigned long long)(snap_alias_why.addr + snap_alias_why.n), snap_plat_alias_step(snap_alias_why.step),
+            snap_alias_why.err, strerror(snap_alias_why.err), snap_alias_why.line[0] ? snap_alias_why.line : "（无）", nv, mx); }
+#endif
     double t_scan = now_s() - t_scan0, t_wr0 = now_s();
     // 写 mem2.bin 直写、不经文件缓存（snap_dw.h；开不了自动退回 fwrite，写出的字节相同）。已放弃 / 别名建不出的这次不分缓冲
     snap_dw dw; snap_dw_begin(&dw, f, !atomic_load(&g_snap_abandoned) && !afail);

@@ -9,6 +9,8 @@ int s2a_android_guest_writers_init(void);
 // gate的native-memory词法范围：未处理撤销；已处理在最外SVC收尾后finish。
 // 只有此入口允许竞争者发布admission-safe等待；任意native/fault回调不享有该承诺。
 void s2a_android_memory_svc_enter(int num, uint64_t *regs);
+// 同上，嵌套分派（gate.c 把 0x23 按 0x22 同步做）：regs 不是门帧，即时存档冻结不在这里停；暂停 / 生命周期冻结照停
+void s2a_android_memory_svc_enter_nested(int num, uint64_t *regs);
 void s2a_android_memory_svc_unhandled(void);
 void s2a_android_memory_svc_finish(void);
 int s2a_svc_stopping(void);

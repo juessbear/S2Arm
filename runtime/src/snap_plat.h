@@ -310,11 +310,25 @@ static inline uint64_t snap_plat_fd_obj(int fd) {
 //   mremap 旧长 0 从段的文件偏移起取长度、不查段界（主机实测：越过段尾会别名到文件里的下一页，越过文件尾读时 SIGBUS），所以每段只取段内部分。
 //   跳过、留在占位里读成零的：未映射的空隙，和「---p 且 inode 为 0」的私有匿名段（窗口的 PROT_NONE 保留占位，没有内容）。
 //   其余私有段（可读写、可能有数据；内核对私有段回 EINVAL 并在 dmesg 记一行，这里先按 maps 的 p 标志拦下）：回 NULL / EINVAL，调用方放弃这次存档，不存成零
+// 最近一次建别名失败的原因（本线程；dump_mem 打红时读，定因用）：哪一步、errno、请求的 [addr, addr + n)、出事那一段的 maps 原样行（占位 / mprotect 失败时为空）
+enum { SNAP_ALIAS_OK = 0, SNAP_ALIAS_RESERVE, SNAP_ALIAS_MAPS, SNAP_ALIAS_PRIVATE, SNAP_ALIAS_MREMAP, SNAP_ALIAS_MPROTECT };
+typedef struct { int step, err; uint64_t addr, n; char line[256]; } snap_alias_fail;
+static _Thread_local snap_alias_fail snap_alias_why;
+static inline const char *snap_plat_alias_step(int step) {
+    static const char *const s[] = { "无", "占位 mmap", "读 /proc/self/maps", "私有段（只能别名共享段）", "mremap", "整块改只读 mprotect" };
+    return step >= 0 && step <= SNAP_ALIAS_MPROTECT ? s[step] : "?";
+}
+static inline const uint8_t *snap_plat_alias_fail_at(int step, int er, uint64_t addr, uint64_t n, const char *line) {
+    snap_alias_why.step = step; snap_alias_why.err = er; snap_alias_why.addr = addr; snap_alias_why.n = n;
+    snprintf(snap_alias_why.line, sizeof snap_alias_why.line, "%s", line ? line : "");
+    size_t k = strlen(snap_alias_why.line); if (k && snap_alias_why.line[k - 1] == '\n') snap_alias_why.line[k - 1] = 0;
+    errno = er; return NULL;
+}
 static inline const uint8_t *snap_plat_alias_ro(uint64_t addr, uint64_t n) {
     uint8_t *dst = mmap(NULL, (size_t)n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (dst == MAP_FAILED) return NULL;
+    if (dst == MAP_FAILED) return snap_plat_alias_fail_at(SNAP_ALIAS_RESERVE, errno, addr, n, NULL);
     FILE *f = fopen("/proc/self/maps", "re");
-    uint64_t at = addr, end = addr + n; int ok = f != NULL, er = f ? EINVAL : errno; char *line = NULL; size_t cap = 0;
+    uint64_t at = addr, end = addr + n; int ok = f != NULL, er = f ? EINVAL : errno, step = f ? SNAP_ALIAS_OK : SNAP_ALIAS_MAPS; char *line = NULL; size_t cap = 0;
     while (ok && at < end && getline(&line, &cap, f) > 0) {
         unsigned long long l, h, ino; char perm[5];
         if (sscanf(line, "%llx-%llx %4s %*x %*x:%*x %llu", &l, &h, perm, &ino) != 4 || h <= at) continue;
@@ -322,17 +336,26 @@ static inline const uint8_t *snap_plat_alias_ro(uint64_t addr, uint64_t n) {
         if (l > at) at = l;   // 空隙：占位里读出来是零
         uint64_t e = h < end ? h : end;
         if (perm[3] != 's') {
-            if (strcmp(perm, "---p") || ino) { ok = 0; break; }   // 有数据的私有段
+            if (strcmp(perm, "---p") || ino) { ok = 0; step = SNAP_ALIAS_PRIVATE; break; }   // 有数据的私有段
             at = e; continue;   // 保留占位
         }
-        if (mremap((void *)(uintptr_t)at, 0, (size_t)(e - at), MREMAP_MAYMOVE | MREMAP_FIXED, dst + (at - addr)) == MAP_FAILED) { er = errno; ok = 0; break; }
+        if (mremap((void *)(uintptr_t)at, 0, (size_t)(e - at), MREMAP_MAYMOVE | MREMAP_FIXED, dst + (at - addr)) == MAP_FAILED) { er = errno; ok = 0; step = SNAP_ALIAS_MREMAP; break; }
         at = e;
     }
-    free(line); if (f) fclose(f);
-    if (ok && !mprotect(dst, (size_t)n, PROT_READ)) return dst;
-    if (ok) er = errno;
-    munmap(dst, (size_t)n); errno = er;
+    if (f) fclose(f);
+    if (ok && !mprotect(dst, (size_t)n, PROT_READ)) { free(line); return dst; }
+    if (ok) { er = errno; step = SNAP_ALIAS_MPROTECT; }
+    munmap(dst, (size_t)n);
+    snap_plat_alias_fail_at(step, er, addr, n, step == SNAP_ALIAS_PRIVATE || step == SNAP_ALIAS_MREMAP ? line : NULL);
+    free(line); errno = er;
     return NULL;
+}
+// 本进程 VMA 总数（/proc/self/maps 行数）与 vm.max_map_count；读不到回 -1（应用内 SELinux 可能拒读 max_map_count，如实报不可读）
+static inline void snap_plat_vma_count(long *n, long *max) {
+    *n = *max = -1; FILE *f = fopen("/proc/self/maps", "re");
+    if (f) { long k = 0; int c; while ((c = getc(f)) != EOF) k += c == '\n'; fclose(f); *n = k; }
+    f = fopen("/proc/sys/vm/max_map_count", "re");
+    if (f) { if (fscanf(f, "%ld", max) != 1) *max = -1; fclose(f); }
 }
 static inline void snap_plat_alias_free(const uint8_t *p, uint64_t n) { munmap((void *)(uintptr_t)p, (size_t)n); }
 // 1 = 读到一字节（换出的页顺带换回）、0 = 读不到（未映射 / 不可读）；process_vm_readv 读不到回 EFAULT，不触发 SIGSEGV

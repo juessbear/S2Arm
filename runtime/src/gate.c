@@ -325,13 +325,16 @@ int s2a_svc_park_all(int wait_ms) {
 }
 void s2a_gate_stop_begin(void) { atomic_fetch_or(&g_park, 2); }
 int s2a_gate_inflight(void) { return atomic_load(&g_cs_inflight); }
+#if (defined(__ANDROID__) || defined(__OHOS__))
+static _Thread_local int t_svc_nested;   // 正在 0x23 按 0x22 同步做的嵌套分派里：regs 是下面 sub 的 31 格副本，不是 entry.S 的门帧
+#endif
 static uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig) {
     if (atomic_load_explicit(&g_park, memory_order_relaxed)) park_forever();
     t_svc_n++; t_svc_last = num;
     if ((unsigned)num < 0x80) atomic_fetch_add_explicit(&g_svc_cnt[num], 1, memory_order_relaxed);
     if (svc_thread(num, regs)) return regs[0];
 #if (defined(__ANDROID__) || defined(__OHOS__))
-    s2a_android_memory_svc_enter(num, regs);
+    if (t_svc_nested) s2a_android_memory_svc_enter_nested(num, regs); else s2a_android_memory_svc_enter(num, regs);   // 嵌套那次 regs 不是门帧，即时存档冻结不在那里停（thread.c）
     if (svc_mem(num, regs, orig)) return regs[0];
     s2a_android_memory_svc_unhandled();
 #else
@@ -344,7 +347,13 @@ static uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig) {
         if ((n & 0xfff) || !n) { regs[0] = 0xCA01; regs[1] = 0; return regs[0]; }
         if (b + n <= b) { regs[0] = 0xD401; regs[1] = 0; return regs[0]; }
         uint64_t sub[31]; memcpy(sub, regs, sizeof sub); sub[0] = b; sub[1] = n; sub[2] = regs[3];
+#if (defined(__ANDROID__) || defined(__OHOS__))
+        t_svc_nested++;
+#endif
         uint64_t rc = svc_dispatch(0x22, sub, orig);
+#if (defined(__ANDROID__) || defined(__OHOS__))
+        t_svc_nested--;
+#endif
         if (rc) { regs[0] = rc; regs[1] = 0; return rc; }
         uint32_t hr = 0; uint64_t ev = s2a_event_create(&hr, NULL);
         if (!hr) { regs[0] = 0xD201; regs[1] = 0; return regs[0]; }

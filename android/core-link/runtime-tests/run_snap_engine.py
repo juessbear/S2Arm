@@ -392,6 +392,24 @@ if r.returncode == 0:
         r = subprocess.run([str(uctx_exe), case], capture_output=True, text=True, timeout=30, env=clean_env)
         record(case, r, r.returncode == 0)
 
+# snap-freeze-*：安卓内存 svc 入口的冻结停放（snap_freeze_test.c 收进真 thread.c，-D__ANDROID__）。真机 0x21 线程停在 s2a_android_memory_svc_enter、
+#   park_at 原先清成 0，5 次冻结都到不齐（12-17 小米 24122RKC7C PICO PARK）。顶层门帧停放按入口记；0x23 的嵌套分派（31 格副本）只因即时存档冻结时不停
+#   变异体经私有目录换 thread.c（-I 排在 runtime/src 前；thread.c 的相对 include 经 android 链接回仓库）
+def freeze_build(name, tsrc=None):
+    exe = out / name; pre = []
+    if tsrc is not None:
+        d = out / f'{name}-src'; (d / 'runtime/src').mkdir(parents=True, exist_ok=True); (d / 'runtime/src/thread.c').write_text(tsrc)
+        if not (d / 'android').exists(): (d / 'android').symlink_to(root / 'android')
+        pre = ['-I', str(d / 'runtime/src')]
+    r = subprocess.run([a.cc, '-std=gnu11', '-D_GNU_SOURCE', '-D__ANDROID__', '-DS2A_UNIT_TEST', '-pthread', '-Wall', '-Wextra', '-Werror', '-Wno-misleading-indentation', '-Wno-format-truncation']
+                       + pre + inc + ['-I', str(root), str(test.with_name('snap_freeze_test.c')), '-o', str(exe)], capture_output=True, text=True)
+    return r, exe
+r, freeze_exe = freeze_build('snap-freeze'); record('snap-freeze-build', r, r.returncode == 0)
+if r.returncode == 0:
+    for case in ['mem-entry', 'nested', 'nested-life']:
+        r = subprocess.run([str(freeze_exe), case], capture_output=True, text=True, timeout=30, env=clean_env)
+        record(f'snap-freeze-{case}', r, r.returncode == 0 and f'PASS {case}' in r.stdout)
+
 # 负对照（本段新用例）：批里去掉 snap_far_none.o 必须报缺定义；同一个目标文件放两份必须报重复；定时线程去掉开关判断 / 一次性标志、图形占位改成「非空即跳过」、装回写 x18、装回整个换 pstate 都必须被对应用例拒掉。
 print('【负对照开始】', flush=True)
 neg = []
@@ -474,6 +492,16 @@ try:
     i1 = tc.index(CVW); i2 = tc.index(CVW, i1 + 1)
     neg.append(('run-fail-wait-usleep-load', bool(run_load_bad(tc[:i1] + SLP + tc[i1 + len(CVW):]))))
     neg.append(('run-fail-wait-usleep-alloc', bool(run_load_bad(tc[:i2] + SLP + tc[i2 + len(CVW):]))))
+    # snap-freeze：顶层入口停放改回 park_at 0 → mem-entry 必须红（冻结回 -1）；嵌套分派在即时存档冻结中也停 → nested 必须红（读副本出界撞不可访问页 / 冻结到不齐）；
+    #   嵌套分派连生命周期冻结也不停 → nested-life 必须红
+    def freeze_mut(name, old, new, case):
+        r, exe = freeze_build(f'mut-freeze-{name}', tmut(old, new))
+        if r.returncode: neg.append((name, False)); print(r.stderr); return
+        x = subprocess.run([str(exe), case, '1000'], capture_output=True, text=True, timeout=30, env=clean_env)
+        neg.append((name, x.returncode != 0 and f'PASS {case}' not in x.stdout))
+    freeze_mut('freeze-mem-entry-park0', 't->park_at = top ? 1 : 0;', 't->park_at = 0;', 'mem-entry')
+    freeze_mut('freeze-nested-parks', '    if (!top && !atomic_load(&t->pause) && !atomic_load(&g_life_frz)) return;\n', '', 'nested')
+    freeze_mut('freeze-nested-life-skips', 'if (!top && !atomic_load(&t->pause) && !atomic_load(&g_life_frz)) return;', 'if (!top) return;', 'nested-life')
 finally:
     print('【负对照结束】', flush=True)
 for n, ok in neg: print(f'  negative control {n}:', 'PASS (rejected)' if ok else 'FAIL (not rejected)')

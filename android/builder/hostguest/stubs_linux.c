@@ -30,6 +30,7 @@ __attribute__((weak)) void s2a_nro_table_reset(void) {}
 // 内存服务钩子（thread.c / gate.c 安卓分支的 svc 面接 android/native/memory.c VM owner；
 // 工具宿主没有 VM owner，svc 请求按未处理走）
 __attribute__((weak)) void s2a_android_memory_svc_enter(int num, uint64_t *regs) { (void)num; (void)regs; }
+__attribute__((weak)) void s2a_android_memory_svc_enter_nested(int num, uint64_t *regs) { (void)num; (void)regs; }
 __attribute__((weak)) void s2a_android_memory_svc_finish(int num, uint64_t *regs) { (void)num; (void)regs; }
 __attribute__((weak)) int s2a_android_memory_svc_unhandled(int num) { (void)num; return 0; }
 

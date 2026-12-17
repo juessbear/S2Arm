@@ -187,6 +187,13 @@ static int t_alias(void) {
     snap_plat_alias_free(v, U);
     if (snap_plat_region_next(a, &r) != 0 || r.lo != a || r.prot != 0) FAIL("alias：释放别名后原段 lo=%#llx prot=%u，期望 lo=%#llx prot=0", (unsigned long long)r.lo, r.prot, (unsigned long long)a);
     if (snap_plat_alias_ro((uint64_t)(uintptr_t)q, U)) FAIL("alias：私有匿名映射建出了别名，期望 NULL");
+    // 失败原因（dump_mem 打红定因用）：步骤 = 私有段、errno EINVAL、请求区间原样、maps 行是出事那段（起址 = q、权限 rw-p）
+    { char head[32]; snprintf(head, sizeof head, "%llx-", (unsigned long long)(uintptr_t)q);
+      if (snap_alias_why.step != SNAP_ALIAS_PRIVATE || snap_alias_why.err != EINVAL || snap_alias_why.addr != (uint64_t)(uintptr_t)q || snap_alias_why.n != U
+          || strncmp(snap_alias_why.line, head, strlen(head)) || !strstr(snap_alias_why.line, " rw-p "))
+          FAIL("alias：失败原因 期望 步骤「%s」errno %d 区间 %#llx+%llu 段行以 %s 起、含 rw-p → 实 步骤「%s」errno %d 区间 %#llx+%llu 段行「%s」",
+               snap_plat_alias_step(SNAP_ALIAS_PRIVATE), EINVAL, (unsigned long long)(uintptr_t)q, (unsigned long long)U, head,
+               snap_plat_alias_step(snap_alias_why.step), snap_alias_why.err, (unsigned long long)snap_alias_why.addr, (unsigned long long)snap_alias_why.n, snap_alias_why.line); }
     return 0;
 }
 

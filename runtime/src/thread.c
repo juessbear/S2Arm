@@ -2322,7 +2322,8 @@ static void svc_exit(thr_t *t) {
 #if (defined(__ANDROID__) || defined(__OHOS__))
 // gate只为实际native-memory处理者配对；未处理号恢复原状态，不重复thread/C#的计数。
 static _Thread_local struct { int in_svc, last_svc; uint64_t *regs, last_lr; } android_memory_previous;
-void s2a_android_memory_svc_enter(int num, uint64_t *regs) {
+// top = 1：regs 是 entry.S 的门帧（832 字节，[816] 切栈槽）；0：gate.c 把 0x23 按 0x22 同步做时的嵌套分派，regs 是它栈上 31 格的副本
+static void android_memory_svc_enter(int num, uint64_t *regs, int top) {
     if (android_vm_memory_scope) die("Android memory SVC重复进入");
     android_vm_memory_scope = 1;
     android_vm_svc_num = num;
@@ -2335,9 +2336,19 @@ void s2a_android_memory_svc_enter(int num, uint64_t *regs) {
     android_memory_previous.last_lr = t->last_lr;
     t->svc_regs = regs; t->last_svc = num; t->last_lr = regs[30];
     atomic_store(&t->in_svc, 1);
-    // 内存系统调用入口的停放不是 svc_enter 的门里入口：park_at 清成 0，免得即时存档冻结按旧的 1 / 2 当安全点（同 android_preempt_resume 那处）
-    if (atomic_load(&t->pause) || atomic_load(&g_frz)) { t->park_at = 0; pause_park(t); }
+    if (!atomic_load(&t->pause) && !atomic_load(&g_frz)) return;
+    // 嵌套分派只因即时存档冻结：不停。副本只有 31 格，冻结判定读 [816 / 8] 的切栈槽、存档拷 832 字节门帧都会越界；放它走完，回顶层再停。
+    //   暂停（SetThreadActivity）与生命周期冻结照旧停（不读门帧切栈槽，park_at 0）
+    if (!top && !atomic_load(&t->pause) && !atomic_load(&g_life_frz)) return;
+    // 顶层门帧：这次 svc 还没开始做（svc_mem / C# 都没进），门帧就是入参 = 入口安全点，同 svc_enter 的 park_at 1；恢复按门帧重发（snap_thread_main 的 gate_dispatch）。
+    //   安卓每个非线程类 svc（含 0x21 IPC）都先进这里。原先这里清成 0（062cf0264），冻结判定永远不认：真机 0x21 线程停在这里，
+    //   解冻后紧接着再冻、醒来又睡回原处，5 次冻结都到不齐（12-17 小米 24122RKC7C PICO PARK，诊断「原始停法 0、在系统调用 1、最近 svc 0x21、等待种类 0」）
+    t->park_at = top ? 1 : 0;
+    if (top && atomic_load(&g_snap_frz)) LOG("即时存档：线程 id %llu 停在内存 svc 入口（%#x），按入口记", (unsigned long long)t->id, (unsigned)num);
+    pause_park(t);
 }
+void s2a_android_memory_svc_enter(int num, uint64_t *regs) { android_memory_svc_enter(num, regs, 1); }
+void s2a_android_memory_svc_enter_nested(int num, uint64_t *regs) { android_memory_svc_enter(num, regs, 0); }
 void s2a_android_memory_svc_unhandled(void) {
     if (!android_vm_memory_scope) die("Android memory SVC撤销没有入口");
     thr_t *t = thread_current_or_null();
@@ -2909,6 +2920,9 @@ int s2a_snap_freeze(int timeout_ms, int *nthr, int *nst) {
                                 : atomic_load(&t->paused_ack) && t->park_at == 0 && t->pmach && !thr_on_guest_stack(t) ? "停在游戏代码里，但处在宿主调用里（宿主栈上的游戏回调）或线程没有客体栈，现场存不下"
                                 : atomic_load(&t->paused_ack) && t->park_at == 0 && t->pmach ? "停住了但取不到现场（信号帧缺 FPSIMD 或分配失败）"
                                 : "没停在游戏原代码里（补丁岛 / 宿主代码 / 信号没送到 / 被游戏暂停停在门里），pmach=0");
+                // 停放现场（定因用）：停没停（paused_ack）、停在哪（park_at：0 门外 / 1 入口 / 2 出口 / 3 回客体）、信号停（pmach）、在不在 C# 里、在 C# 里多久
+                if (k <= 8) LOG("即时存档诊断：线程 id %llu 停放 paused_ack %d、park_at %d、pmach %d、C# 号 %#x、C# 已阻塞 %llu 毫秒", (unsigned long long)t->id,
+                                atomic_load(&t->paused_ack), t->park_at, t->pmach, (unsigned)t->cs_svc, t->cs_svc ? (unsigned long long)((now_ns() - t->cs_t0) / 1000000) : 0ull);
 #endif
 #if defined(__APPLE__) && !defined(S2A_UNIT_TEST)   // 单测单独链本文件、不链 crash.c
                 // 停在宿主函数里的（门里调宿主、宿主那边等着）：挂一下只取 pc 与帧链（只读内存、不取锁），放开后再符号化打日志——
