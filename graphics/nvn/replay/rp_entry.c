@@ -371,27 +371,55 @@ const tex_t *rp_tex_live_addr(uint64_t serial) {
     pthread_mutex_unlock(&g_mu);
     return t;
 }
+// 游戏映射表（runtime/src/svc_mem.c）：贴图地址表里的对象地址先查还在映射里才读（游戏没 Finalize 就还掉的内存可能已不可访问）
+// 弱链接[replay]：s2a_mem_mapped
+int s2a_mem_mapped(uint64_t addr, uint64_t size) __attribute__((weak));
+// 即时存档：只存还活着的（对象内存还在映射里、对象里的序号仍是它）。对照苹果 nvn_snap.inc gfx_texaddr：
+//   g_mu 下只拷出（序号, 地址）；查映射（s2a_mem_mapped 拿 svc_mem 的锁，不套在 g_mu 里）、读对象、写文件都在锁外（游戏线程已冻结，对象不会变）。
+//   不在了的（内存已还 / 序号已换：没 Finalize 就释放）最后再持锁从表里删，表只剩活对象
 int rp_snap_texaddr_save(FILE *f) {
+    if (!s2a_mem_mapped) return -1;
     pthread_mutex_lock(&g_mu);
-    uint64_t n = g_tex_live_inited ? g_tex_live.n : 0; int e = fwrite(&n, 8, 1, f) != 1;
-    for (uint32_t i = 0; g_tex_live_inited && !e && i < g_tex_live.cap; i++) {
+    const uint32_t cnt = g_tex_live_inited ? g_tex_live.n : 0, cap = g_tex_live_inited ? g_tex_live.cap : 0;
+    uint64_t (*ta)[2] = cnt ? malloc((size_t)cnt * sizeof *ta) : NULL; uint32_t tot = 0;
+    for (uint32_t i = 0; ta && i < cap && tot < cnt; i++) {
         const void *v = nvn_hm_val_at(&g_tex_live, i); if (!v) continue;
-        uint64_t rec[2]; memcpy(&rec[0], nvn_hm_key_at(&g_tex_live, i), 8); rec[1] = (uint64_t)(uintptr_t)v;
-        e = fwrite(rec, 8, 2, f) != 2;
+        memcpy(&ta[tot][0], nvn_hm_key_at(&g_tex_live, i), 8); ta[tot][1] = (uint64_t)(uintptr_t)v; tot++;
     }
     pthread_mutex_unlock(&g_mu);
+    if (cnt && !ta) return -1;
+    uint32_t live = 0, nfree = 0, nstale = 0;
+    for (uint32_t i = 0; i < tot; i++) {
+        const uint64_t a = ta[i][1]; const int m = s2a_mem_mapped(a, sizeof(tex_t));
+        if (m && ((const tex_t *)(uintptr_t)a)->serial == ta[i][0]) { live++; continue; }
+        if (m) nstale++; else nfree++;
+        ta[i][1] = 0;   // 标死：不写、下面从表里删
+    }
+    uint64_t n = live; int e = fwrite(&n, 8, 1, f) != 1;
+    for (uint32_t i = 0; !e && i < tot; i++) if (ta[i][1]) e = fwrite(ta[i], 8, 2, f) != 2;
+    if (nfree + nstale) {
+        pthread_mutex_lock(&g_mu);
+        for (uint32_t i = 0; i < tot; i++) if (!ta[i][1]) nvn_hm_del(&g_tex_live, &ta[i][0]);
+        pthread_mutex_unlock(&g_mu);
+    }
+    free(ta);
+    char m[240]; snprintf(m, sizeof m, "即时存档：安卓图形层 活着的贴图对象 %u 个（表里 %u 项；对象内存已不在映射里 %u 个、已换成别的对象 %u 个，已从表里删）", live, tot, nfree, nstale);
+    nvn_plat_log(NVN_PLAT_LOG_INFO, "snap", m);
     return e ? -1 : 0;
 }
 int rp_snap_texaddr_load(FILE *f, uint64_t wb, uint64_t ws) {
+    if (!s2a_mem_mapped) return -1;
     uint64_t n; if (fread(&n, 8, 1, f) != 1) return -1;
     int ok = 0; uint64_t bad = 0;
     for (uint64_t k = 0; k < n; k++) {
         uint64_t rec[2]; if (fread(rec, 8, 2, f) != 2) return -1;
         const uint64_t a = rec[1];
         const int in = ws >= sizeof(tex_t) && a >= wb && a - wb <= ws - sizeof(tex_t);   // 对象整个在游戏窗口里
-        const int same = in && ((const tex_t *)(uintptr_t)a)->serial == rec[0];
+        const int mapped = in && s2a_mem_mapped(a, sizeof(tex_t));   // 窗口里也有没映射 / 不可访问的页：先查再读
+        const int same = mapped && ((const tex_t *)(uintptr_t)a)->serial == rec[0];
         if (!same) {
-            if (++bad <= 8) { char b[200]; snprintf(b, sizeof b, "【红】即时存档贴图地址表：序号 %llu 地址 %#llx %s，不登记", (unsigned long long)rec[0], (unsigned long long)a, in ? "那里的对象序号对不上" : "不在游戏窗口里");
+            if (++bad <= 8) { char b[200]; snprintf(b, sizeof b, "【红】即时存档贴图地址表：序号 %llu 地址 %#llx %s，不登记", (unsigned long long)rec[0], (unsigned long long)a,
+                                                    !in ? "不在游戏窗口里" : !mapped ? "那里的内存没映射" : "那里的对象序号对不上");
                               nvn_plat_log(NVN_PLAT_LOG_RED, "snap", b); }
             continue;
         }

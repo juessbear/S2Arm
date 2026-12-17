@@ -4812,18 +4812,25 @@ static int rf_hm_save(FILE *f, const nvn_hmap *m) {
     for (uint32_t i = 0; i < m->cap; i++) if (nvn_hm_val_at(m, i)) e |= rf_w(f, nvn_hm_key_at_c(m, i), 8);
     return e;
 }
-// 帧录：内容以 GPU 为准的贴图存储各给一个贴图对象（锁里收集、锁外回调：回调会读回贴图，读回自己拿 g_rmu）。返回个数
+#ifdef S2A_TEST_TREG_SCRUB
+int g_rp_test_gpu_each_oom;   // 单测：rp_res_gpu_tex_each 的清单分配当失败
+#endif
+// 帧录 / 即时存档：内容以 GPU 为准的贴图存储各给一个贴图对象（锁里收集、锁外回调：回调会读回贴图，读回自己拿 g_rmu）。返回个数；清单分配不了回 -1（不当「没有」）
 int rp_res_gpu_tex_each(void (*cb)(void *ctx, const tex_t *t), void *ctx) {
     pthread_mutex_lock(&g_rmu);
     tex_t *ts = calloc(g_by_serial.cap ? g_by_serial.cap : 1, sizeof *ts); const struct rp_tex **xs = calloc(g_by_serial.cap ? g_by_serial.cap : 1, sizeof *xs); uint32_t n = 0;
-    for (uint32_t i = 0; ts && xs && i < g_by_serial.cap; i++) {
+#ifdef S2A_TEST_TREG_SCRUB
+    if (g_rp_test_gpu_each_oom) { free(ts); ts = NULL; }
+#endif
+    if (!ts || !xs) { pthread_mutex_unlock(&g_rmu); free(ts); free(xs); return -1; }
+    for (uint32_t i = 0; i < g_by_serial.cap; i++) {
         const struct rp_tex *x = nvn_hm_val_at(&g_by_serial, i);
         if (!x || !x->gpu_written || !x->has_src) continue;
         int dup = 0; for (uint32_t k = 0; k < n && !dup; k++) dup = xs[k] == x;
         if (!dup) { xs[n] = x; ts[n] = x->src; n++; }   // 锁里拷一份：锁外回调时存储可能被释放
     }
     pthread_mutex_unlock(&g_rmu);
-    for (uint32_t k = 0; ts && k < n; k++) cb(ctx, &ts[k]);
+    for (uint32_t k = 0; k < n; k++) cb(ctx, &ts[k]);
     free(ts); free(xs);
     return (int)n;
 }

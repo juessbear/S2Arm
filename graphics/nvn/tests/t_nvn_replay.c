@@ -35,7 +35,10 @@ static int g_fail, g_checks;
 #define CHECK(c) do { g_checks++; if (!(c)) { g_fail++; printf("【红】 %s:%d  %s\n", __FILE__, __LINE__, #c); fflush(stdout); } } while (0)
 
 // ---------- 平台替身 ----------
-static int g_red_lines; static char g_last_red[200];
+static int g_red_lines; static char g_last_red[600];
+static char g_snap_info[400];   // 即时存档的普通行（cls "snap"、非红）最近一行
+static char g_prev_red[600]; static int g_red_play;   // 倒数第二条红行；含「帧回放」的红行数（即时存档恢复不该出这个前缀）
+static int g_red_unread, g_red_unread_frec;   // 「只在 GPU 上的贴图读不回：序号」逐张红行数；其中以「【红】帧录：」开头的
 static int g_pf_red; static char g_pf_last[640];   // 图形管线失败分类的红行（rp_pfail_note）
 static int g_arena_truncated_lines;
 static int g_arena_detail_lines; static char g_arena_detail[256]; static char g_arena697_lines[32][256];
@@ -47,7 +50,7 @@ static int g_dl_unread, g_dl_lines;   // 逐笔日志（cls "draw"）：含「�
 static int g_mm_lines; static char g_mm_last[200];   // #1810：「贴图类型不符」行数与最近一行
 static char g_spill_line[300]; static const char *g_cs_note_stub;   // spill 派发日志行（回放层，cls "replay"）/ 后端给的「没走出库」原因替身
 const char *nvk_shader_cs_lib_note(const uint8_t key[8]) { (void)key; return g_cs_note_stub; }   // 弱符号的真实现在 nvk_shader.c；这里给回放核心用例一个可控替身
-void nvn_plat_log(int level, const char *cls, const char *text) { if (cls && text && !strcmp(cls, "replay") && strstr(text, "spill 派发")) snprintf(g_spill_line, sizeof g_spill_line, "%s", text); if (cls && text && !strcmp(cls, "tex") && strstr(text, "贴图类型不符")) { g_mm_lines++; snprintf(g_mm_last, sizeof g_mm_last, "%s", text); } if (cls && text && !strcmp(cls, "draw")) { if (strstr(text, "读不到")) g_dl_unread++; if (strstr(text, " 存")) g_dl_lines++; } if (cls && !strcmp(cls, "tex-reupload-summary")) { snprintf(g_tdiag_summary, sizeof g_tdiag_summary, "%s", text); g_tdiag_summaries++; return; } if (cls && !strcmp(cls, "tex-reupload")) { if (g_tdiag_n < 32) snprintf(g_tdiag_lines[g_tdiag_n], 320, "%s", text); g_tdiag_n++; return; } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "类型 3 句柄的采样器号")) { g_csd_lines++; snprintf(g_csd_line, sizeof g_csd_line, "%s", text); } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "常量缓冲句柄指向没登记的贴图号")) { g_ubo_zero_lines++; snprintf(g_ubo_zero_line, sizeof g_ubo_zero_line, "%s", text); } if (cls && !strcmp(cls, "poolstats")) { if (g_ps_n < 8) snprintf(g_ps_lines[g_ps_n], 320, "%s", text); g_ps_n++; return; } if(level == NVN_PLAT_LOG_RED && strstr(text,"后续不同原因详情省略（最多8）"))g_arena_truncated_lines++; if (level == NVN_PLAT_LOG_RED && strstr(text,"arena_alloc_failed rc=")) { if(g_arena_detail_lines<32)snprintf(g_arena697_lines[g_arena_detail_lines],256,"%s",text); g_arena_detail_lines++; snprintf(g_arena_detail,sizeof g_arena_detail,"%s",text); } if (level == NVN_PLAT_LOG_RED && text && strstr(text, "图形管线建失败")) { g_pf_red++; snprintf(g_pf_last, sizeof g_pf_last, "%s", text); } if (level == NVN_PLAT_LOG_RED) { g_red_lines++; snprintf(g_last_red, sizeof g_last_red, "%s", text); } }
+void nvn_plat_log(int level, const char *cls, const char *text) { if (cls && text && !strcmp(cls, "replay") && strstr(text, "spill 派发")) snprintf(g_spill_line, sizeof g_spill_line, "%s", text); if (cls && text && !strcmp(cls, "tex") && strstr(text, "贴图类型不符")) { g_mm_lines++; snprintf(g_mm_last, sizeof g_mm_last, "%s", text); } if (cls && text && !strcmp(cls, "draw")) { if (strstr(text, "读不到")) g_dl_unread++; if (strstr(text, " 存")) g_dl_lines++; } if (cls && !strcmp(cls, "tex-reupload-summary")) { snprintf(g_tdiag_summary, sizeof g_tdiag_summary, "%s", text); g_tdiag_summaries++; return; } if (cls && !strcmp(cls, "tex-reupload")) { if (g_tdiag_n < 32) snprintf(g_tdiag_lines[g_tdiag_n], 320, "%s", text); g_tdiag_n++; return; } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "类型 3 句柄的采样器号")) { g_csd_lines++; snprintf(g_csd_line, sizeof g_csd_line, "%s", text); } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "常量缓冲句柄指向没登记的贴图号")) { g_ubo_zero_lines++; snprintf(g_ubo_zero_line, sizeof g_ubo_zero_line, "%s", text); } if (cls && !strcmp(cls, "poolstats")) { if (g_ps_n < 8) snprintf(g_ps_lines[g_ps_n], 320, "%s", text); g_ps_n++; return; } if(level == NVN_PLAT_LOG_RED && strstr(text,"后续不同原因详情省略（最多8）"))g_arena_truncated_lines++; if (level == NVN_PLAT_LOG_RED && strstr(text,"arena_alloc_failed rc=")) { if(g_arena_detail_lines<32)snprintf(g_arena697_lines[g_arena_detail_lines],256,"%s",text); g_arena_detail_lines++; snprintf(g_arena_detail,sizeof g_arena_detail,"%s",text); } if (level == NVN_PLAT_LOG_RED && text && strstr(text, "图形管线建失败")) { g_pf_red++; snprintf(g_pf_last, sizeof g_pf_last, "%s", text); } if (cls && text && !strcmp(cls, "snap") && level != NVN_PLAT_LOG_RED) snprintf(g_snap_info, sizeof g_snap_info, "%s", text); if (level == NVN_PLAT_LOG_RED) { g_red_lines++; g_red_play += text && strstr(text, "帧回放") != NULL; if (text && strstr(text, "只在 GPU 上的贴图读不回：序号")) { g_red_unread++; g_red_unread_frec += !strncmp(text, "【红】帧录：", strlen("【红】帧录：")); } memcpy(g_prev_red, g_last_red, sizeof g_prev_red); snprintf(g_last_red, sizeof g_last_red, "%s", text); } }
 static int g_flag_finish_lag;   // 用例设：开关 nvk_finish_lag 的值
 static int g_flag_spill = 1;    // 用例设：开关 nvk_spill（缺省同产品：开）
 static int g_flag_sync_lag;     // 用例设：开关 nvk_sync_lag 的值（产品缺省：鸿蒙 6、其他平台 1；用例固定 0，测的是「真等」这条契约）
@@ -175,7 +178,8 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_compute_warm")) return g_flag_compute_warm < 0 ? dflt : g_flag_compute_warm;
     return dflt;
 }
-const char *nvn_plat_dir(int which) { (void)which; return NULL; }
+static const char *g_plat_cache;   // 缓存目录（帧录触发用例在子进程里设）；缺省没有
+const char *nvn_plat_dir(int which) { (void)which; return g_plat_cache; }
 static int g_safepoints; void nvn_plat_safepoint(void) { g_safepoints++; }   // 平台安全点：数回放循环过了几次
 
 // ---------- 前端替身 ----------
@@ -2940,6 +2944,50 @@ static void t_snap_texaddr(void) {   // 贴图序号 → 对象地址：存、�
     { FILE *g = tmpfile(); CHECK(g != NULL); if (g) { const uint64_t n = 2; fwrite(&n, 8, 1, g); rewind(g); CHECK(rp_snap_texaddr_load(g, wb, ws) == -1); fclose(g); } }   // 读不全
     fclose(f);
 }
+// 游戏映射表替身（runtime/src/svc_mem.c s2a_mem_mapped）：msync 对没映射的页回 ENOMEM
+#include <sys/wait.h>
+#include <unistd.h>
+int s2a_mem_mapped(uint64_t addr, uint64_t size) {
+    const uint64_t pg = (uint64_t)getpagesize(), a = addr & ~(pg - 1);
+    return msync((void *)(uintptr_t)a, (size_t)(addr + size - a), MS_ASYNC) == 0;
+}
+// snap-texaddr-stale：游戏没 Finalize 就把放贴图对象的内存还掉（页已 munmap）/ 那块已换成别的对象（序号变了）。
+//   期望：存只写活着的那条、两条死的从表里删、普通行计数 活 1 / 表 3 / 没映射 1 / 换了 1；载回碰到没映射的地址不去读它（打红、不登记）。
+//   在子进程里跑：去掉映射检查时读没映射的页是段错误，子进程死掉、这边判红，整套单测照样跑完
+static void t_snap_texaddr_stale(void) {
+    fflush(stdout);
+    const int fail0 = g_fail; const pid_t pid = fork(); CHECK(pid >= 0); if (pid < 0) return;
+    if (pid == 0) {
+        const long pg = getpagesize(); uint8_t *q = mmap(NULL, (size_t)pg * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); CHECK(q != MAP_FAILED);
+        static tex_t moved; memset(&moved, 0, sizeof moved);
+        tex_t *live = (tex_t *)q, *dead = (tex_t *)(q + pg); memset(live, 0, sizeof *live); memset(dead, 0, sizeof *dead);
+        live->serial = 35; dead->serial = 31; moved.serial = 33;
+        nvn_be_tex_init(live); nvn_be_tex_init(dead); nvn_be_tex_init(&moved);
+        CHECK(rp_tex_live_n() == 3);
+        moved.serial = 34;   // 那块内存已是别的对象
+        CHECK(munmap(q + pg, (size_t)pg) == 0);   // 放 dead 的那页还掉了
+        FILE *f = tmpfile(); CHECK(f != NULL);
+        const int red0 = g_red_lines; g_snap_info[0] = 0;
+        CHECK(rp_snap_texaddr_save(f) == 0);
+        printf("snap-texaddr-stale：%s\n", g_snap_info);
+        uint64_t n = 0, rec[2] = {0, 0}; rewind(f);
+        CHECK(fread(&n, 8, 1, f) == 1 && n == 1 && fread(rec, 8, 2, f) == 2 && rec[0] == 35 && rec[1] == (uint64_t)(uintptr_t)live && fgetc(f) == EOF);
+        CHECK(rp_tex_live_n() == 1 && rp_tex_live_addr(35) == live && rp_tex_live_addr(31) == NULL && rp_tex_live_addr(33) == NULL);
+        CHECK(g_red_lines == red0 && strstr(g_snap_info, "活着的贴图对象 1 个") && strstr(g_snap_info, "表里 3 项") && strstr(g_snap_info, "已不在映射里 1 个") && strstr(g_snap_info, "已换成别的对象 1 个"));
+        // 载回：手写一份 {35, live}、{31, dead}，窗口罩住两页：只登记 live；dead 的地址在窗口里但没映射，打红、不读
+        nvn_be_tex_release(live);
+        rewind(f); { const uint64_t m = 2, r[4] = {35, (uint64_t)(uintptr_t)live, 31, (uint64_t)(uintptr_t)dead}; CHECK(fwrite(&m, 8, 1, f) == 1 && fwrite(r, 8, 4, f) == 4); }
+        rewind(f); const int red1 = g_red_lines;
+        CHECK(rp_snap_texaddr_load(f, (uint64_t)(uintptr_t)q, (uint64_t)pg * 2) == 1 && g_red_lines == red1 + 1 && strstr(g_last_red, "没映射"));
+        printf("snap-texaddr-stale：载回 %s\n", g_last_red);
+        CHECK(rp_tex_live_addr(35) == live && rp_tex_live_addr(31) == NULL);
+        nvn_be_tex_release(live); fclose(f);
+        fflush(stdout); _exit(g_fail != fail0);
+    }
+    int st = 0; CHECK(waitpid(pid, &st, 0) == pid);
+    if (!WIFEXITED(st)) printf("snap-texaddr-stale：子进程被信号 %d 打死\n", WIFSIGNALED(st) ? WTERMSIG(st) : -1);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
 // 即时存档存档（rp_snap.inc rp_snap_save）：前端几样的替身（回放核单测不链 hle_nvn.c / 源存储 / runtime，这里按签名给，记下内容好核对）
 #include <dirent.h>
 #include <sys/stat.h>
@@ -3062,6 +3110,17 @@ static void t_snap_save(void) {
         nvn_be_read_texels(&lin, 0, 0, &r1, q, 4, 4);
         CHECK(un_cnt("read_texels") == un0 + 1);
         snap_rmdir(d); nvn_be_tex_release(&lin); nvn_be_alias_drop_pool(&g_tp); nvn_be_pool_del(g_tmem); }
+#ifdef S2A_TEST_TREG_SCRUB   // 钩子只在这个开关下编进 rp_res.c
+    // snap-save-gpu-oom：只在 GPU 上的贴图清单分配失败（rp_res.c 单测钩子 g_rp_test_gpu_each_oom）：不能当「没有 GPU 贴图」存下空的 gfx_gpu.bin，打红、存档回 -1
+    {   extern int g_rp_test_gpu_each_oom;
+        res_fresh(); nvn_unimpl_reset(); g_auto_done = 1; nvn_be_pool_add(g_tmem, sizeof g_tmem);
+        tex_t a = mk_tex(9705, 0, NVN_FORMAT_RGBA8, 8, 4, 1, 0); rt_gpu_tex(&a);
+        snap_dir(d); const int red0 = g_red_lines; g_rp_test_gpu_each_oom = 1;
+        const int rc = rp_snap_save(d); g_rp_test_gpu_each_oom = 0;
+        printf("snap-save-gpu-oom：rc=%d 红行 +%d（%s）\n", rc, g_red_lines - red0, g_last_red);
+        CHECK(rc == -1 && g_red_lines == red0 + 2 && strstr(g_last_red, "gfx_gpu.bin"));
+        snap_rmdir(d); nvn_be_tex_release(&a); nvn_be_alias_drop_pool(&g_tp); nvn_be_pool_del(g_tmem); }
+#endif
     // snap-save-drain-timeout：交一段、替身不完成：排空到 5 秒时限打红、存档回 -1，没有 gfx_gpu.bin（一份 gfx_ 都不写）
     {   res_fresh(); g_auto_done = 0;
         nvn_be_sub_begin(); nvn_be_sub_commit();
@@ -3070,6 +3129,55 @@ static void t_snap_save(void) {
         printf("snap-save-drain-timeout：%s；gfx_ 文件 %d 份\n", g_last_red, snap_gfx_files(d));
         CHECK(!snap_has(d, "gfx_gpu.bin") && snap_gfx_files(d) == 0);
         fake_complete(NVN_GPU_DONE_OK); snap_rmdir(d); }
+    g_buf_cpu_auto = cpu_auto; g_tb_fill = tb; g_auto_done = ad; rp_present_reset(); res_fresh();
+}
+// 读不回的 GPU 贴图逐张红行的上限：即时存档只逐张列前 8 张、其余只计数，再打一行「共 N 张读不回，另 M 张未逐条列出」；帧录不设上限、行文不变
+void nvn_frec_present(const tex_t *t, double period, const int crop[4]);   // rp_frec.inc
+static void unread_texs(tex_t *ms, int n) {   // n 张多重采样的 GPU 贴图（读不回）
+    for (int i = 0; i < n; i++) { ms[i] = mk_tex(9730 + (uint64_t)i, 0x10000 * (i + 1), NVN_FORMAT_RGBA8, 8, 4, 1, 0); ms[i].d.target = NVN_TEXTURE_TARGET_2D_MULTISAMPLE; ms[i].d.samples = 4; nvn_tex_layout(&ms[i].d, &ms[i].L); rt_gpu_tex(&ms[i]); }
+}
+static void t_snap_unread_cap(void) {
+    const int cpu_auto = g_buf_cpu_auto, tb = g_tb_fill, ad = g_auto_done;
+    char d[32]; static uint8_t px[4096]; tex_t t0; uint64_t n0 = 0; tex_t ms[9];
+    // snap-save-unread-cap：1 张读得回 + 9 张读不回：逐张红行正好 8 行（即时存档的行文，不是「帧录」），另一行「共 9 张读不回，另 1 张未逐条列出」，读数行说前 8 张见上面
+    {   res_fresh(); nvn_unimpl_reset(); g_buf_cpu_auto = 1; g_auto_done = 1; g_tb_fill = 1; g_tb_xor = 0; nvn_be_pool_add(g_tmem, sizeof g_tmem);
+        tex_t a = mk_tex(9729, 0, NVN_FORMAT_RGBA8, 8, 4, 1, 0); rt_gpu_tex(&a); unread_texs(ms, 9);
+        snap_dir(d); const int u0 = g_red_unread, uf0 = g_red_unread_frec;
+        CHECK(rp_snap_save(d) == 0);
+        printf("snap-save-unread-cap：逐张红行 %d（帧录前缀 %d）；%s；%s\n", g_red_unread - u0, g_red_unread_frec - uf0, g_prev_red, g_last_red);
+        CHECK(g_red_unread == u0 + 8 && g_red_unread_frec == uf0);
+        CHECK(strstr(g_prev_red, "【红】即时存档") && strstr(g_prev_red, "共 9 张读不回，另 1 张未逐条列出"));
+        CHECK(strstr(g_last_red, "读不回 9 份") && strstr(g_last_red, "前 8 张"));
+        CHECK(snap_gpu_records(d, &t0, px, sizeof px, &n0) == 1 && t0.serial == 9729 && snap_px_gpu(px, 32, 4));
+        snap_rmdir(d); nvn_be_tex_release(&a); for (int i = 0; i < 9; i++) nvn_be_tex_release(&ms[i]); nvn_be_alias_drop_pool(&g_tp); nvn_be_pool_del(g_tmem); }
+    // snap-save-unread-8：正好 8 张读不回：逐张 8 行，不打「未逐条列出」那一行（读数行是最后一条红行，前一条是第 8 张的逐张行）
+    {   res_fresh(); nvn_unimpl_reset(); g_buf_cpu_auto = 1; g_auto_done = 1; g_tb_fill = 1; nvn_be_pool_add(g_tmem, sizeof g_tmem);
+        unread_texs(ms, 8);
+        snap_dir(d); const int u0 = g_red_unread;
+        CHECK(rp_snap_save(d) == 0 && g_red_unread == u0 + 8 && strstr(g_prev_red, "只在 GPU 上的贴图读不回：序号") && strstr(g_last_red, "读不回 8 份"));
+        snap_rmdir(d); for (int i = 0; i < 8; i++) nvn_be_tex_release(&ms[i]); nvn_be_alias_drop_pool(&g_tp); nvn_be_pool_del(g_tmem); }
+    // frec-unread-nocap：帧录（缓存目录里放 frec-trigger，出图触发）同样 1 + 9 张：9 行逐张红行全以「【红】帧录：」开头；pending-gputex.bin 是魔数 + 读得回那 1 条
+    //   （tex_t 与录入的对象逐字节相同、级 0 层 0、128 字节、内容按 gpu_byte）。在子进程里跑：触发后帧录停在「录这一帧」的相位，不带回后面的用例
+    {   fflush(stdout); const int fail0 = g_fail; const pid_t pid = fork(); CHECK(pid >= 0);
+        if (pid == 0) {
+            res_fresh(); nvn_unimpl_reset(); g_buf_cpu_auto = 1; g_auto_done = 1; g_tb_fill = 1; g_tb_xor = 0; nvn_be_pool_add(g_tmem, sizeof g_tmem);
+            tex_t a = mk_tex(9729, 0, NVN_FORMAT_RGBA8, 8, 4, 1, 0); rt_gpu_tex(&a); unread_texs(ms, 9);
+            snap_dir(d); g_plat_cache = d; char p[300]; snprintf(p, sizeof p, "%s/frec-trigger", d); FILE *tf = fopen(p, "w"); CHECK(tf != NULL); if (tf) fclose(tf);
+            const int u0 = g_red_unread, uf0 = g_red_unread_frec;
+            for (int i = 0; i < 30 && access(p, F_OK) == 0; i++) nvn_frec_present(&a, 0, NULL);
+            CHECK(access(p, F_OK) != 0);   // 触发过了
+            printf("frec-unread-nocap：逐张红行 %d（帧录前缀 %d）\n", g_red_unread - u0, g_red_unread_frec - uf0);
+            CHECK(g_red_unread == u0 + 9 && g_red_unread_frec == uf0 + 9);
+            snprintf(p, sizeof p, "%s/frec/pending-gputex.bin", d); FILE *f = fopen(p, "rb"); CHECK(f != NULL);
+            uint32_t mg = 0, lv = 9, ly = 9; uint64_t n = 0; tex_t t; int same = 0;
+            if (f) { same = fread(&mg, 4, 1, f) == 1 && mg == 0x31435246u && fread(&t, sizeof t, 1, f) == 1 && fread(&lv, 4, 1, f) == 1 && fread(&ly, 4, 1, f) == 1 && fread(&n, 8, 1, f) == 1 &&
+                                n == 128 && fread(px, 1, 128, f) == 128 && fgetc(f) == EOF && !memcmp(&t, &a, sizeof t) && lv == 0 && ly == 0 && snap_px_gpu(px, 32, 4); fclose(f); }
+            printf("frec-unread-nocap：pending-gputex.bin %s\n", same ? "魔数 + 1 条，逐字节同期望" : "不对");
+            CHECK(same);
+            snprintf(p, sizeof p, "%s/frec", d); snap_rmdir(p); snap_rmdir(d);
+            fflush(stdout); _exit(g_fail != fail0);
+        }
+        int st = 0; CHECK(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0); }
     g_buf_cpu_auto = cpu_auto; g_tb_fill = tb; g_auto_done = ad; rp_present_reset(); res_fresh();
 }
 // 即时存档恢复（rp_snap.inc rp_snap_restore）：前端几样的替身记下调用次数与参数
@@ -3138,14 +3246,21 @@ static void t_snap_restore(void) {
         CHECK(np0 == 1 && rp_pool_count() == 1 && rp_tex_pre_live_and_pool(9711, (uint64_t)(uintptr_t)g_tmem, 128) == 1);   // 池表一项、地址照旧
         CHECK(!memcmp(&rp_S, &g_snap_S0, sizeof rp_S) && !memcmp(&rp_R, &g_snap_R0, sizeof rp_R));
         CHECK(nvn_be_tex_gpu_owned(9711) == 1);
-        // 栅栏：第 1 步后回拨到 fz，第 7 步这一张贴图交两段（载回一段、载回核对读回一段），各加 64；存档前的值都算完成。票号回拨到存档时
-        CHECK(nvn_be_last_fence() == fz + 2 * 64 && rp_fence_done(fz) && rp_present_ticket_now() == 654 && rp_tex_live_addr(9711) == &g_snap_obj && g_sig_bad == 0);
+        // 栅栏：第 1 步后回拨到 fz、马上交一段空段，第 7 步这一张贴图交两段（载回一段、载回核对读回一段），各加 64；存档前的值都算完成。票号回拨到存档时
+        CHECK(nvn_be_last_fence() == fz + 3 * 64 && rp_fence_done(fz) && rp_present_ticket_now() == 654 && rp_tex_live_addr(9711) == &g_snap_obj && g_sig_bad == 0);
         // 读回 = 存前 GPU 上的内容（恢复后直接读，读回先等 nvn_be_last_fence()）
         { uint8_t px[128]; memset(px, 0, sizeof px); NVNcopyRegion r = {0, 0, 0, 8, 4, 1}; nvn_be_read_texels(&g_snap_obj, 0, 0, &r, px, 32, 128); CHECK(snap_px_gpu(px, 32, 4)); }
         CHECK(g_hle_restores == 1 && g_pk_loads == 1 && g_floor_calls == 1 && g_floor_v == 4243 && g_arena_sets == 1 && g_arena_set_v[0] == 0x5000 && g_arena_set_v[1] == 0x600);
         CHECK(g_ft_restores == 1 && g_ft_got == &g_snap_obj && g_gva_restores == 1 && g_snap_dirty_adds == 1 && g_nkept == 2);
         CHECK(!memcmp(shadow_blk(), sh0, SHADOW_N));   // 影子块按原址放回、内容是存档时的
+        printf("snap-roundtrip：%s\n", g_snap_info);
+        CHECK(strstr(g_snap_info, "即时存档恢复：") && strstr(g_snap_info, "核了 1、不同 0、读不回 0"));   // 第 7 步载回核对的计数进汇总行（一张一级一层 = 1 条）
         snap_rmdir(d); }
+    // snap-restore-gpu-corrupt：gfx_gpu.bin 第一条记的字节数多 1（内容读不全）：打红回 -1；第 7 步的红行用即时存档恢复的前缀，不出「帧回放」
+    {   snap_rt_save(d, sh0, 0); const uint64_t n1 = 129; CHECK(snap_patch(d, "gfx_gpu.bin", 4 + (long)sizeof(tex_t) + 8, &n1, 8) == 0); snap_rt_clear();
+        const int red0 = g_red_lines, rp0 = g_red_play;
+        CHECK(rp_snap_restore(d) == -1 && g_red_lines == red0 + 2 && g_red_play == rp0 && !strncmp(g_prev_red, "即时存档恢复：【红】", strlen("即时存档恢复：【红】")) && strstr(g_last_red, "恢复第 7 步"));
+        printf("snap-restore-gpu-corrupt：%s / %s\n", g_prev_red, g_last_red); snap_rmdir(d); }
     // snap-restore-reject-magic：gfx_live.bin 魔数换成苹果的：打红回 -1，前端一样没动
     {   snap_rt_save(d, sh0, 0); const uint32_t apple = 0x31534E4Eu; CHECK(snap_patch(d, "gfx_live.bin", 0, &apple, 4) == 0); snap_rt_clear(); const int red0 = g_red_lines;
         CHECK(rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "【红】") && g_hle_restores == 0 && g_floor_calls == 0);
@@ -3164,15 +3279,28 @@ static void t_snap_restore(void) {
     {   snap_rt_save(d, sh0, 0); char q[300]; snprintf(q, sizeof q, "%s/gfx_gpu.bin", d); CHECK(unlink(q) == 0); snap_rt_clear(); const int red0 = g_red_lines;
         CHECK(rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "gfx_gpu.bin"));
         printf("snap-restore-missing：%s\n", g_last_red); snap_rmdir(d); }
-    // snap-restore-small-fence：存档那一局只交过 1 段（fz = 64），第 7 步交 2 段（128）。期望：恢复后游戏的第一次提交 signal 仍严格大于后端收过的所有值
-    //   （fz + 2 * 64 之后再 + 64 = 256），读回直接拿到存前内容，替身后端没收到不递增的 signal
+    // snap-restore-small-fence：存档那一局只交过 1 段（fz = 64），回拨后空段 1 段、第 7 步交 2 段（192）。期望：恢复后游戏的第一次提交 signal 仍严格大于后端收过的所有值
+    //   （fz + 3 * 64 之后再 + 64 = 320），读回直接拿到存前内容，替身后端没收到不递增的 signal
     {   const uint64_t fz = snap_rt_save(d, sh0, 64); snap_rt_clear(); const int red0 = g_red_lines;
         CHECK(fz == 64 && rp_snap_restore(d) == 0 && g_red_lines == red0);
         nvn_be_sub_begin(); const uint64_t f1 = nvn_be_sub_commit();
         { uint8_t px[128]; memset(px, 0, sizeof px); NVNcopyRegion r = {0, 0, 0, 8, 4, 1}; nvn_be_read_texels(&g_snap_obj, 0, 0, &r, px, 32, 128); CHECK(snap_px_gpu(px, 32, 4)); }
         printf("snap-restore-small-fence：fz %llu，恢复后首次提交 %llu，不递增 signal %d 次，红行 +%d\n", (unsigned long long)fz, (unsigned long long)f1, g_sig_bad, g_red_lines - red0);
-        CHECK(f1 == 256 && g_sig_bad == 0 && g_red_lines == red0);
+        CHECK(f1 == 320 && g_sig_bad == 0 && g_red_lines == red0);
         snap_rmdir(d); }
+    // snap-restore-empty-gpu：gfx_gpu.bin 只有魔数（存档时没有只在 GPU 上的贴图），第 7 步一段不交。期望：恢复完、游戏还没提交，后端已收到不小于 nvn_be_last_fence() 的 signal，
+    //   等这个值（游戏等存档前的栅栏、读回先等 nvn_be_last_fence()）等得到；提交锁拿了就放
+    {   const uint64_t fz = snap_rt_save(d, sh0, 0); char q[300]; snprintf(q, sizeof q, "%s/gfx_gpu.bin", d); CHECK(truncate(q, 4) == 0); snap_rt_clear();
+        const int red0 = g_red_lines, lk0 = g_rt_locks - g_rt_unlocks;
+        CHECK(rp_snap_restore(d) == 0 && g_red_lines == red0 && g_rt_locks - g_rt_unlocks == lk0);
+        const uint64_t lf = nvn_be_last_fence(); const int wok = nvn_gpu_fence_wait(lf, 0, NULL).code == NVN_GPU_OK;
+        printf("snap-restore-empty-gpu：fz %llu，恢复后 nvn_be_last_fence %llu，后端收到 %llu，等它%s\n", (unsigned long long)fz, (unsigned long long)lf, (unsigned long long)g_sig_hi, wok ? "等得到" : "等不到");
+        CHECK(lf >= fz && g_sig_hi >= lf && wok && rp_fence_done(lf) && g_sig_bad == 0);
+        snap_rmdir(d); }
+    // snap-restore-side-fail：回拨后那一段空段开不出来（替身 cmd_begin 失败）：打红回 -1，前端没动
+    {   snap_rt_save(d, sh0, 0); snap_rt_clear(); g_begin_fail_at = 1; const int red0 = g_red_lines;
+        CHECK(rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "交不出空段") && g_hle_restores == 0 && g_rt_locks == g_rt_unlocks);
+        printf("snap-restore-side-fail：%s\n", g_last_red); g_begin_fail_at = 0; snap_rmdir(d); }
     // snap-restore-fence-ahead：恢复入口前本进程回放核已交过段（栅栏超过存档栅栏）：前提不成立，打红回 -1，前端没动
     {   snap_rt_save(d, sh0, 64); snap_rt_clear(); nvn_be_sub_begin(); nvn_be_sub_commit(); nvn_be_sub_begin(); nvn_be_sub_commit(); const int red0 = g_red_lines;
         CHECK(nvn_be_last_fence() == 128 && rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "回拨会让后端时间线倒退") && g_hle_restores == 0 && g_sig_bad == 0);
@@ -15408,7 +15536,7 @@ int main(int argc, char **argv) {
         t_pass_superset();
         return g_fail != 0;
     }
-    CHECK(rp_tex_live_n() == 0); t_snap_texaddr();   // 放在最前：表里只有这条用例登记的两项（别的用例登记过的贴图对象地址不在它的窗口里，会多出红行）
+    CHECK(rp_tex_live_n() == 0); t_snap_texaddr(); t_snap_texaddr_stale();   // 放在最前：表里只有这条用例登记的两项（别的用例登记过的贴图对象地址不在它的窗口里，会多出红行）
     t_invalidated_attachment_pin();
     t_registered_view_pin();
     t_registered_view_freed_with_storage();
@@ -15445,7 +15573,7 @@ int main(int argc, char **argv) {
     t_gpu_tex_reregister();
     t_tex_gpu_land();
     t_tex_gpu_land_eager();
-    t_snap_drain(); t_snap_seq(); t_snap_ticket(); t_snap_save(); t_snap_restore(); t_snap_grab();
+    t_snap_drain(); t_snap_seq(); t_snap_ticket(); t_snap_save(); t_snap_unread_cap(); t_snap_restore(); t_snap_grab();
     t_tex_gpu_land_fast();
     t_linear_wb_land(); t_linear_wb_retry(); t_linear_rt_upload(); t_linear_cpu_no_access_upload(); t_linear_rt_video_pool_upload();
     t_tex_gpu_land_pool_wake();

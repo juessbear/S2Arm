@@ -168,7 +168,7 @@ static int frec_ppm(const char *path, const uint8_t *px, uint32_t w, uint32_t h,
     if (fclose(o)) e = 1;
     return e ? -1 : 0;
 }
-struct frec_gt { FILE *f; int e; uint32_t n, bad; uint64_t bytes; };
+struct frec_gt { FILE *f; int e; uint32_t n, bad; uint64_t bytes; uint32_t cap; };   // cap：读不回的逐张红行最多几行；0 = 不限（帧录、帧末）。只有即时存档（rp_snap.inc rs_w_gpu）设，行文随之换成即时存档的
 // 帧末：本帧被 GPU 写过的存储，第 0 级各层（三维一条装整级各片）读回存 gpu_end.bin，带写序
 static void frec_gpuend_cb(void *ctx, const tex_t *t, uint32_t wev, uint64_t fw, uint64_t lw) {
     struct frec_gt *g = ctx; int bw = 1, bh = 1; const int bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
@@ -187,16 +187,19 @@ static void frec_gpuend_cb(void *ctx, const tex_t *t, uint32_t wev, uint64_t fw,
     }
     free(buf); g->n++;
 }
-static void frec_gputex_bad(const tex_t *t, const char *why) {   // 读不回的逐份打一行：格式 / 尺寸 / 目标 / 采样 / 原因（回放时它从空白开始，三遍对不上时先看它是不是本帧先读的）
-    char m[220]; snprintf(m, sizeof m, "【红】帧录：只在 GPU 上的贴图读不回：序号 %llu 格式 %#x %ux%ux%u 层 %u 级 %u 目标 %d 采样 %u 标志 %#x（%s）", (unsigned long long)t->serial, (unsigned)t->d.format,
-                          t->d.width, rp_tex_height(t), t->d.depth, t->L.layers, t->d.levels, t->d.target, t->d.samples, (unsigned)t->d.flags, why);
-    nvn_plat_log(NVN_PLAT_LOG_RED, "frec", m);
+// 读不回的逐份打一行：格式 / 尺寸 / 目标 / 采样 / 原因（回放时它从空白开始，三遍对不上时先看它是不是本帧先读的）。调用方已把 g->bad 加过这一份；
+//   g->cap 非 0（即时存档）只列前 cap 份、其余只计数（存完由调用方打总数行）。帧录的行沿用原来的 220 字节上限，行文逐字节不变
+static void frec_gputex_bad(const struct frec_gt *g, const tex_t *t, const char *why) {
+    if (g->cap && g->bad > g->cap) return;
+    char m[260]; snprintf(m, g->cap ? sizeof m : 220, "【红】%s只在 GPU 上的贴图读不回：序号 %llu 格式 %#x %ux%ux%u 层 %u 级 %u 目标 %d 采样 %u 标志 %#x（%s）", g->cap ? "即时存档：安卓图形层 " : "帧录：",
+                          (unsigned long long)t->serial, (unsigned)t->d.format, t->d.width, rp_tex_height(t), t->d.depth, t->L.layers, t->d.levels, t->d.target, t->d.samples, (unsigned)t->d.flags, why);
+    nvn_plat_log(NVN_PLAT_LOG_RED, g->cap ? "snap" : "frec", m);
 }
 static void frec_gputex_cb(void *ctx, const tex_t *t) {
     struct frec_gt *g = ctx; int bw = 1, bh = 1; const int bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     const int is3d = t->d.target == NVN_TEXTURE_TARGET_3D;
     const uint32_t levels = t->d.levels ? t->d.levels : 1, layers = is3d ? 1 : (t->L.layers ? t->L.layers : 1);
-    if (!bpb) { g->bad++; frec_gputex_bad(t, "格式块字节未知"); return; }
+    if (!bpb) { g->bad++; frec_gputex_bad(g, t, "格式块字节未知"); return; }
     for (uint32_t lv = 0; lv < levels; lv++) for (uint32_t ly = 0; ly < layers; ly++) {
         const uint32_t lw = t->d.width >> lv ? t->d.width >> lv : 1, lh = rp_tex_height(t) >> lv ? rp_tex_height(t) >> lv : 1, ld = is3d ? (t->d.depth >> lv ? t->d.depth >> lv : 1) : 1;
         const uint64_t row = (uint64_t)((lw + (uint32_t)bw - 1) / (uint32_t)bw) * (uint64_t)bpb, img = row * ((lh + (uint32_t)bh - 1) / (uint32_t)bh), n = img * ld;
@@ -204,7 +207,7 @@ static void frec_gputex_cb(void *ctx, const tex_t *t) {
         NVNcopyRegion r = {0, 0, 0, (int)lw, (int)lh, (int)ld};
         const uint64_t f0 = frec_rt_fail_count();
         nvn_be_read_texels(t, lv, ly, &r, buf, (size_t)row, (size_t)img);
-        if (frec_rt_fail_count() != f0) { free(buf); g->bad++; frec_gputex_bad(t, t->d.samples > 1 ? "多重采样" : "读回路径拒（稀疏 / 缓冲贴图 / 不支持读回的格式 / 目标）"); return; }   // 这份读不回：整份不存（回放时它照旧从空白开始，PLAY 读数里能看到这条）
+        if (frec_rt_fail_count() != f0) { free(buf); g->bad++; frec_gputex_bad(g, t, t->d.samples > 1 ? "多重采样" : "读回路径拒（稀疏 / 缓冲贴图 / 不支持读回的格式 / 目标）"); return; }   // 这份读不回：整份不存（回放时它照旧从空白开始，PLAY 读数里能看到这条）
         g->e |= frec_w(g->f, t, sizeof *t) | frec_w(g->f, &lv, 4) | frec_w(g->f, &ly, 4) | frec_w(g->f, &n, 8) | frec_w(g->f, buf, (size_t)n);
         g->bytes += n; free(buf);
     }
@@ -512,7 +515,7 @@ void nvn_frec_present(const tex_t *t, double period, const int crop[4]) {
       if (!gt.f || frec_w(gt.f, &mg, 4)) frec_fail("只在 GPU 上的贴图 打开 pending-gputex.bin");
       else { void rp_read_texels_lock_held(int held);
              rp_read_texels_lock_held(1); nvn_be_read_texels_linear_gpu(1);   // 线性、内容只在 GPU 上的也要读得回（诊断读回，游戏路径照旧拒）
-             rp_res_gpu_tex_each(frec_gputex_cb, &gt);
+             if (rp_res_gpu_tex_each(frec_gputex_cb, &gt) < 0) gt.e = -1;   // 清单分配不了：同写盘失败（下面读数行带「写盘失败」、【红】）
              nvn_be_read_texels_linear_gpu(0); rp_read_texels_lock_held(0);   // 这里由 nvn_frec_present 调、已持提交锁
              if (fclose(gt.f)) gt.e = -1;
              int rp_buf_gpu_unlanded(void); const int ul = rp_buf_gpu_unlanded();
@@ -550,9 +553,10 @@ int nvn_fmt_bpb(int format, int *bw, int *bh);
 int nvn_frec_play_maybe(void);
 
 static char g_play_dir[1200];
+static const char *g_play_who = "帧回放";   // play_red 与载回核对行的前缀；即时存档恢复（rp_snap.inc）调共用的载回函数时临时换成「即时存档恢复」、调完换回
 static int play_red(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static int play_red(const char *fmt, ...) {
-    char m[600]; va_list ap; va_start(ap, fmt); int o = snprintf(m, sizeof m, "帧回放：【红】"); vsnprintf(m + o, sizeof m - (size_t)o, fmt, ap); va_end(ap);
+    char m[600]; va_list ap; va_start(ap, fmt); int o = snprintf(m, sizeof m, "%s：【红】", g_play_who); vsnprintf(m + o, sizeof m - (size_t)o, fmt, ap); va_end(ap);
     nvn_plat_log(NVN_PLAT_LOG_RED, "frec", m);
     if (g_play_dir[0]) frec_file(g_play_dir, "PLAY_RED", m, strlen(m));
     return 1;
@@ -656,7 +660,7 @@ int rp_frec_gputex_load(FILE *gf, uint64_t wb, uint64_t ws, uint32_t *nt, uint32
             for (uint64_t i = 0; !fail && i < n; i++) if (chk[i] != buf[i]) { if (!nd++) first = i; }
             nchk++; nfail += (uint32_t)fail; nbad += (uint32_t)(!fail && nd);
             if ((fail || nd) && nfail + nbad <= 12) {
-                char m[400]; snprintf(m, sizeof m, "【红】帧回放：载回核对 序号 %llu 格式 %#x 目标 %d %ux%ux%u 级 %u 层 %u 标志 %#x：%s", (unsigned long long)t->serial, (unsigned)t->d.format, t->d.target,
+                char m[400]; snprintf(m, sizeof m, "【红】%s：载回核对 序号 %llu 格式 %#x 目标 %d %ux%ux%u 级 %u 层 %u 标志 %#x：%s", g_play_who, (unsigned long long)t->serial, (unsigned)t->d.format, t->d.target,
                                       lw, lh, ld, lv, ly, (unsigned)t->d.flags, fail ? "读不回" : "");
                 if (!fail) { const size_t o = strlen(m); snprintf(m + o, sizeof m - o, "%llu / %llu 字节不同，第一处偏移 %llu（录 %02x 读回 %02x）", (unsigned long long)nd, (unsigned long long)n,
                                                                   (unsigned long long)first, buf[first], chk[first]); }
@@ -667,7 +671,7 @@ int rp_frec_gputex_load(FILE *gf, uint64_t wb, uint64_t ws, uint32_t *nt, uint32
     }
     if (nvn_hle_submit_unlock) nvn_hle_submit_unlock();
     if (verify && !e) {
-        char m[300]; snprintf(m, sizeof m, "帧回放：载回核对 %u 条：逐字节对上 %u 条、不同 %u 条、读不回 %u 条", nchk, nchk - nbad - nfail, nbad, nfail);
+        char m[300]; snprintf(m, sizeof m, "%s：载回核对 %u 条：逐字节对上 %u 条、不同 %u 条、读不回 %u 条", g_play_who, nchk, nchk - nbad - nfail, nbad, nfail);
         play_log(m);
         vc[0] = nchk; vc[1] = nbad; vc[2] = nfail;
         if (nbad || nfail) play_red("载回核对：%u 条读回与录下的字节不同、%u 条读不回（逐条见上面的红行）", nbad, nfail);
