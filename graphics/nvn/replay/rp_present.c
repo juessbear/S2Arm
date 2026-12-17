@@ -812,7 +812,7 @@ void nvn_be_present_wait(uint64_t ticket) { (void)ticket; }   // 上屏在调用
 uint64_t rp_present_ticket_now(void) { pthread_mutex_lock(&g_pmu); const uint64_t t = g_ticket; pthread_mutex_unlock(&g_pmu); return t; }
 void rp_present_snap_set(uint64_t ticket) {
     pthread_mutex_lock(&g_pmu);
-    g_ticket = ticket; const double lost = -1;
+    g_ticket = ticket; double lost = -1;   // 不加 const：__atomic_store 取它的地址，clang 按 -Werror 拒收 const 指针（丢限定符）
     for (uint64_t k = 0; k < PT_RING && k < ticket; k++) __atomic_store(&g_shown[(ticket - k) % PT_RING], &lost, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_pmu);
 }
