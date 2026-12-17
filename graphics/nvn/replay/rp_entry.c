@@ -596,4 +596,8 @@ int nvn_be_fps_target(void) { return dm_fps_setting && dm_fps_setting() == 30 ? 
 // 弱链接[replay]：nvn_serial_now
 // 弱链接[replay]：s2a_snap_arena_get
 // 弱链接[replay]：nvn2_snap_gs_save
+// 弱链接[replay]：nvn_serial_floor
+// 弱链接[replay]：s2a_snap_arena_set
+// 弱链接[replay]：hle_snap_ft_restore
+// 弱链接[replay]：nvn2_snap_gs_restore
 #include "rp_snap.inc"   // 即时存档：复用帧录的写法（要在 rp_frec.inc 之后）

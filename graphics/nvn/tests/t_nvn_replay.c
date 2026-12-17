@@ -2950,11 +2950,15 @@ int rp_frec_sources_load(FILE *f, uint32_t *ok, uint32_t *nopin);   // rp_frec.i
 static int g_vpool_live;
 int nvn_vpool_live_count(void) { return g_vpool_live; }
 uint64_t nvn_serial_now(void) { return 4242; }
-void s2a_snap_arena_get(uint64_t *base, uint64_t *used, uint64_t *vused) { *base = 0x7100000000ull; *used = 0x5000; *vused = 0x600; }
+static uint64_t g_arena_base = 0x7100000000ull;   // 恢复用例改它：本进程命令记录区基址与快照不同
+void s2a_snap_arena_get(uint64_t *base, uint64_t *used, uint64_t *vused) { *base = g_arena_base; *used = 0x5000; *vused = 0x600; }
 int hle_snap_save(FILE *f) { return fwrite("HLS1", 1, 4, f) == 4 ? 0 : -1; }
 int s2a_hle_pk_save(FILE *f) { return fwrite("PKT", 1, 3, f) == 3 ? 3 : -1; }
-static uint8_t g_shadow_blk[48];
-int s2a_hle_cmdshadow_list(void (*cb)(void *ctx, const void *mem, size_t size), void *ctx) { cb(ctx, g_shadow_blk, sizeof g_shadow_blk); return 1; }
+// 命令影子块：放在单独映射的一页里（恢复按页 MAP_FIXED 放回，不能落在本进程的静态区上），这一页算「命令记录区」（s2a_cmd_arena_has）
+static uint8_t *g_shadow_pg; enum { SHADOW_OFF = 64, SHADOW_N = 48 };
+static uint8_t *shadow_blk(void) { if (!g_shadow_pg) { void *p = mmap(NULL, (size_t)getpagesize(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); CHECK(p != MAP_FAILED); g_shadow_pg = p; } return g_shadow_pg + SHADOW_OFF; }
+int s2a_hle_cmdshadow_list(void (*cb)(void *ctx, const void *mem, size_t size), void *ctx) { cb(ctx, shadow_blk(), SHADOW_N); return 1; }
+int s2a_cmd_arena_has(const void *p, uint64_t n) { const uint8_t *q = p; return g_shadow_pg && q >= g_shadow_pg && q + n <= g_shadow_pg + getpagesize(); }
 int nvn_gva_snapshot(uint64_t *out, int cap) { (void)out; (void)cap; return 0; }
 static const uint8_t g_src_key[2][8] = {{1, 2, 3, 4, 5, 6, 7, 8}, {9, 8, 7, 6, 5, 4, 3, 2}}; static const uint32_t g_src_ai[2] = {0, 4};
 static uint8_t g_src_code[2][24], g_src_ctl[2][16];
@@ -3062,6 +3066,106 @@ static void t_snap_save(void) {
         printf("snap-save-drain-timeout：%s；gfx_ 文件 %d 份\n", g_last_red, snap_gfx_files(d));
         CHECK(!snap_has(d, "gfx_gpu.bin") && snap_gfx_files(d) == 0);
         fake_complete(NVN_GPU_DONE_OK); snap_rmdir(d); }
+    g_buf_cpu_auto = cpu_auto; g_tb_fill = tb; g_auto_done = ad; rp_present_reset(); res_fresh();
+}
+// 即时存档恢复（rp_snap.inc rp_snap_restore）：前端几样的替身记下调用次数与参数
+int rp_snap_restore(const char *dir);
+void rp_buf_reset(void);   // rp_buf.c
+int rp_tex_pre_live_and_pool(uint64_t serial, uint64_t addr, uint64_t len);   // rp_entry.c：序号活着且地址在池表里
+static uint64_t g_win_b, g_win_s;
+void s2a_window_get(uint64_t *base, uint64_t *size) { *base = g_win_b; *size = g_win_s; }
+static int g_hle_restores, g_pk_loads, g_floor_calls, g_arena_sets, g_ft_restores, g_gva_restores, g_snap_dirty_adds, g_codec_restores;
+static uint64_t g_floor_v, g_arena_set_v[2]; static const void *g_ft_got;
+int hle_snap_restore(FILE *f) { char b[4]; g_hle_restores++; return fread(b, 1, 4, f) == 4 && !memcmp(b, "HLS1", 4) ? 0 : -1; }
+int s2a_hle_pk_load(FILE *f) { char b[3]; g_pk_loads++; return fread(b, 1, 3, f) == 3 && !memcmp(b, "PKT", 3) ? 3 : -1; }
+void nvn_serial_floor(uint64_t floor) { g_floor_calls++; g_floor_v = floor; }
+void s2a_snap_arena_set(uint64_t used, uint64_t vused) { g_arena_sets++; g_arena_set_v[0] = used; g_arena_set_v[1] = vused; }
+int hle_snap_ft_restore(const void *(*lookup)(uint64_t ser)) { g_ft_restores++; g_ft_got = lookup(9711); return 0; }
+void nvn_gva_restore(const uint64_t *t, int n) { (void)t; (void)n; g_gva_restores++; }
+void nvn_dirty_add_range(const void *mem, size_t size) { (void)mem; (void)size; g_snap_dirty_adds++; }
+static int snap_codec_restore(FILE *f) { char c; g_codec_restores++; return fread(&c, 1, 1, f) == 1 && c == 'C' ? 1 : -1; }
+static tex_t g_snap_obj;   // 恢复用例的贴图对象放静态区：测试用「游戏窗口」罩住它和 g_tmem
+static struct rp_state g_snap_S0; static struct rp_target g_snap_R0;
+// 存一份现场：一个池、一张 GPU 写过的 8x4 RGBA8（序号 9711，替身读回给 gpu_byte）、影子块按下标填、rp_S / rp_R 里设几个可辨认的值、栅栏 / 票号设定值
+static uint64_t snap_rt_save(char d[32], uint8_t sh0[SHADOW_N]) {
+    res_fresh(); nvn_unimpl_reset(); g_buf_cpu_auto = 1; g_auto_done = 1; g_tb_fill = 1; g_tb_xor = 0;
+    { const uint64_t a = (uint64_t)(uintptr_t)&g_snap_obj, b = (uint64_t)(uintptr_t)g_tmem, ae = a + sizeof g_snap_obj, be = b + sizeof g_tmem;
+      g_win_b = a < b ? a : b; g_win_s = (ae > be ? ae : be) - g_win_b; }
+    nvn_be_pool_add(g_tmem, sizeof g_tmem);
+    g_snap_obj = mk_tex(9711, 0, NVN_FORMAT_RGBA8, 8, 4, 1, 0); nvn_be_tex_init(&g_snap_obj); rt_gpu_tex(&g_snap_obj);
+    for (int i = 0; i < SHADOW_N; i++) shadow_blk()[i] = sh0[i] = (uint8_t)(0x11 + i * 3);
+    rp_S.alpha_ref = 0.375f; rp_S.patch_size = 7; rp_R.has_sc = 1; rp_R.sc.x = 13; rp_R.sc.h = 21;
+    memcpy(&g_snap_S0, &rp_S, sizeof rp_S); memcpy(&g_snap_R0, &rp_R, sizeof rp_R);
+    const uint64_t fz = (nvn_be_last_fence() / 64 + 100) * 64; rp_snap_seq_set(fz); g_fdone = fz; rp_present_snap_set(654);
+    snap_dir(d); CHECK(rp_snap_save(d) == 0);
+    return fz;
+}
+// 把回放核清空（池表、贴图登记、缓冲、出图、栅栏、rp_S / rp_R、影子块内容、活贴图表），替身计数清零；恢复读回走替身上传的回显（g_tb_fill = 0）
+static void snap_rt_clear(void) {
+    nvn_be_tex_release(&g_snap_obj); nvn_be_alias_drop_pool(&g_tp);
+    for (int k = 0; k < 2 && rp_pool_count(); k++) nvn_be_pool_del(g_tmem);
+    rp_res_reset(); rp_buf_reset(); rp_present_reset(); rp_snap_seq_set(0); g_fdone = 0;
+    memset(&rp_S, 0, sizeof rp_S); memset(&rp_R, 0, sizeof rp_R); memset(shadow_blk(), 0xEE, SHADOW_N);
+    g_tb_fill = 0; g_nup = 0; g_nkept = 0;
+    g_hle_restores = g_pk_loads = g_floor_calls = g_arena_sets = g_ft_restores = g_gva_restores = g_snap_dirty_adds = g_codec_restores = 0; g_floor_v = 0; g_ft_got = NULL;
+}
+static int snap_patch(const char *d, const char *name, long at, const void *p, size_t n) { char q[300]; snprintf(q, sizeof q, "%s/%s", d, name); FILE *f = fopen(q, "r+b"); if (!f) return -1; int e = fseek(f, at, SEEK_SET) || fwrite(p, 1, n, f) != n; return fclose(f) || e ? -1 : 0; }
+// gfx_rp.bin 里 FREC_RPS（4）段内容的偏移（段内先是 rp_S、rp_R 两个大小）：魔数之后 {标签 4, 长 8, 内容}*
+static long snap_rps_at(const char *d) {
+    FILE *f = snap_open(d, "gfx_rp.bin"); if (!f) return -1; uint32_t tag; uint64_t len; long r = -1;
+    if (fseek(f, 4, SEEK_SET) == 0) while (fread(&tag, 4, 1, f) == 1 && fread(&len, 8, 1, f) == 1) { if (tag == 4) { r = ftell(f); break; } if (tag == 0xff || fseek(f, (long)len, SEEK_CUR)) break; }
+    fclose(f); return r;
+}
+static void t_snap_restore(void) {
+    const int cpu_auto = g_buf_cpu_auto, tb = g_tb_fill, ad = g_auto_done;
+    char d[32]; uint8_t sh0[SHADOW_N]; static struct rp_state S1; static struct rp_target R1;
+    memcpy(&S1, &rp_S, sizeof rp_S); memcpy(&R1, &rp_R, sizeof rp_R);
+    // snap-roundtrip：存、清空、恢复。期望值都是存前设的 / 手算的（栅栏、票号、序号 + 1、记录区用量 0x5000 / 0x600、读回按 gpu_byte），不经被测实现
+    {   const uint64_t fz = snap_rt_save(d, sh0); const int np0 = rp_pool_count();
+        snap_rt_clear();
+        CHECK(rp_pool_count() == 0 && rp_tex_live_addr(9711) == NULL && nvn_be_last_fence() == 0 && rp_present_ticket_now() == 0 && shadow_blk()[0] == 0xEE);   // 确实清空了
+        const int red0 = g_red_lines;
+        const int rc = rp_snap_restore(d);
+        printf("snap-roundtrip：rc=%d 红行 +%d（%s）池 %d 栅栏 %llu 票号 %llu 序号下限 %llu 记录区 %#llx/%#llx\n", rc, g_red_lines - red0, g_red_lines > red0 ? g_last_red : "", rp_pool_count(),
+               (unsigned long long)nvn_be_last_fence(), (unsigned long long)rp_present_ticket_now(), (unsigned long long)g_floor_v, (unsigned long long)g_arena_set_v[0], (unsigned long long)g_arena_set_v[1]);
+        CHECK(rc == 0 && g_red_lines == red0);
+        CHECK(np0 == 1 && rp_pool_count() == 1 && rp_tex_pre_live_and_pool(9711, (uint64_t)(uintptr_t)g_tmem, 128) == 1);   // 池表一项、地址照旧
+        CHECK(!memcmp(&rp_S, &g_snap_S0, sizeof rp_S) && !memcmp(&rp_R, &g_snap_R0, sizeof rp_R));
+        CHECK(nvn_be_tex_gpu_owned(9711) == 1);
+        CHECK(nvn_be_last_fence() == fz && rp_present_ticket_now() == 654 && rp_tex_live_addr(9711) == &g_snap_obj);
+        // 读回 = 存前 GPU 上的内容。先交一次空提交（同游戏恢复后的第一次提交）：读回要先等 nvn_be_last_fence()，回拨后它是存档时的值，本进程的后端要有一次提交才走到它之后
+        nvn_be_sub_begin(); nvn_be_sub_commit();
+        { uint8_t px[128]; memset(px, 0, sizeof px); NVNcopyRegion r = {0, 0, 0, 8, 4, 1}; nvn_be_read_texels(&g_snap_obj, 0, 0, &r, px, 32, 128); CHECK(snap_px_gpu(px, 32, 4)); }
+        CHECK(g_hle_restores == 1 && g_pk_loads == 1 && g_floor_calls == 1 && g_floor_v == 4243 && g_arena_sets == 1 && g_arena_set_v[0] == 0x5000 && g_arena_set_v[1] == 0x600);
+        CHECK(g_ft_restores == 1 && g_ft_got == &g_snap_obj && g_gva_restores == 1 && g_snap_dirty_adds == 1 && g_nkept == 2);
+        CHECK(!memcmp(shadow_blk(), sh0, SHADOW_N));   // 影子块按原址放回、内容是存档时的
+        snap_rmdir(d); }
+    // snap-restore-reject-magic：gfx_live.bin 魔数换成苹果的：打红回 -1，前端一样没动
+    {   snap_rt_save(d, sh0); const uint32_t apple = 0x31534E4Eu; CHECK(snap_patch(d, "gfx_live.bin", 0, &apple, 4) == 0); snap_rt_clear(); const int red0 = g_red_lines;
+        CHECK(rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "【红】") && g_hle_restores == 0 && g_floor_calls == 0);
+        printf("snap-restore-reject-magic：%s\n", g_last_red); snap_rmdir(d); }
+    // snap-restore-reject-rps：gfx_rp.bin 里记的 rp_S 大小加 8：结构变了，打红回 -1
+    {   snap_rt_save(d, sh0); const long at = snap_rps_at(d); uint64_t sz = 0;
+        { FILE *f = snap_open(d, "gfx_rp.bin"); CHECK(f && at > 0 && fseek(f, at, SEEK_SET) == 0 && fread(&sz, 8, 1, f) == 1); if (f) fclose(f); }
+        sz += 8; CHECK(snap_patch(d, "gfx_rp.bin", at, &sz, 8) == 0); snap_rt_clear(); const int red0 = g_red_lines;
+        CHECK(rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "结构变了"));
+        printf("snap-restore-reject-rps：%s\n", g_last_red); snap_rmdir(d); }
+    // snap-restore-reject-arena：本进程命令记录区基址与快照不同：打红回 -1，影子块没放、前端没动
+    {   snap_rt_save(d, sh0); snap_rt_clear(); g_arena_base = 0x7200000000ull; const int red0 = g_red_lines;
+        CHECK(rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "【红】") && g_hle_restores == 0 && g_arena_sets == 0 && shadow_blk()[0] == 0xEE);
+        printf("snap-restore-reject-arena：%s\n", g_last_red); g_arena_base = 0x7100000000ull; snap_rmdir(d); }
+    // snap-restore-missing：删掉 gfx_gpu.bin：打红点名这个文件、回 -1
+    {   snap_rt_save(d, sh0); char q[300]; snprintf(q, sizeof q, "%s/gfx_gpu.bin", d); CHECK(unlink(q) == 0); snap_rt_clear(); const int red0 = g_red_lines;
+        CHECK(rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "gfx_gpu.bin"));
+        printf("snap-restore-missing：%s\n", g_last_red); snap_rmdir(d); }
+    // snap-restore-codec：gfx_codec.bin 在、登记过解码器就调它的 restore；在、没登记就打红回 -1
+    {   nvn_snap_codec_register(snap_codec_save, snap_codec_restore); snap_rt_save(d, sh0); snap_rt_clear();
+        CHECK(rp_snap_restore(d) == 0 && g_codec_restores == 1);
+        snap_rt_clear(); nvn_snap_codec_register(NULL, NULL); const int red0 = g_red_lines;
+        CHECK(rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "gfx_codec.bin"));
+        printf("snap-restore-codec：%s\n", g_last_red); snap_rmdir(d); }
+    nvn_be_tex_release(&g_snap_obj); nvn_be_alias_drop_pool(&g_tp); for (int k = 0; k < 2 && rp_pool_count(); k++) nvn_be_pool_del(g_tmem);
+    memcpy(&rp_S, &S1, sizeof rp_S); memcpy(&rp_R, &R1, sizeof rp_R); g_win_b = g_win_s = 0;
     g_buf_cpu_auto = cpu_auto; g_tb_fill = tb; g_auto_done = ad; rp_present_reset(); res_fresh();
 }
 uint64_t rp_tex_gland_skip_same(void);
@@ -13586,6 +13690,7 @@ static void t_registered_view_pin(void) {
     CHECK(!was_view_released(first_id) && !was_view_released(second_id));
     rp_view_pin_end();
     CHECK(was_view_released(first_id) && was_view_released(second_id));
+    nvn_be_tex_release(&a); nvn_be_tex_release(&b);   // 栈上的对象：出用例前从活贴图表里摘掉（即时存档用例存贴图地址表，不留指向已失效栈帧的项）
     res_fresh();
 }
 
@@ -15273,7 +15378,7 @@ int main(int argc, char **argv) {
     t_gpu_tex_reregister();
     t_tex_gpu_land();
     t_tex_gpu_land_eager();
-    t_snap_drain(); t_snap_seq(); t_snap_ticket(); t_snap_save();
+    t_snap_drain(); t_snap_seq(); t_snap_ticket(); t_snap_save(); t_snap_restore();
     t_tex_gpu_land_fast();
     t_linear_wb_land(); t_linear_wb_retry(); t_linear_rt_upload(); t_linear_cpu_no_access_upload(); t_linear_rt_video_pool_upload();
     t_tex_gpu_land_pool_wake();

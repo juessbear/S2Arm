@@ -576,29 +576,29 @@ static uint64_t play_manifest(const char *key) {
 }
 // {地址, 长度, 内容}*：in_window = 1 只许落在窗口内、MAP_FIXED 覆盖（游戏线程没起，原来那里是装载器 / 运行时的映射）；0 = 窗口外的宿主地址（命令影子块）：
 //   落在本进程的命令记录区里（录时从区里切的，s2a_cmd_arena_late）MAP_FIXED 盖自己的保留；区外 MAP_FIXED_NOREPLACE，占不到报红并打出占着那段的映射
-static int play_regions(const char *name, int in_window, uint64_t wb, uint64_t ws, uint64_t *nrec, uint64_t *bytes, int rewrite) {
-    FILE *f = play_open(name); if (!f) return play_red("%s 打不开或魔数不对", name);
+//   f：已读过魔数，开关归调用方（帧回放 mem.bin / shadow.bin；即时存档恢复 gfx_shadow.bin）；name 只用于红行
+static int frec_regions_load(FILE *f, const char *name, int in_window, uint64_t wb, uint64_t ws, uint64_t *nrec, uint64_t *bytes, int rewrite) {
     const int fd = fileno(f);
     uint64_t a, n; const uint64_t pg = (uint64_t)getpagesize();
     while (fread(&a, 8, 1, f) == 1 && fread(&n, 8, 1, f) == 1) {
         const uint64_t b = a & ~(pg - 1), e = (a + n + pg - 1) & ~(pg - 1);
-        if (in_window && (b < wb || e > wb + ws)) { fclose(f); return play_red("%s：0x%llx +%llu 落在游戏窗口外", name, (unsigned long long)a, (unsigned long long)n); }
+        if (in_window && (b < wb || e > wb + ws)) { return play_red("%s：0x%llx +%llu 落在游戏窗口外", name, (unsigned long long)a, (unsigned long long)n); }
         const int own = in_window || (s2a_cmd_arena_has && s2a_cmd_arena_has((const void *)(uintptr_t)b, e - b));
         // rewrite = 1：段已经映好（第 1 遍之前放过），只把内容按录像写回（普通写：池的写跟踪照常记下，下一次提交按变化重传镜像）
         void *p = rewrite ? (void *)(uintptr_t)b : mmap((void *)(uintptr_t)b, e - b, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (own ? MAP_FIXED : MAP_FIXED_NOREPLACE), -1, 0);
         if (p != (void *)(uintptr_t)b) {
             const int er = errno; char who[1024] = ""; if (s2a_maps_overlap) s2a_maps_overlap(b, e - b, who, sizeof who);
-            fclose(f); return play_red("%s：0x%llx +%llu 按原址占不到（errno %d；%s；占着的映射：%s）", name, (unsigned long long)a, (unsigned long long)n, er,
+            return play_red("%s：0x%llx +%llu 按原址占不到（errno %d；%s；占着的映射：%s）", name, (unsigned long long)a, (unsigned long long)n, er,
                                        own ? "在命令记录区内" : "不在命令记录区内（录时没有区，块是 mmap(NULL) 的）", *who ? who : "无");
         }
         for (uint64_t o = 0; o < n;) {
             const uint64_t k = n - o < (64ull << 20) ? n - o : (64ull << 20);
             // 写回（rewrite）时池页被写跟踪设成只读：fread 由内核 read() 直接往里写会 EFAULT（不进用户态的写跟踪），先读进临时块再 memcpy（用户态写，跟踪照常记下）
             if (rewrite) {
-                static uint8_t *tmp; if (!tmp && !(tmp = malloc(64ull << 20))) { fclose(f); return play_red("%s：写回临时块分配不了", name); }
-                if (fread(tmp, 1, (size_t)k, f) != k) { fclose(f); return play_red("%s：0x%llx 内容读不全", name, (unsigned long long)a); }
+                static uint8_t *tmp; if (!tmp && !(tmp = malloc(64ull << 20))) { return play_red("%s：写回临时块分配不了", name); }
+                if (fread(tmp, 1, (size_t)k, f) != k) { return play_red("%s：0x%llx 内容读不全", name, (unsigned long long)a); }
                 memcpy((void *)(uintptr_t)(a + o), tmp, (size_t)k);
-            } else if (fread((void *)(uintptr_t)(a + o), 1, (size_t)k, f) != k) { fclose(f); return play_red("%s：0x%llx 内容读不全", name, (unsigned long long)a); }
+            } else if (fread((void *)(uintptr_t)(a + o), 1, (size_t)k, f) != k) { return play_red("%s：0x%llx 内容读不全", name, (unsigned long long)a); }
             o += k;
 #ifdef POSIX_FADV_DONTNEED   // 苹果的单测宿主没有
             const long at = ftell(f); if (at > 0) (void)posix_fadvise(fd, 0, at, POSIX_FADV_DONTNEED);
@@ -608,7 +608,12 @@ static int play_regions(const char *name, int in_window, uint64_t wb, uint64_t w
         }
         (*nrec)++; *bytes += n;
     }
-    fclose(f); return 0;
+    return 0;
+}
+static int play_regions(const char *name, int in_window, uint64_t wb, uint64_t ws, uint64_t *nrec, uint64_t *bytes, int rewrite) {
+    FILE *f = play_open(name); if (!f) return play_red("%s 打不开或魔数不对", name);
+    const int e = frec_regions_load(f, name, in_window, wb, ws, nrec, bytes, rewrite);
+    fclose(f); return e;
 }
 // 只在 GPU 上的贴图载回（每遍开始前）：gpu_tex.bin 逐条直接传进后端存储、归 GPU（rp_res_frec_tex_put），游戏内存保持 mem.bin 的样子。
 //   不再交织写回游戏内存：同址的存储写回时互相盖掉、标 CPU 写过的存储不与同一存储的别的贴图对象共用（12-04 f6001，见 rp_res.c）。
@@ -791,8 +796,8 @@ static void play_end_cmp(int pass) {
     free(r);
 }
 static void play_pool_track(const void *mem, uint64_t size) { if (nvn_dirty_add_range) nvn_dirty_add_range(mem, (size_t)size); }
-static int play_gva(void) {
-    FILE *f = play_open("state.bin"); if (!f) return play_red("state.bin 打不开");
+// 魔数之后逐段找 GPU 地址表段交 nvn_gva_restore（帧回放 state.bin；即时存档恢复 gfx_rp.bin）。0 = 找到并交了；-1 = 没有这一段（没打红，调用方打）
+static int frec_gva_load(FILE *f) {
     uint32_t tag; uint64_t len; int done = 0;
     while (!done && fread(&tag, 4, 1, f) == 1 && fread(&len, 8, 1, f) == 1 && tag != FREC_END) {
         if (tag != FREC_GVA) { if (fseek(f, (long)len, SEEK_CUR)) break; continue; }
@@ -800,8 +805,13 @@ static int play_gva(void) {
         if (t && fread(t, 1, (size_t)len, f) == len) { nvn_gva_restore(t, (int)(len / 24)); done = 1; }
         free(t);
     }
+    return done ? 0 : -1;
+}
+static int play_gva(void) {
+    FILE *f = play_open("state.bin"); if (!f) return play_red("state.bin 打不开");
+    const int e = frec_gva_load(f);
     fclose(f);
-    return done ? 0 : play_red("state.bin 没有 GPU 地址表段");
+    return e ? play_red("state.bin 没有 GPU 地址表段") : 0;
 }
 // 录像里的源快照是录制那一刻源存储里的全部活条目（android/native/direct/source_store.c s2a_source_export）。载回时照样 pin 住：不 pin 的话它们落进「可淘汰」区，
 //   超过 S2A_SOURCE_MAX_ENTRIES（4096）就按最旧淘汰——f6600 载回 6129 条、淘汰 2033 条，每遍 1894 / 2886 笔缺源没画（12-03）。
