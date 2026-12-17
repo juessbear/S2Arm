@@ -40,6 +40,16 @@ void rp_tex_hold_end(void);
 int rp_res_frec_tex_put(const tex_t *t, unsigned level, unsigned layer, const NVNcopyRegion *r, const void *src, size_t row, size_t img);
 uint64_t rp_res_frec_share_miss(void);
 void rp_res_frec_pass_reset(uint32_t out[3]);   // 帧回放每遍开始前清掉上一遍留下的 GPU 内容待落回账（见 rp_res.c）
+// 即时存档排空（rp_exec.c rp_snap_drain）用，见 rp_res.c：
+//   rp_tex_land_pending 只读：out = {按需落回在途（暂存中 / 锁外交织中）, 未落 CAND, 未落 READY, 线性回写待推}
+//   rp_tex_gland_drain 把按需落回项全部落进游戏内存；调用方持提交锁、不在提交里。deadline = CLOCK_MONOTONIC 纳秒；0 = 落完，-1 = 超时 / 失败
+void rp_tex_land_pending(unsigned out[4]);
+int rp_tex_gland_drain(uint64_t deadline_ns);
+// 即时存档：贴图序号 → 对象地址表（rp_entry.c）。save 写 {u64 n; {u64 序号, u64 地址} * n}；load 只登记地址在游戏窗口 [wb, wb + ws) 里、
+//   对象整个在窗口里、对象里的序号对得上的，回登记条数（读不全 -1）
+const tex_t *rp_tex_live_addr(uint64_t serial);
+int rp_snap_texaddr_save(FILE *f);
+int rp_snap_texaddr_load(FILE *f, uint64_t wb, uint64_t ws);
 uint64_t rp_res_reg_changes(void);   // 贴图 / 采样器登记真变了的累计处数（帧录量帧开头到第 1 次提交之间的变化）
 // 帧录写序：on = 1 开新一轮（录制那一帧开头 / 回放每遍载回之后），0 = 停。回放按录制的对象查同一份存储的本轮写序（1 = 本轮被 GPU 写过；rd 回填回放里指着它的对象）；帧末按本轮写过的存储逐个回调
 void rp_res_frec_epoch(int on);

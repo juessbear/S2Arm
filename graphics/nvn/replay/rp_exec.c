@@ -983,6 +983,70 @@ void rp_post_sub_abort(nvn_gpu_cmd c) {
 double rp_gpu_frame_ms(uint64_t f) { return rp_gt_frame_ms(f); }
 uint64_t rp_sub_fence(void) { return g_fence + SUB_STEP; }   // 正在回放的这次提交最后一段的栅栏值（它中途先交的段取的值都比这个小）
 int rp_fence_done(uint64_t f) { return __atomic_load_n(&g_done_fence, __ATOMIC_ACQUIRE) >= f; }
+// ---------- 即时存档（rp_snap.inc 调） ----------
+// 恢复：时间线回到存档时的栅栏值，之前的都算做完（游戏等存档前的栅栏不卡），之后的提交接着往后取
+void rp_snap_seq_set(uint64_t fence) { __atomic_store_n(&g_fence, fence, __ATOMIC_RELEASE); __atomic_store_n(&g_done_fence, fence, __ATOMIC_RELEASE); }
+// 存档前严格排空：最后一次提交做完（完成回调跑过，g_done_fence 到了），并且 GPU 写回游戏内存的落回全部落完——
+//   按需落回（rp_res.c rp_tex_gland_drain：在途的等、未落的自己录暂存落）、线性回写待推项（交空提交推，由缓冲落地写回）、缓冲落地（rp_buf.c）。
+//   等法是后端栅栏等待加查完成值，不走 nvn_be_wait：nvk_sync_lag 档下它可能不等就回「已满足」。到时限还有没落完的：打红（卡在哪一类、各类剩余）、回 -1。
+//   调用方：存档线程，游戏线程已冻结、不持提交锁；这里拿提交锁，排空期间没有别的提交。
+// 弱链接[replay]：rp_tex_gland_drain
+// 弱链接[replay]：rp_tex_land_pending
+// 弱链接[replay]：rp_tex_linear_wb_count
+// 弱链接[replay]：rp_buf_gpu_unlanded
+// 弱链接[replay]：nvn_hle_submit_lock
+// 弱链接[replay]：nvn_hle_submit_unlock
+#pragma weak rp_tex_gland_drain
+#pragma weak rp_tex_land_pending
+#pragma weak rp_tex_linear_wb_count
+int rp_buf_gpu_unlanded(void) __attribute__((weak));
+void nvn_hle_submit_lock(void) __attribute__((weak));
+void nvn_hle_submit_unlock(void) __attribute__((weak));
+static uint64_t snap_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }   // 不用 now_ns：计时夹具把它换成虚拟钟
+static void snap_nap(void) { struct timespec ts = {0, 1000000}; nanosleep(&ts, NULL); }
+static int snap_fence(uint64_t f, uint64_t deadline) {   // 1 = 完成值到了 f（后端做完、完成回调也发布了）
+    for (;;) {
+        if (rp_fence_done(f)) return 1;
+        const uint64_t now = snap_now();
+        if (now >= deadline) return 0;
+        (void)nvn_gpu_fence_wait(f, deadline - now, NULL);
+        if (!rp_fence_done(f)) snap_nap();   // 后端到了、完成线程的回调还没跑到发布，或后端已在失败终态：照样按完成值等到时限
+    }
+}
+static int snap_red(const char *where, uint64_t t0, uint64_t timeout_ns) {
+    unsigned p[4] = {0, 0, 0, 0}; if (rp_tex_land_pending) rp_tex_land_pending(p);
+    char b[480]; snprintf(b, sizeof b, "【红】即时存档排空没做完：卡在%s（用了 %.1f 毫秒，时限 %.1f 毫秒）；剩余：栅栏 完成到 %llu / 要到 %llu，在途落回 %u，未落 CAND %u，未落 READY %u，线性回写 %u，缓冲回写未落地 %d",
+        where, (double)(snap_now() - t0) / 1e6, (double)timeout_ns / 1e6, (unsigned long long)__atomic_load_n(&g_done_fence, __ATOMIC_ACQUIRE),
+        (unsigned long long)__atomic_load_n(&g_fence, __ATOMIC_ACQUIRE), p[0], p[1], p[2], p[3], rp_buf_gpu_unlanded ? rp_buf_gpu_unlanded() : -1);
+    nvn_plat_log(NVN_PLAT_LOG_RED, "replay", b);
+    return -1;
+}
+int rp_snap_drain(uint64_t timeout_ns) {
+    const uint64_t t0 = snap_now(), deadline = t0 + timeout_ns;
+    if (!rp_tex_gland_drain || !rp_tex_land_pending || !rp_tex_linear_wb_count || !rp_buf_gpu_unlanded || !nvn_hle_submit_lock || !nvn_hle_submit_unlock)
+        return snap_red("缺件（rp_tex_gland_drain / rp_tex_land_pending / rp_tex_linear_wb_count / rp_buf_gpu_unlanded / 提交锁 没链进来）", t0, timeout_ns);
+    if (rp_in_submit()) return snap_red("调用方正在提交里（再拿提交锁会自锁）", t0, timeout_ns);
+    nvn_hle_submit_lock();
+    const char *stuck = NULL;
+    if (!snap_fence(nvn_be_last_fence(), deadline)) stuck = "栅栏";
+    const uint64_t lost0 = rp_tex_linear_wb_count(6) + rp_tex_linear_wb_count(8);   // 线性回写放弃（表满放不回 / 试满仍不成）的累计
+    for (unsigned p[4]; !stuck && (rp_tex_land_pending(p), p[3]);) {   // 线性回写待推项（上次没录成、留到下次提交再试的）：交空提交推，做完由缓冲落地写回
+        if (snap_now() >= deadline) { stuck = "线性回写"; break; }
+        nvn_be_sub_begin(); nvn_be_sub_commit();
+        if (!snap_fence(nvn_be_last_fence(), deadline)) stuck = "栅栏";
+    }
+    if (!stuck && rp_tex_linear_wb_count(6) + rp_tex_linear_wb_count(8) != lost0) stuck = "线性回写（推的时候有项放弃了，GPU 内容没落回）";
+    if (!stuck && rp_tex_gland_drain(deadline)) {
+        unsigned p[4]; rp_tex_land_pending(p);
+        stuck = p[0] ? "在途落回" : p[1] ? "未落 CAND" : "未落 READY";   // READY 都清了还失败：暂存读不出、没落进去（上一行红）
+    }
+    if (!stuck && !snap_fence(nvn_be_last_fence(), deadline)) stuck = "栅栏";   // 排空自己交的旁路段
+    while (!stuck && rp_buf_gpu_unlanded()) {   // 缓冲落地在完成回调里、发布完成值之前做完，这里只是核对
+        if (snap_now() >= deadline) stuck = "缓冲回写"; else snap_nap();
+    }
+    nvn_hle_submit_unlock();
+    return stuck ? snap_red(stuck, t0, timeout_ns) : 0;
+}
 // 游戏调 QueueFinish 时要等到哪个栅栏值（前端在提交锁里取值，出了锁再等）。
 // 真机上 Finish 等的是「显卡把已提交的都做完」。游戏能观察到的只有两样：做完时写回它内存的东西，和它之后再提交的活排在后面。
 // 有的游戏每帧呈现前都调一次：回放完一帧之后在这里再等显卡把这一帧做完，显卡这一帧的活和下一帧的回放完全串着。

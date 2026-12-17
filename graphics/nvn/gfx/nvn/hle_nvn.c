@@ -5374,6 +5374,7 @@ static void vp_lock(void) {
     pthread_mutex_lock(&g_vp_mu);
 }
 static void vp_unlock(void) { pthread_mutex_unlock(&g_vp_mu); }
+int nvn_vpool_live_count(void) { vp_lock(); const int n = (int)g_nvpa; vp_unlock(); return n; }   // 即时存档（回放核 rp_snap.inc）：本局活着的虚拟池个数，安卓图形存档还存不了它们（阶段 4b）
 static _Atomic uint64_t g_vp_gen;   // bumped per mapping request
 static struct vpool *vpool_of(const pool_t *o) { return nvn_hm_get(&g_vph, &o); }   // caller holds g_vp_mu (or g_vph_lk for reading)
 static size_t vpa_find(uint64_t a) {   // caller holds g_vp_mu; → index of the last pool whose base ≤ a, or g_nvpa when none

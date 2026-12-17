@@ -807,6 +807,14 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
     return ticket;
 }
 void nvn_be_present_wait(uint64_t ticket) { (void)ticket; }   // 上屏在调用线程上同步做完，返回时已交给后端
+// 即时存档：存已发出的票号；恢复时回拨到它。游戏可能还在问存档前发的票，(ticket - PT_RING, ticket] 这一圈都记「丢了」（-1），有确定答复、不会一直「还没结果」
+uint64_t rp_present_ticket_now(void) { pthread_mutex_lock(&g_pmu); const uint64_t t = g_ticket; pthread_mutex_unlock(&g_pmu); return t; }
+void rp_present_snap_set(uint64_t ticket) {
+    pthread_mutex_lock(&g_pmu);
+    g_ticket = ticket; const double lost = -1;
+    for (uint64_t k = 0; k < PT_RING && k < ticket; k++) __atomic_store(&g_shown[(ticket - k) % PT_RING], &lost, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_pmu);
+}
 double nvn_be_presented_time(uint64_t n) {
     pthread_mutex_lock(&g_pmu); uint64_t last = g_ticket; pthread_mutex_unlock(&g_pmu);
     if (!n || n > last || last - n >= PT_RING) return n && n <= last ? -1 : 0;

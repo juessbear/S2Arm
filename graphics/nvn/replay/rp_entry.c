@@ -338,7 +338,7 @@ void nvn_be_tex_init(const tex_t *t) {
     atomic_fetch_add(&g_tex_init_n, 1);
     pthread_mutex_lock(&g_mu);
     if (!g_tex_live_inited) { nvn_hm_init(&g_tex_live, 8); g_tex_live_inited = 1; }
-    nvn_hm_put(&g_tex_live, &t->serial, (void *)1);
+    nvn_hm_put(&g_tex_live, &t->serial, (void *)t);   // 值存对象地址（即时存档存序号 → 地址，恢复后 CPU 后填贴图按序号找回对象）；存活只看有没有
     pthread_mutex_unlock(&g_mu);
     if (rp_tex_pre_reg) rp_tex_pre_reg(t);
 }
@@ -363,6 +363,45 @@ int rp_tex_pre_live_and_pool(uint64_t serial, uint64_t addr, uint64_t len) {
     const int ok = g_tex_live_inited && nvn_hm_get(&g_tex_live, &serial) != NULL &&
                    pool_find_locked(addr, len, NULL, NULL);
     pthread_mutex_unlock(&g_mu);
+    return ok;
+}
+const tex_t *rp_tex_live_addr(uint64_t serial) {
+    pthread_mutex_lock(&g_mu);
+    const tex_t *t = serial && g_tex_live_inited ? nvn_hm_get(&g_tex_live, &serial) : NULL;
+    pthread_mutex_unlock(&g_mu);
+    return t;
+}
+int rp_snap_texaddr_save(FILE *f) {
+    pthread_mutex_lock(&g_mu);
+    uint64_t n = g_tex_live_inited ? g_tex_live.n : 0; int e = fwrite(&n, 8, 1, f) != 1;
+    for (uint32_t i = 0; g_tex_live_inited && !e && i < g_tex_live.cap; i++) {
+        const void *v = nvn_hm_val_at(&g_tex_live, i); if (!v) continue;
+        uint64_t rec[2]; memcpy(&rec[0], nvn_hm_key_at(&g_tex_live, i), 8); rec[1] = (uint64_t)(uintptr_t)v;
+        e = fwrite(rec, 8, 2, f) != 2;
+    }
+    pthread_mutex_unlock(&g_mu);
+    return e ? -1 : 0;
+}
+int rp_snap_texaddr_load(FILE *f, uint64_t wb, uint64_t ws) {
+    uint64_t n; if (fread(&n, 8, 1, f) != 1) return -1;
+    int ok = 0; uint64_t bad = 0;
+    for (uint64_t k = 0; k < n; k++) {
+        uint64_t rec[2]; if (fread(rec, 8, 2, f) != 2) return -1;
+        const uint64_t a = rec[1];
+        const int in = ws >= sizeof(tex_t) && a >= wb && a - wb <= ws - sizeof(tex_t);   // 对象整个在游戏窗口里
+        const int same = in && ((const tex_t *)(uintptr_t)a)->serial == rec[0];
+        if (!same) {
+            if (++bad <= 8) { char b[200]; snprintf(b, sizeof b, "【红】即时存档贴图地址表：序号 %llu 地址 %#llx %s，不登记", (unsigned long long)rec[0], (unsigned long long)a, in ? "那里的对象序号对不上" : "不在游戏窗口里");
+                              nvn_plat_log(NVN_PLAT_LOG_RED, "snap", b); }
+            continue;
+        }
+        pthread_mutex_lock(&g_mu);
+        if (!g_tex_live_inited) { nvn_hm_init(&g_tex_live, 8); g_tex_live_inited = 1; }
+        nvn_hm_put(&g_tex_live, &rec[0], (void *)(uintptr_t)a);
+        pthread_mutex_unlock(&g_mu);
+        ok++;
+    }
+    if (bad > 8) { char b[160]; snprintf(b, sizeof b, "【红】即时存档贴图地址表：共 %llu 条对不上（只列了前 8 条），登记 %d 条", (unsigned long long)bad, ok); nvn_plat_log(NVN_PLAT_LOG_RED, "snap", b); }
     return ok;
 }
 int rp_tex_live_n(void) { pthread_mutex_lock(&g_mu); int n = g_tex_live_inited ? (int)g_tex_live.n : 0; pthread_mutex_unlock(&g_mu); return n; }

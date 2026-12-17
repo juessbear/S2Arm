@@ -2795,6 +2795,130 @@ static void t_tex_gpu_land_eager(void) {
     }
     g_flag_gland_eager = 0; g_flag_gland = 0; g_buf_cpu_auto = cpu_auto; g_tb_fill = tb; g_caps_readback[2] = rb2; nvn_be_set_frame(0); res_fresh();
 }
+// 即时存档（阶段 4a）回放核的几样：严格排空（rp_snap_drain）、栅栏回拨（rp_snap_seq_set）、出图票号回拨（rp_present_snap_set）、贴图序号 → 对象地址表。
+int rp_buf_gpu_unlanded(void);   // rp_buf.c：还没落地的缓冲 GPU 写登记数
+static void fake_complete_last(void) {   // 两步替身第一步：只做完最后交的那一段（完成值先发布到它），之前的段连同它们提交挂的回调留到 fake_complete
+    const int i = g_npend - 1; nvn_gpu_done d = {0}; d.signal = g_pend[i].signal; d.status = NVN_GPU_DONE_OK;
+    g_npend--; g_pend[i].fn(g_pend[i].user, &d); g_fdone = d.signal;
+}
+static void t_snap_drain(void) {
+    res_fresh(); nvn_unimpl_reset();
+    const int cpu_auto = g_buf_cpu_auto, tb = g_tb_fill, rb2 = g_caps_readback[2], ad = g_auto_done; g_buf_cpu_auto = 1; g_tb_fill = 1; g_flag_gland = 1; g_auto_done = 0;
+    g_caps_readback[2] = NVN_FORMAT_RG8;
+    static uint8_t lin[64 * 64 * 2], want[64 * 64 * 2 + 8192];
+    for (int y = 0; y < 64; y++) for (int i = 0; i < 128; i++) lin[y * 128 + i] = gpu_byte(0, 0, 0, 0, (uint64_t)y, (uint64_t)i);
+    unsigned pend[4];
+    // ① 交一段、替身不完成：栅栏到不了，50 毫秒后回 -1、红行点名「栅栏」；做完再排空回 0
+    { nvn_be_sub_begin(); nvn_be_sub_commit();
+      const int red0 = g_red_lines;
+      CHECK(rp_snap_drain(50000000ull) == -1 && g_red_lines == red0 + 1 && strstr(g_last_red, "【红】") && strstr(g_last_red, "卡在栅栏"));
+      printf("snap-drain ①：%s\n", g_last_red);
+      fake_complete(NVN_GPU_DONE_OK);
+      CHECK(rp_snap_drain(50000000ull) == 0 && rp_fence_done(nvn_be_last_fence()) && g_red_lines == red0 + 1);
+      CHECK(g_rt_locks == g_rt_unlocks); }   // 提交锁拿了就放
+    // ② 两步：GPU 写完的那次提交末尾主动暂存（在途），之后又交一段空提交；替身先做完后一段（完成值发布到最后），前一段的回调（落回）还没跑。
+    //    排空不能只看栅栏：继续等到时限，回 -1、红行点名「在途落回」；回调跑完（落进游戏内存）再排空回 0
+    {   g_flag_gland_eager = 1;
+        tex_t a = mk_tex(9501, 0, NVN_FORMAT_RG8, 64, 64, 1, 0);
+        memset(want, 0, sizeof want); CHECK(a.L.size <= sizeof want && nvn_swizzle(&a.d, 0, 0, lin, 128, want) == 0);
+        nvn_be_sub_begin(); nvn_be_tex_cpu_written(&a); CHECK(rp_tex_resolve(&a, &g_fake_cmd) != NULL); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);   // 按 CPU 内容传过
+        nvn_be_sub_begin(); CHECK(rp_tex_resolve(&a, &g_fake_cmd) != NULL); rp_tex_mark_gpu_written(&a); nvn_be_sub_commit();   // GPU 写，提交末尾主动暂存（替身没做完）
+        nvn_be_sub_begin(); nvn_be_sub_commit();
+        const uint64_t fdone0 = g_fdone; fake_complete_last();
+        CHECK(rp_fence_done(nvn_be_last_fence()) && all_zero(a.mem, a.L.size));
+        rp_tex_land_pending(pend); CHECK(pend[0] == 1);
+        const int red0 = g_red_lines;
+        CHECK(rp_snap_drain(50000000ull) == -1 && g_red_lines == red0 + 1 && strstr(g_last_red, "卡在在途落回") && strstr(g_last_red, "在途落回 1"));
+        printf("snap-drain ②：%s\n", g_last_red);
+        const uint64_t fl = g_fdone; fake_complete(NVN_GPU_DONE_OK); g_fdone = fl > fdone0 ? fl : fdone0;   // 第二步：前一段做完、回调跑完（替身完成值不回退）
+        CHECK(!memcmp(a.mem, want, a.L.size));
+        CHECK(rp_snap_drain(50000000ull) == 0 && g_red_lines == red0 + 1);
+        rp_tex_land_pending(pend); CHECK(pend[0] == 0 && pend[1] == 0 && pend[2] == 0 && pend[3] == 0);
+        g_flag_gland_eager = 0; res_fresh(); }
+    // ③ 主动落回关：GPU 写完只记一项（未落 CAND，游戏内存不动）。排空自己录暂存、等完、落进游戏内存，回 0；只建一份暂存缓冲，项回到「落过」
+    {   tex_t a = mk_tex(9502, 0, NVN_FORMAT_RG8, 64, 64, 1, 0);
+        memset(want, 0, sizeof want); CHECK(nvn_swizzle(&a.d, 0, 0, lin, 128, want) == 0);
+        gland_gpu_write(&a, 1);
+        rp_tex_land_pending(pend); CHECK(pend[1] == 1 && all_zero(a.mem, a.L.size));
+        const uint64_t c0 = rp_tex_gland_count(), s0 = rp_tex_gland_staged(); const int b0 = g_buf_creates, red0 = g_red_lines;
+        g_auto_done = 1;   // 排空交的旁路段：替身在等的时候做完
+        CHECK(rp_snap_drain(1000000000ull) == 0 && g_red_lines == red0);
+        g_auto_done = 0;
+        CHECK(!memcmp(a.mem, want, a.L.size));
+        CHECK(rp_tex_gland_count() == c0 + 1 && rp_tex_gland_staged() == s0 + 1 && g_buf_creates == b0 + 1 && rp_fence_done(nvn_be_last_fence()));
+        rp_tex_land_pending(pend); CHECK(pend[0] == 0 && pend[1] == 0 && pend[2] == 0 && pend[3] == 0);
+        CHECK(g_rt_locks == g_rt_unlocks);
+        // ④ 回归：排空之后 GPU 再写同一项、游戏内存被清掉，有人从游戏内存读：平时的按需落回照常（推迟一次、暂存用排空建的那份缓冲、落回）
+        memset(a.mem, 0, (size_t)a.L.size);
+        const uint64_t u0 = rp_tex_gland_reuse(); const int b1 = g_buf_creates;
+        gland_gpu_write(&a, 0);
+        rp_tex_land_pending(pend); CHECK(pend[1] == 1 && all_zero(a.mem, a.L.size));
+        tex_t r = mk_tex(9503, 4096, NVN_FORMAT_RG8, 64, 64, 1, 0);
+        CHECK(gland_read(&r) == 2);
+        CHECK(!memcmp(a.mem, want, a.L.size) && rp_tex_gland_count() == c0 + 2 && rp_tex_gland_staged() == s0 + 2 && rp_tex_gland_reuse() > u0 && g_buf_creates == b1);   // 不另建缓冲：用的是排空建的那份
+        rp_tex_land_pending(pend); CHECK(pend[0] == 0 && pend[1] == 0 && pend[2] == 0); }
+    // ⑤ 暂存做完了、读不出来（替身：作废 CPU 缓存失败）：内容没落进游戏内存，排空打红、回 -1；项不卡在中间状态
+    {   res_fresh();
+        tex_t a = mk_tex(9505, 0, NVN_FORMAT_RG8, 64, 64, 1, 0);
+        gland_gpu_write(&a, 1);
+        const int red0 = g_red_lines; g_auto_done = 1; g_rb_inval_fail = 1;
+        CHECK(rp_snap_drain(1000000000ull) == -1 && g_red_lines == red0 + 2 && strstr(g_last_red, "卡在未落 READY") && all_zero(a.mem, a.L.size));
+        g_auto_done = 0; g_rb_inval_fail = 0;
+        rp_tex_land_pending(pend); CHECK(pend[0] == 0 && pend[1] == 0 && pend[2] == 0); }
+    // ⑥ 线性回写待推项：GPU 写的那次提交池镜像解析不了，留到下次提交再试。排空交空提交推，做完由缓冲落地写回：有效字节 = GPU 内容、填充不动
+    {   res_fresh();
+        tex_t u = lwb_tex(9504, 0x10000, NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET);
+        nvn_be_pool_add(g_tmem, sizeof g_tmem);
+        g_block_buf_resolve = 1;
+        nvn_be_sub_begin(); CHECK(rp_tex_resolve(&u, &g_fake_cmd) != NULL); rp_tex_mark_gpu_written(&u); nvn_be_sub_commit();
+        g_block_buf_resolve = 0; fake_complete(NVN_GPU_DONE_OK);
+        rp_tex_land_pending(pend); CHECK(pend[3] == 1 && lwb_untouched(&u));
+        const int red0 = g_red_lines; g_auto_done = 1;
+        CHECK(rp_snap_drain(1000000000ull) == 0 && g_red_lines == red0);
+        g_auto_done = 0;
+        rp_tex_land_pending(pend); CHECK(pend[3] == 0 && lwb_landed(&u) && rp_buf_gpu_unlanded() == 0);
+        nvn_be_tex_release(&u); nvn_be_alias_drop_pool(&g_tp); nvn_be_pool_del(g_tmem); }
+    g_flag_gland = 0; g_buf_cpu_auto = cpu_auto; g_tb_fill = tb; g_caps_readback[2] = rb2; g_auto_done = ad; res_fresh();
+    printf("snap-drain: 栅栏超时 / 在途落回超时 / 强制落 CAND / 之后平时落回 / 暂存读不出打红 / 推线性回写 已核\n");
+}
+static void t_snap_seq(void) {   // 栅栏回拨：发出值与完成值都设成存档时的值，之前的算完成、之后的不算
+    fake_complete(NVN_GPU_DONE_OK);
+    const uint64_t f0 = nvn_be_last_fence(); CHECK(rp_fence_done(f0));
+    rp_snap_seq_set(1000);
+    CHECK(nvn_be_last_fence() == 1000 && rp_fence_done(1000) && !rp_fence_done(1001));
+    rp_snap_seq_set(f0);   // 还原，后面的用例接着用
+    CHECK(nvn_be_last_fence() == f0 && rp_fence_done(f0));
+}
+static void t_snap_ticket(void) {   // 出图票号回拨：存档时票号之前的这一圈都有确定答复（丢了），下一次出图接着往后取
+    rp_present_reset();
+    rp_present_snap_set(500);
+    CHECK(rp_present_ticket_now() == 500 && nvn_be_presented_time(500) == -1 && nvn_be_presented_time(450) == -1);
+    CHECK(nvn_be_present(NULL, 0, NULL) == 501 && rp_present_ticket_now() == 501);
+    rp_present_reset();
+}
+static void t_snap_texaddr(void) {   // 贴图序号 → 对象地址：存、清表、载回只登记地址在游戏窗口里且对象序号对得上的
+    static tex_t win[4]; memset(win, 0, sizeof win);   // 测试用「游戏窗口」：[win, win + 4)
+    win[1].serial = 7; win[2].serial = 9;
+    const uint64_t wb = (uint64_t)(uintptr_t)win, ws = sizeof win;
+    nvn_be_tex_init(&win[1]); nvn_be_tex_init(&win[2]);
+    CHECK(rp_tex_live_addr(7) == &win[1] && rp_tex_live_addr(9) == &win[2] && rp_tex_live_addr(8) == NULL && rp_tex_is_live(7));
+    FILE *f = tmpfile(); CHECK(f != NULL); if (!f) return;
+    CHECK(rp_snap_texaddr_save(f) == 0);
+    nvn_be_tex_release(&win[1]); nvn_be_tex_release(&win[2]);
+    CHECK(rp_tex_live_addr(7) == NULL && !rp_tex_is_live(9));
+    rewind(f); CHECK(rp_snap_texaddr_load(f, wb, ws) == 2);
+    CHECK(rp_tex_live_addr(7) == &win[1] && rp_tex_live_addr(9) == &win[2] && rp_tex_is_live(7) && rp_tex_is_live(9));
+    nvn_be_tex_release(&win[1]); nvn_be_tex_release(&win[2]);
+    win[2].serial = 8;   // 对象序号对不上：不登记、打红
+    const int red0 = g_red_lines;
+    rewind(f); CHECK(rp_snap_texaddr_load(f, wb, ws) == 1 && g_red_lines == red0 + 1 && strstr(g_last_red, "【红】"));
+    CHECK(rp_tex_live_addr(7) == &win[1] && rp_tex_live_addr(9) == NULL && rp_tex_live_addr(8) == NULL);
+    nvn_be_tex_release(&win[1]);
+    rewind(f); CHECK(rp_snap_texaddr_load(f, wb + sizeof(tex_t) * 2, ws - sizeof(tex_t) * 2) == 0 && g_red_lines == red0 + 3);   // 窗口外的地址：都不登记
+    CHECK(rp_tex_live_addr(7) == NULL);
+    { FILE *g = tmpfile(); CHECK(g != NULL); if (g) { const uint64_t n = 2; fwrite(&n, 8, 1, g); rewind(g); CHECK(rp_snap_texaddr_load(g, wb, ws) == -1); fclose(g); } }   // 读不全
+    fclose(f);
+}
 uint64_t rp_tex_gland_skip_same(void);
 static void t_tex_gpu_land_fast(void) {
     res_fresh(); nvn_unimpl_reset();
@@ -14967,6 +15091,7 @@ int main(int argc, char **argv) {
         t_pass_superset();
         return g_fail != 0;
     }
+    CHECK(rp_tex_live_n() == 0); t_snap_texaddr();   // 放在最前：表里只有这条用例登记的两项（别的用例登记过的贴图对象地址不在它的窗口里，会多出红行）
     t_invalidated_attachment_pin();
     t_registered_view_pin();
     t_registered_view_freed_with_storage();
@@ -15003,6 +15128,7 @@ int main(int argc, char **argv) {
     t_gpu_tex_reregister();
     t_tex_gpu_land();
     t_tex_gpu_land_eager();
+    t_snap_drain(); t_snap_seq(); t_snap_ticket();
     t_tex_gpu_land_fast();
     t_linear_wb_land(); t_linear_wb_retry(); t_linear_rt_upload(); t_linear_cpu_no_access_upload(); t_linear_rt_video_pool_upload();
     t_tex_gpu_land_pool_wake();

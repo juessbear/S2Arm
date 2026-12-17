@@ -148,6 +148,8 @@ float rp_pass_rscale(void);            // 内部分辨率：当前开着的通�
 void rp_present_set_surface(nvn_gpu_surface s, int display_hz);   // 平台件：窗口挂上（s 非空）/ 摘下（NULL）
 void rp_present_stats(uint64_t *shown, uint64_t *dropped);
 void rp_present_reset(void);
+uint64_t rp_present_ticket_now(void);       // 即时存档：已发出的出图票号
+void rp_present_snap_set(uint64_t ticket);   // 即时存档恢复：票号回拨到存档时，(ticket - 256, ticket] 记「丢了」
 void rp_present_tc_note(uint64_t wall_ns, uint64_t cpu_ns);   // 上屏线程 CPU：记一次成功上屏（rp_present.c，宿主单测直接驱动）
 void rp_present_tc_take(uint64_t out[4]);                      // 取走窗口累计：墙钟纳秒、CPU 纳秒、同线程样本、跨线程样本
 
@@ -278,6 +280,8 @@ uint64_t rp_sub_fence(void);        // 正在回放的这次提交最后一段�
 uint64_t rp_fx_report_types(void);  // 诊断读数：上次调用以来计数器报告用到的类型（位图，取完清零）
 int rp_res_new_sizes_take(void);     // 诊断读数：上次调用以来新建贴图的宽高有几种（最多数到 64，取完清零）
 int rp_fence_done(uint64_t f);       // 栅栏值 f 及之前交出去的活显卡都做完了
+int rp_snap_drain(uint64_t timeout_ns);   // 即时存档：严格排空（栅栏做完、GPU 写回游戏内存的落回全部落完），0 = 排空，-1 = 超时 / 失败（已打红）
+void rp_snap_seq_set(uint64_t fence);      // 即时存档恢复：发出值与完成值都设成存档时的栅栏值
 extern int rp_split_draws;       // 中途交段：每段的笔数（见 rp_exec.c）
 extern int rp_split_pass_draws, rp_split_pass_max;   // 超长通道中途先交：每段笔数、每次提交最多切几次（见 rp_exec.c pass_split）
 uint64_t rp_seg_serial(void);   // 第几个后端段：段里的暂存内容（arena 切片）只在同一段里能复用
