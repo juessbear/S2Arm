@@ -172,3 +172,46 @@ int rp_snap_restore(const char *dir) {
     nvn_plat_log(NVN_PLAT_LOG_INFO, "snap", m);
     return 0;
 }
+
+// 存档截图（android/native/nvn/nvn_snap_android.c nvn_snap_grab 调）：rp_snap_grab 登记一次请求，等下一次出图（nvn_be_present_prepare → rp_snap_grab_present）
+//   交来整张出图贴图的 RGB（每像素 3 字节，malloc，归调用方）。同一时刻只收一个请求，后来的调用方排队；出图那边没有请求时只做一次原子读
+static pthread_mutex_t g_sg_one = PTHREAD_MUTEX_INITIALIZER, g_sg_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_sg_cv = PTHREAD_COND_INITIALIZER;
+static _Atomic int g_sg_req;   // 有请求等着下一次出图
+static uint64_t g_sg_gen; static int g_sg_wait, g_sg_done; static uint8_t *g_sg_rgb; static uint32_t g_sg_w, g_sg_h; static char g_sg_why[160];   // 以下持 g_sg_mu
+void rp_snap_grab_present(const tex_t *t) {
+    if (!atomic_load_explicit(&g_sg_req, memory_order_acquire)) return;
+    pthread_mutex_lock(&g_sg_mu); const int mine = atomic_exchange(&g_sg_req, 0); const uint64_t gen = g_sg_gen; pthread_mutex_unlock(&g_sg_mu);
+    if (!mine) return;
+    char why[160] = ""; uint8_t *rgb = NULL; const uint32_t w = t ? t->d.width : 0, h = t ? t->d.height : 0; const int f = t ? t->d.format : 0;
+    const int bgr = f == NVN_FORMAT_BGRA8 || f == NVN_FORMAT_BGRA8_SRGB;
+    if (!t) snprintf(why, sizeof why, "出图没有贴图");
+    else if (!bgr && f != NVN_FORMAT_RGBA8 && f != NVN_FORMAT_RGBA8_SRGB && f != NVN_FORMAT_RGBX8) snprintf(why, sizeof why, "出图格式 %#x 不出截图", f);
+    else {
+        const char *e = "";
+        rp_read_texels_lock_held(1); uint8_t *px = frec_present_px(t, &e); rp_read_texels_lock_held(0);   // 这里持着提交锁（hle_nvn.c nvnQueuePresentTexture，同帧录 frec_dump）
+        if (!px) snprintf(why, sizeof why, "出图 %ux%u 读不回（%s）", w, h, e);
+        else if (!(rgb = malloc((size_t)w * h * 3))) snprintf(why, sizeof why, "截图缓冲分配不了");
+        else for (size_t i = 0, n = (size_t)w * h; i < n; i++) { rgb[i * 3] = px[i * 4 + (bgr ? 2 : 0)]; rgb[i * 3 + 1] = px[i * 4 + 1]; rgb[i * 3 + 2] = px[i * 4 + (bgr ? 0 : 2)]; }
+        free(px);
+    }
+    pthread_mutex_lock(&g_sg_mu);
+    if (g_sg_wait && g_sg_gen == gen) { g_sg_rgb = rgb; rgb = NULL; g_sg_w = w; g_sg_h = h; memcpy(g_sg_why, why, sizeof why); g_sg_done = 1; pthread_cond_broadcast(&g_sg_cv); }
+    pthread_mutex_unlock(&g_sg_mu);
+    free(rgb);   // 等的人已经超时走了
+}
+int rp_snap_grab(uint8_t **rgb, uint32_t *w, uint32_t *h, uint64_t wait_ns) {
+    *rgb = NULL; *w = *h = 0;
+    pthread_mutex_lock(&g_sg_one); pthread_mutex_lock(&g_sg_mu);
+    g_sg_gen++; g_sg_done = 0; g_sg_wait = 1; g_sg_rgb = NULL; g_sg_why[0] = 0; atomic_store(&g_sg_req, 1);
+    struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);   // 条件变量缺省按 CLOCK_REALTIME 计时
+    { const uint64_t ns = (uint64_t)dl.tv_nsec + wait_ns; dl.tv_sec += (time_t)(ns / 1000000000ull); dl.tv_nsec = (long)(ns % 1000000000ull); }
+    while (!g_sg_done && pthread_cond_timedwait(&g_sg_cv, &g_sg_mu, &dl) != ETIMEDOUT) {}
+    const int done = g_sg_done; uint8_t *got = g_sg_rgb; const uint32_t gw = g_sg_w, gh = g_sg_h; char why[160]; memcpy(why, g_sg_why, sizeof why);
+    g_sg_wait = 0; g_sg_rgb = NULL; atomic_store(&g_sg_req, 0);
+    pthread_mutex_unlock(&g_sg_mu); pthread_mutex_unlock(&g_sg_one);
+    if (!done) return rs_red("截图：%.0f 毫秒内没等到下一次出图", (double)wait_ns / 1e6);
+    if (!got) return rs_red("截图：%s", why);
+    *rgb = got; *w = gw; *h = gh;
+    return 0;
+}

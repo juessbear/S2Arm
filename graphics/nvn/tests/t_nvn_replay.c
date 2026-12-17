@@ -3191,6 +3191,50 @@ static void t_snap_restore(void) {
     memcpy(&rp_S, &S1, sizeof rp_S); memcpy(&rp_R, &R1, sizeof rp_R); g_win_b = g_win_s = 0;
     g_buf_cpu_auto = cpu_auto; g_tb_fill = tb; g_auto_done = ad; rp_present_reset(); res_fresh();
 }
+// 即时存档截图（rp_snap.inc rp_snap_grab / rp_snap_grab_present）：另一条线程登记请求、等下一次出图，这边像游戏线程那样反复过 nvn_be_present_prepare（t 为空 = 没有出图）
+int rp_snap_grab(uint8_t **rgb, uint32_t *w, uint32_t *h, uint64_t wait_ns);
+struct snap_grab_arg { uint64_t wait_ns; int rc; uint8_t *rgb; uint32_t w, h; _Atomic int done; };
+static void *snap_grab_th(void *p) { struct snap_grab_arg *a = p; a->rc = rp_snap_grab(&a->rgb, &a->w, &a->h, a->wait_ns); atomic_store(&a->done, 1); return NULL; }
+static int snap_grab_run(const tex_t *t, struct snap_grab_arg *a) {
+    pthread_t th; a->rc = -9; a->rgb = NULL; a->w = a->h = 0; atomic_store(&a->done, 0);
+    CHECK(pthread_create(&th, NULL, snap_grab_th, a) == 0);
+    while (!atomic_load(&a->done)) { if (t) nvn_be_present_prepare(t); usleep(1000); }
+    pthread_join(th, NULL); return a->rc;
+}
+static void t_snap_grab(void) {
+    const int cpu_auto = g_buf_cpu_auto, tb = g_tb_fill, ad = g_auto_done; const uint32_t rb2 = g_caps_readback[2];
+    res_fresh(); nvn_unimpl_reset(); g_buf_cpu_auto = 1; g_auto_done = 1; g_tb_fill = 1; g_tb_xor = 0; g_caps_readback[2] = NVN_FORMAT_BGRA8;
+    nvn_be_pool_add(g_tmem, sizeof g_tmem);
+    struct snap_grab_arg a = {.wait_ns = 1000000000ull};
+    // snap-grab：4×2 BGRA8 出图贴图，替身读回给 gpu_byte(0, 0, 0, 0, 行, 字节)。期望第 (y, x) 像素 RGB = (gpu_byte(y, 4x+2), gpu_byte(y, 4x+1), gpu_byte(y, 4x))：R、B 对调，手算不经被测实现
+    {   tex_t t = mk_tex(9721, 0, NVN_FORMAT_BGRA8, 4, 2, 1, 0); rt_gpu_tex(&t);
+        const int nt0 = g_ntb, red0 = g_red_lines;
+        const int rc = snap_grab_run(&t, &a); int same = rc == 0 && a.w == 4 && a.h == 2 && a.rgb != NULL;
+        for (uint32_t y = 0; same && y < 2; y++) for (uint32_t x = 0; same && x < 4; x++) {
+            const uint8_t *p = a.rgb + (y * 4 + x) * 3;
+            same = p[0] == gpu_byte(0, 0, 0, 0, y, 4 * x + 2) && p[1] == gpu_byte(0, 0, 0, 0, y, 4 * x + 1) && p[2] == gpu_byte(0, 0, 0, 0, y, 4 * x); }
+        printf("snap-grab：rc=%d %ux%u 首像素 %02x %02x %02x（期望 %02x %02x %02x）读回 %d 次 红行 +%d\n", rc, a.w, a.h, a.rgb ? a.rgb[0] : 0, a.rgb ? a.rgb[1] : 0, a.rgb ? a.rgb[2] : 0,
+               gpu_byte(0, 0, 0, 0, 0, 2), gpu_byte(0, 0, 0, 0, 0, 1), gpu_byte(0, 0, 0, 0, 0, 0), g_ntb - nt0, g_red_lines - red0);
+        CHECK(same && g_ntb == nt0 + 1 && g_red_lines == red0); free(a.rgb);
+        // snap-grab-idle：没有请求时过出图：替身读回一次也不发生
+        const int nt1 = g_ntb; for (int i = 0; i < 3; i++) nvn_be_present_prepare(&t);
+        CHECK(g_ntb == nt1);
+        nvn_be_tex_release(&t); }
+    // snap-grab-timeout：没有出图，等 50 毫秒：回 -1、打红
+    {   const int red0 = g_red_lines; a.wait_ns = 50000000ull;
+        const int rc = snap_grab_run(NULL, &a);
+        printf("snap-grab-timeout：rc=%d %s\n", rc, g_last_red);
+        CHECK(rc == -1 && !a.rgb && g_red_lines == red0 + 1 && strstr(g_last_red, "【红】") && strstr(g_last_red, "没等到")); }
+    // snap-grab-format：RGB10A2 出图：回 -1、打红「出图格式 0x3d 不出截图」，不读回
+    {   tex_t t = mk_tex(9722, 0, NVN_FORMAT_RGB10A2, 4, 2, 1, 0); rt_gpu_tex(&t);
+        const int nt0 = g_ntb, red0 = g_red_lines; a.wait_ns = 1000000000ull;
+        const int rc = snap_grab_run(&t, &a);
+        printf("snap-grab-format：rc=%d %s\n", rc, g_last_red);
+        CHECK(rc == -1 && !a.rgb && g_ntb == nt0 && g_red_lines == red0 + 1 && strstr(g_last_red, "出图格式 0x3d 不出截图"));
+        nvn_be_tex_release(&t); }
+    nvn_be_alias_drop_pool(&g_tp); nvn_be_pool_del(g_tmem);
+    g_caps_readback[2] = rb2; g_buf_cpu_auto = cpu_auto; g_tb_fill = tb; g_auto_done = ad; rp_present_reset(); res_fresh();
+}
 uint64_t rp_tex_gland_skip_same(void);
 static void t_tex_gpu_land_fast(void) {
     res_fresh(); nvn_unimpl_reset();
@@ -15401,7 +15445,7 @@ int main(int argc, char **argv) {
     t_gpu_tex_reregister();
     t_tex_gpu_land();
     t_tex_gpu_land_eager();
-    t_snap_drain(); t_snap_seq(); t_snap_ticket(); t_snap_save(); t_snap_restore();
+    t_snap_drain(); t_snap_seq(); t_snap_ticket(); t_snap_save(); t_snap_restore(); t_snap_grab();
     t_tex_gpu_land_fast();
     t_linear_wb_land(); t_linear_wb_retry(); t_linear_rt_upload(); t_linear_cpu_no_access_upload(); t_linear_rt_video_pool_upload();
     t_tex_gpu_land_pool_wake();

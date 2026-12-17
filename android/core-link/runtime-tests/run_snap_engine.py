@@ -155,15 +155,60 @@ if r.returncode == 0 and arm_def:
         r = subprocess.run([str(tm), when, want], capture_output=True, text=True, timeout=30, env=clean_env | env)
         record(label, r, r.returncode == 0)
 
-# nogfx：图形存档占位（不设 / 非 "1" 回 -1；恰好 "1" 回 0；三种都打【红】）
+# nogfx：图形存档入口（S2A_SNAP_NO_GFX 恰好 "1" 回 0 并打【红】；不设 / 非 "1" 转给回放核，替身 rp_snap_save / rp_snap_restore 回 7）
 ng = out / 'snap-nogfx'
-r = subprocess.run([a.cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror'] + inc + [str(test.with_name('snap_nogfx_test.c')), str(root / 'android/native/nvn/nvn_snap_android.c'), '-o', str(ng)], capture_output=True, text=True)
+r = subprocess.run([a.cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror'] + inc + [str(test.with_name('snap_nogfx_test.c')), str(root / 'android/native/nvn/nvn_snap_android.c'), '-o', str(ng), '-lz'], capture_output=True, text=True)
 record('nogfx-build', r, r.returncode == 0)
 if r.returncode == 0:
     for fn in ['save', 'restore']:
-        for label, want, env in [('unset', '-1', {}), ('1', '0', {'S2A_SNAP_NO_GFX': '1'}), ('true', '-1', {'S2A_SNAP_NO_GFX': 'true'}), ('empty', '-1', {'S2A_SNAP_NO_GFX': ''}), ('11', '-1', {'S2A_SNAP_NO_GFX': '11'})]:
+        for label, want, env in [('unset', '7', {}), ('1', '0', {'S2A_SNAP_NO_GFX': '1'}), ('true', '7', {'S2A_SNAP_NO_GFX': 'true'}), ('empty', '7', {'S2A_SNAP_NO_GFX': ''}), ('11', '7', {'S2A_SNAP_NO_GFX': '11'})]:
             r = subprocess.run([str(ng), fn, want], capture_output=True, text=True, timeout=30, env=clean_env | env)
-            record(f'nogfx-{fn}-{label}', r, r.returncode == 0 and '【红】' in r.stderr)
+            record(f'nogfx-{fn}-{label}', r, r.returncode == 0 and (want == '7') != ('【红】' in r.stderr))
+
+# png：截图写 PNG、cover-fit 缩略图、缩略图源路径不对、恢复时图形会话没开（snap_png_test.c 收进 nvn_snap_android.c 测 static 函数）。PNG 按规范在这里解开：
+#   签名、块序 IHDR / IDAT / IEND、每块 CRC（zlib.crc32(类型 + 内容)）、IHDR 宽高位深类型、IDAT 解压后每行首字节 0（滤波 0）
+import struct, zlib
+def png_read(path):
+    b = pathlib.Path(path).read_bytes()
+    if b[:8] != b'\x89PNG\r\n\x1a\n': raise ValueError('签名不对')
+    pos, chunks = 8, []
+    while pos < len(b):
+        n = int.from_bytes(b[pos:pos + 4], 'big'); typ, data = b[pos + 4:pos + 8], b[pos + 8:pos + 8 + n]
+        if zlib.crc32(typ + data) != int.from_bytes(b[pos + 8 + n:pos + 12 + n], 'big'): raise ValueError(f'{typ!r} 块 CRC 不对')
+        chunks.append((typ, data)); pos += 12 + n
+    if [t for t, _ in chunks] != [b'IHDR', b'IDAT', b'IEND']: raise ValueError(f'块序 {[t for t, _ in chunks]}')
+    w, h, depth, ctype, comp, filt, inter = struct.unpack('>IIBBBBB', chunks[0][1])
+    if (depth, ctype, comp, filt, inter) != (8, 2, 0, 0, 0): raise ValueError(f'IHDR 位深 {depth} 类型 {ctype}')
+    raw = zlib.decompress(chunks[1][1]); stride = w * 3 + 1
+    if len(raw) != h * stride: raise ValueError(f'IDAT 解压 {len(raw)} 字节，期望 {h * stride}')
+    if any(raw[y * stride] != 0 for y in range(h)): raise ValueError('行首滤波字节不是 0')
+    return w, h, [raw[y * stride + 1:(y + 1) * stride] for y in range(h)]
+def png_case(exe, case):   # 回 (通过, 说明)
+    d = out / f'png-{case}'; d.mkdir(exist_ok=True)
+    for f in d.iterdir(): f.unlink()
+    src, oth, dst = d / 'a_last.png', d / 'other.png', d / 'thumb.png'
+    args = {'png-write': [src], 'png-thumb': [src, dst], 'png-thumb-wrong-src': [src, oth, dst], 'restore-no-session': []}[case]
+    r = subprocess.run([str(exe), case] + [str(x) for x in args], capture_output=True, text=True, timeout=30, env=clean_env)
+    if r.returncode: return False, f'退出 {r.returncode}：{r.stderr}'
+    try:
+        if case == 'png-write':
+            w, h, rows = png_read(src); want = bytes((i * 13 + 5) & 0xFF for i in range(18))
+            return (w, h) == (3, 2) and b''.join(rows) == want, f'{w}x{h} {b"".join(rows).hex()}（期望 3x2 {want.hex()}）'
+        if case == 'png-thumb':   # 8×4 盖满 4×4：按高放大 1 倍 → 8×4，居中裁 4 列（源第 2–5 列）→ 左 2 列 (200,0,0)、右 2 列 (0,0,100)
+            w, h, rows = png_read(dst); px = [[tuple(row[x * 3:x * 3 + 3]) for x in range(w)] for row in rows]
+            ok = (w, h) == (4, 4) and all(px[y][x] == ((200, 0, 0) if x < 2 else (0, 0, 100)) for y in range(4) for x in range(4))
+            return ok, f'{w}x{h} {px}'
+        if case == 'png-thumb-wrong-src': return '【红】' in r.stderr and not dst.exists(), r.stderr
+        return '【红】' in r.stderr and '图形会话没开' in r.stderr, r.stderr
+    except ValueError as e: return False, str(e)
+PNG_CASES = ['png-write', 'png-thumb', 'png-thumb-wrong-src', 'restore-no-session']
+png_cmd = [a.cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror'] + inc + ['@SRC', '-o', '@OUT', '-lz']
+png_exe = out / 'snap-png'
+r = subprocess.run([x.replace('@SRC', str(test.with_name('snap_png_test.c'))).replace('@OUT', str(png_exe)) for x in png_cmd], capture_output=True, text=True)
+record('png-build', r, r.returncode == 0)
+if r.returncode == 0:
+    for case in PNG_CASES:
+        ok, why = png_case(png_exe, case); record(case, subprocess.CompletedProcess([], 0 if ok else 1, '', why + '\n'), ok)
 
 # nvn-handout：hle_nvn.c 真编真链（-D__ANDROID__，其余符号放过），查安卓 NVN 取函数地址的登记与恢复时按名字回桩。
 #   宿主没有 clang：gcc 不认 snapfmt.h 的 __builtin_dump_struct（只用于布局指纹，本段不走），用宏吃掉；名字表照 gen_nvn_names.cmake 的格式从 names.txt 生成（没有 cmake 的机器也能跑）
@@ -365,7 +410,24 @@ try:
     mut('timer-no-switch', snapc, 'if (!at || !*at || !s2a_snap_saving()) return;', 'if (!at || !*at) return;', tcmd, [(['early', '0'], d0), (['late', '0'], {})])
     mut('timer-no-once', snapc, 'if (atomic_exchange(&g_snap_timer_armed, 1)) return;', '', tcmd, [(['late', '1'], {'S2A_TEST_SNAP_PROP': '1'})])
     gcmd = [a.cc, '-std=gnu11'] + inc + [str(test.with_name('snap_nogfx_test.c')), '@SRC', '-o', '@OUT']
-    mut('nogfx-any-nonempty', root / 'android/native/nvn/nvn_snap_android.c', 'return v && !strcmp(v, "1");', 'return v && *v;', gcmd, [(['save', '-1'], {'S2A_SNAP_NO_GFX': 'true'})])
+    gcmd = [x for x in gcmd] + ['-lz']
+    mut('nogfx-any-nonempty', root / 'android/native/nvn/nvn_snap_android.c', 'return v && !strcmp(v, "1");', 'return v && *v;', gcmd, [(['save', '7'], {'S2A_SNAP_NO_GFX': 'true'})])
+    # png：变异 nvn_snap_android.c（snap_png_test.c 收进的是变异体），对应用例必须被 png_case 拒：CRC 不含类型 / 行首滤波写 1 → png-write；
+    #   缩略图不居中（从左边裁）→ png-thumb；不核源路径 → png-thumb-wrong-src；不查图形会话 → restore-no-session
+    def png_mut(name, old, new, case):
+        sa = root / 'android/native/nvn/nvn_snap_android.c'; t = sa.read_text(); assert t.count(old) == 1, f'{name}: {old!r} 出现 {t.count(old)} 次'
+        md = out / f'mut-{name}'; (md / 'android/native/nvn').mkdir(parents=True, exist_ok=True); (md / 'android/core-link/runtime-tests').mkdir(parents=True, exist_ok=True)
+        (md / 'android/native/nvn/nvn_snap_android.c').write_text(t.replace(old, new))
+        tsrc = md / 'android/core-link/runtime-tests/snap_png_test.c'; tsrc.write_text(test.with_name('snap_png_test.c').read_text())
+        exe = md / 'snap-png'
+        b = subprocess.run([x.replace('@SRC', str(tsrc)).replace('@OUT', str(exe)) for x in png_cmd], capture_output=True, text=True)
+        if b.returncode: neg.append((name, False)); print(b.stderr); return
+        neg.append((name, not png_case(exe, case)[0]))
+    png_mut('png-crc-no-type', 'crc32(crc32(0L, Z_NULL, 0), (const Bytef *)typ, 4)', 'crc32(0L, Z_NULL, 0)', 'png-write')
+    png_mut('png-filter-1', 'row[0] = 0;', 'row[0] = 1;', 'png-write')
+    png_mut('thumb-no-center', 'ox = (sw * k - w) / 2', 'ox = 0', 'png-thumb')
+    png_mut('thumb-any-src', 'if (!g_grab_path[0] || strcmp(src, g_grab_path))', 'if (!g_grab_path[0])', 'png-thumb-wrong-src')
+    png_mut('restore-no-session-check', 'if (!nvk_session_ready || !nvk_session_ready())', 'if (!nvk_session_ready)', 'restore-no-session')
     # nvn-handout：安卓不登记 → nvn-roundtrip 必须红；没包也回槽里的裸实现 → nvn-before-xwrap 必须红
     hle = nvn_dir / 'hle_nvn.c'
     mut('nvn-no-register', hle, '"nvn:%s:f", name); s2a_snap_handout_id(', '"nvn:%s:f", name); (void)(', nvn_cmd, [(['nvn-roundtrip'], {})])

@@ -242,7 +242,8 @@ static void on_shown(void *user, const nvn_gpu_shown *s) {   // 持 g_pmu 的 pr
 
 // This backend resolves initial storage synchronously in rp_present_view below;
 // there is no handoff to a separate presentation thread to prepare for.
-void nvn_be_present_prepare(const tex_t *t) { (void)t; }
+// 前端持提交锁调这里；只接即时存档截图（rp_snap.inc），没有请求时只做一次原子读
+void nvn_be_present_prepare(const tex_t *t) { rp_snap_grab_present(t); }
 // 按游戏申请的帧率分段（rp_fps_seg.h）：前端每次上屏前交来此刻的交换间隔与设它的时刻；只进「分时（目标帧率）」日志，不改上屏节拍。
 static _Atomic int g_tgt_itv = 1;
 static _Atomic uint64_t g_tgt_set_ns;

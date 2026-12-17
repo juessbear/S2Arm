@@ -153,9 +153,11 @@ if(ANDROID)
         # 要装载器的模块表（game 模式才有）和共用前端（VK 引擎才编）都在，所以放在这里而不是前端源列表。
         if(S2A_ANDROID_VK_ENGINE)
             target_sources(s2arm_android PRIVATE native/nvn/nvn_drvinfo_android.c)
-            # 即时存档的图形层占位（阶段 4 换真实现）：snapshot.c 弱引用 nvn_snap_save / nvn_snap_restore，没有它存档会悄悄少一层；占位存 / 恢复都失败并打红（只有调试开关 S2A_SNAP_NO_GFX=1 跳过）。
-            #   鸿蒙的游戏目标（ohos/native）经 Runtime.cmake 也编 snapshot.c，只是不链这份图形占位；鸿蒙开关恒关
+            # 即时存档的图形层入口：snapshot.c 弱引用 nvn_snap_save / nvn_snap_restore / nvn_snap_grab / nvn_snap_thumb，没有它存档会悄悄少一层；存 / 恢复转给回放核
+            #   （graphics/nvn/replay/rp_snap.inc，调试开关 S2A_SNAP_NO_GFX=1 跳过），截图与缩略图写 PNG 要 zlib（NDK 自带 libz）。
+            #   鸿蒙的游戏目标（ohos/native）经 Runtime.cmake 也编 snapshot.c，只是不链这份图形入口；鸿蒙开关恒关
             target_sources(s2arm_android PRIVATE native/nvn/nvn_snap_android.c)
+            target_link_libraries(s2arm_android PRIVATE z)
             # Switch 2：宿主触发的 SystemEvent 与 nn::vi::GetDisplayVsyncEvent 的宿主实现（构造函数登记进 nvn2.c 的接管表；不链则游戏走 sdk 原路径要 nn::gs，
             #   起局后崩，D-3XCK）。要装载器的 guest_sym（game 模式才有），所以同 nvn_drvinfo_android.c 放这里，不进共用前端源列表
             target_sources(s2arm_android PRIVATE ../graphics/nvn/gfx/nvn/nvn2_vi.c)

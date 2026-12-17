@@ -150,6 +150,7 @@ void rp_present_stats(uint64_t *shown, uint64_t *dropped);
 void rp_present_reset(void);
 uint64_t rp_present_ticket_now(void);       // 即时存档：已发出的出图票号
 void rp_present_snap_set(uint64_t ticket);   // 即时存档恢复：票号回拨到存档时，(ticket - 256, ticket] 记「丢了」
+void rp_snap_grab_present(const tex_t *t);   // rp_snap.inc：nvn_be_present_prepare 第一行调；有存档截图请求时读回这张出图交给等着的人，没有请求只做一次原子读
 void rp_present_tc_note(uint64_t wall_ns, uint64_t cpu_ns);   // 上屏线程 CPU：记一次成功上屏（rp_present.c，宿主单测直接驱动）
 void rp_present_tc_take(uint64_t out[4]);                      // 取走窗口累计：墙钟纳秒、CPU 纳秒、同线程样本、跨线程样本
 
