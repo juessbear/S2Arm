@@ -113,7 +113,70 @@ static void pending_stress(void) {
            PENDING_STRESS_ROUNDS, PENDING_STRESS_ROUNDS * 2, pending_hits);
 }
 
+// s2a_source_export（即时存档 gfx_sources.bin / 帧录 sources.bin）：交出的每条与存进去的逐字节相同；回调在库锁外（回调里查库不自锁）
+struct ex_rec { uint8_t key[8]; uint32_t ai, cb, clb; uint8_t code[0x200], ctl[S2A_SOURCE_CONTROL_BYTES]; };
+struct ex_ctx { struct ex_rec r[8]; int n, fail_at, lookups; };
+static int ex_cb(void *p, const uint8_t key[8], uint32_t ai, const uint8_t *code, uint32_t cb, const uint8_t *ctl, uint32_t clb) {
+    struct ex_ctx *c = p;
+    c->lookups += s2a_source_has(key);   // 回调里再取库锁：持锁回调会在这里卡死
+    if (c->n < 8 && cb <= sizeof c->r[0].code && clb <= sizeof c->r[0].ctl) {
+        struct ex_rec *r = &c->r[c->n]; memcpy(r->key, key, 8); r->ai = ai; r->cb = cb; r->clb = clb; memcpy(r->code, code, cb); memcpy(r->ctl, ctl, clb);
+    }
+    c->n++;
+    return c->fail_at && c->n == c->fail_at;
+}
+static void export_cases(void) {
+    static struct ex_ctx c;
+    memset(&c, 0, sizeof c);
+    CHECK(s2a_source_export(ex_cb, &c) == 0 && c.n == 0, "export: empty store -> 0, no callback");
+    enum { NB = 0x200 };
+    static uint8_t code[2][NB], ctl[2][S2A_SOURCE_CONTROL_BYTES];
+    uint8_t key[2][8];
+    for (int k = 0; k < 2; k++) {
+        for (int i = 0; i < NB; i++) code[k][i] = (uint8_t)(i * (k ? 29 : 11) + 3 + k);
+        for (unsigned i = 0; i < S2A_SOURCE_CONTROL_BYTES; i++) ctl[k][i] = (uint8_t)(i * (k ? 5u : 9u) + 1);
+        uint32_t nb = NB; memcpy(ctl[k] + 0x704, &nb, 4);
+        make_key(code[k], NB, ctl[k], S2A_SOURCE_CONTROL_BYTES, key[k]);
+    }
+    // 同一 key 两个数组下标（同一份内容绑在 0、4）+ 另一个 key：三条，按登记先后交出
+    CHECK(s2a_source_keep(key[0], 0, code[0], NB, ctl[0], S2A_SOURCE_CONTROL_BYTES) == 0 &&
+          s2a_source_keep(key[0], 4, code[0], NB, ctl[0], S2A_SOURCE_CONTROL_BYTES) == 0 &&
+          s2a_source_keep(key[1], 2, code[1], NB, ctl[1], S2A_SOURCE_CONTROL_BYTES) == 0, "export: keep 3 entries");
+    struct s2a_source_pin_ref pin; struct s2a_source_entry_view av; memset(&av, 0, sizeof av);
+    CHECK(s2a_source_pin_key(key[1], &pin) == 0 && s2a_source_acquire(key[1], &av) == 1, "export: pin + acquire key b before export");
+    struct s2a_source_pin_stats ps0, ps1; s2a_source_pin_stats(&ps0);
+    memset(&c, 0, sizeof c);
+    const int got = s2a_source_export(ex_cb, &c);
+    printf("source export: rc=%d callbacks=%d lookups=%d\n", got, c.n, c.lookups);
+    CHECK(got == 3 && c.n == 3 && c.lookups == 3, "export: 3 entries, callback may query the store");
+    static const struct { int k; uint32_t ai; } want[3] = {{0, 0}, {0, 4}, {1, 2}};
+    int same = c.n == 3;
+    for (int i = 0; same && i < 3; i++) {
+        const struct ex_rec *r = &c.r[i]; const int k = want[i].k;
+        same = !memcmp(r->key, key[k], 8) && r->ai == want[i].ai && r->cb == NB && r->clb == S2A_SOURCE_CONTROL_BYTES &&
+               !memcmp(r->code, code[k], NB) && !memcmp(r->ctl, ctl[k], S2A_SOURCE_CONTROL_BYTES);
+    }
+    CHECK(same, "export: key / array index / code / control byte-identical, in keep order");
+    s2a_source_pin_stats(&ps1);
+    CHECK(ps1.pinned_entries == ps0.pinned_entries && ps1.pins == ps0.pins && ps1.unpins == ps0.unpins, "export: program pins unchanged");
+    CHECK(s2a_source_unpin_ref(&pin) == 0, "export: program pin taken before export still releases");
+    s2a_source_release(av.ref);
+    // 导出放回了自己的 pin：清库后三条都回收（没有残留的编译期 pin 让它们变成 retired）
+    s2a_source_clear();
+    uint32_t ne = 9, nbytes = 9; s2a_source_stats(&ne, &nbytes, NULL);
+    CHECK(ne == 0 && nbytes == 0, "export: no leftover pins after export (clear frees all)");
+    // 回调回错：第 2 条就停，整体回 -1，不再回调
+    CHECK(s2a_source_keep(key[0], 0, code[0], NB, ctl[0], S2A_SOURCE_CONTROL_BYTES) == 0 &&
+          s2a_source_keep(key[1], 1, code[1], NB, ctl[1], S2A_SOURCE_CONTROL_BYTES) == 0 &&
+          s2a_source_keep(key[0], 3, code[0], NB, ctl[0], S2A_SOURCE_CONTROL_BYTES) == 0, "export: keep 3 entries again");
+    memset(&c, 0, sizeof c); c.fail_at = 2;
+    CHECK(s2a_source_export(ex_cb, &c) == -1 && c.n == 2, "export: callback error stops at once and returns -1");
+    s2a_source_clear(); s2a_source_stats(&ne, &nbytes, NULL);
+    CHECK(ne == 0 && nbytes == 0, "export: pins released on the error path too");
+}
+
 int main(void) {
+    export_cases();
     pending_stress();
     enum { CODE_BYTES = 0x200 };
     static uint8_t code_a[CODE_BYTES], code_b[CODE_BYTES], ctl_a[S2A_SOURCE_CONTROL_BYTES], ctl_b[S2A_SOURCE_CONTROL_BYTES];

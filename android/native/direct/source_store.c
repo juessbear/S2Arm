@@ -707,6 +707,52 @@ void s2a_source_report(char *buf, size_t cap) {
     pthread_mutex_unlock(&g_mu);
 }
 
+// 即时存档 / 帧录（graphics/nvn/replay/rp_frec.inc frec_src_cb）：按登记先后（seq 升序）逐条交出活条目的 key / 数组下标 / code / control。
+//   锁内只给每条记一次编译期 pin（pins++，同 acquire），放锁后再回调、回调完持锁放回（同 release，retired 的最后一个放回时回收）。
+//   取舍：回调要写文件，持库锁写盘会让着色器线程的 keep / get 等到写完，回调里再调本文件的函数还会自锁；
+//   pin 住的条目不会被淘汰、同 key 同下标重登记时另开新代不顶掉它（s2a_source_keep），所以锁外读 code / control 不用拷贝。
+//   代价：交出期间新登记的条目不在这一份里；pin 期间同 key 同下标的重登记会多占一代，交完放回后照常淘汰。
+//   回调回非 0：立刻停，放回全部 pin，回 -1；成功回交出的条数。
+struct export_ref { uint64_t seq; uint32_t slot; };
+static int export_ref_cmp(const void *a, const void *b) {
+    const uint64_t x = ((const struct export_ref *)a)->seq, y = ((const struct export_ref *)b)->seq;
+    return x < y ? -1 : x > y;
+}
+static void export_unpin(const struct export_ref *r, uint32_t n) {
+    pthread_mutex_lock(&g_mu);
+    for (uint32_t k = 0; k < n; k++) {
+        struct entry *e = &g_entries[r[k].slot];
+        if (e->seq != r[k].seq || !e->pins) continue;
+        e->pins--;
+        if (!e->pins && !e->prog_pins && e->retired) drop(e);
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+int s2a_source_export(int (*cb)(void *ctx, const uint8_t key[8], uint32_t array_index, const uint8_t *code, uint32_t code_bytes,
+                                const uint8_t *control, uint32_t control_bytes), void *ctx) {
+    if (!cb) return -1;
+    struct export_ref *r = (struct export_ref *)malloc(sizeof *r * S2A_SOURCE_SLOTS);
+    if (!r) { source_red("源快照导出失败：分配不出条目表"); return -1; }
+    uint32_t n = 0;
+    pthread_mutex_lock(&g_mu);
+    for (uint32_t i = 0; i < g_count; i++) {
+        struct entry *e = &g_entries[i];
+        if (!live(e) || !e->code || !e->control) continue;
+        e->pins++;
+        r[n].seq = e->seq; r[n].slot = i; n++;
+    }
+    pthread_mutex_unlock(&g_mu);
+    qsort(r, n, sizeof *r, export_ref_cmp);
+    int rc = (int)n;
+    for (uint32_t k = 0; k < n; k++) {
+        const struct entry *e = &g_entries[r[k].slot];
+        if (cb(ctx, e->key, e->array_index, e->code, e->code_bytes, e->control, e->control_bytes)) { rc = -1; break; }
+    }
+    export_unpin(r, n);
+    free(r);
+    return rc;
+}
+
 void s2a_source_clear(void) {
     pthread_mutex_lock(&g_mu);
     for (uint32_t i = 0; i < g_count; i++) {

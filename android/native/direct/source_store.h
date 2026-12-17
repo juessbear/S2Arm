@@ -130,6 +130,9 @@ void s2a_source_stats(uint32_t *entries, uint32_t *bytes, uint32_t *dropped);
 // 一行文本回执（呈现回执用）：调用方只依赖这一个符号，不依赖本文件的结构体布局
 void s2a_source_report(char *buf, size_t cap);
 void s2a_source_clear(void);
+// 按登记先后逐条交出活条目（即时存档 / 帧录的 sources.bin）；回调回非 0 立刻停、回 -1，成功回条数。回调在库锁外跑
+int s2a_source_export(int (*cb)(void *ctx, const uint8_t key[8], uint32_t array_index, const uint8_t *code, uint32_t code_bytes,
+                                const uint8_t *control, uint32_t control_bytes), void *ctx);
 #ifdef __cplusplus
 }
 #endif
