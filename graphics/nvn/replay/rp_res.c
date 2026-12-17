@@ -910,65 +910,76 @@ static unsigned gland_n_locked(uint8_t a, uint8_t b) { unsigned n = 0; for (unsi
 int rp_tex_gland_drain(uint64_t deadline) {
     int rc = 0;
     pthread_mutex_lock(&g_rmu);
-    // ① 在途的（暂存拷贝所在提交的回调还没跑 / 完成线程正在锁外交织）：等回调把它们推成 READY / LANDED / CAND。栅栏发布在回调之前（rp_exec.c sub_done），栅栏到了不算数
-    while (gland_n_locked(GL_STAGING, GL_LANDING)) {
-        if (gd_now() >= deadline) { pthread_mutex_unlock(&g_rmu); return -1; }
-        pthread_mutex_unlock(&g_rmu); gd_nap(); pthread_mutex_lock(&g_rmu);
-    }
-    // ② 未落 CAND：每批合计不超过 GLAND_BUDGET，录进旁路段、交、放锁等完，做完的记 READY（同 gland_sync）
-    while (rc == 0 && gland_n_locked(GL_CAND, GL_CAND)) {
-        pthread_mutex_unlock(&g_rmu);
-        rp_tex_hold_begin();   // 放锁到交段之间，别的线程销毁贴图不当场放后端贴图（同 rp_res_frec_tex_put）
-        nvn_gpu_cmd c = rp_side_begin("snap gland");
-        pthread_mutex_lock(&g_rmu);
-        uint64_t uid[GLAND_N], seq[GLAND_N], budget = 0; unsigned m = 0;
-        for (unsigned i = 0; c && i < g_ngst; i++) {
-            struct gland_st *s = &g_gst[i];
-            const nvn_gpu_tex g = s->x ? s->x->g : s->own;
-            if (s->st != GL_CAND || !g || (m && budget + s->bytes > GLAND_BUDGET)) continue;
-            nvn_gpu_err err = {0};
-            if (s->buf) g_gland_reuse++;
-            else if (!nvn_gpu_ok(gland_buf_create(s->bytes, &s->buf, &err)) || !s->buf) { s->buf = NULL; continue; }
-            for (uint32_t lv = 0; lv < s->nlv; lv++) {
-                const uint32_t w = s->t.d.width >> lv ? s->t.d.width >> lv : 1, hh = s->t.d.height >> lv ? s->t.d.height >> lv : 1;
-                NVNcopyRegion r = {0, 0, 0, (int32_t)w, (int32_t)hh, 1};
-                nvn_gpu_copy_tex_buf(c, g, lv, 0, &r, s->buf, s->off[lv], s->pitch[lv], s->pitch[lv] * hh);
+    // 一轮 ①②③ 做完还有项就再来一轮：暂存在途 / 做完未落 / 锁外交织时又被 GPU 写过的项（gland_note 记 again），落的是那时的旧一份，落完回到 CAND；
+    //   冻结后不再有 GPU 写，每轮 again 项只会更少，到全部落完或到时限为止
+    while (rc == 0 && (gland_n_locked(GL_STAGING, GL_LANDING) || gland_n_locked(GL_CAND, GL_READY))) {
+        if (gd_now() >= deadline) { rc = -1; break; }
+        // ① 在途的（暂存拷贝所在提交的回调还没跑 / 完成线程正在锁外交织）：等回调把它们推成 READY / LANDED / CAND。栅栏发布在回调之前（rp_exec.c sub_done），栅栏到了不算数
+        while (gland_n_locked(GL_STAGING, GL_LANDING)) {
+            if (gd_now() >= deadline) { pthread_mutex_unlock(&g_rmu); return -1; }
+            pthread_mutex_unlock(&g_rmu); gd_nap(); pthread_mutex_lock(&g_rmu);
+        }
+        // ② 未落 CAND：每批合计不超过 GLAND_BUDGET，录进旁路段、交、放锁等完，做完的记 READY（同 gland_sync）
+        while (rc == 0 && gland_n_locked(GL_CAND, GL_CAND)) {
+            pthread_mutex_unlock(&g_rmu);
+            rp_tex_hold_begin();   // 放锁到交段之间，别的线程销毁贴图不当场放后端贴图（同 rp_res_frec_tex_put）
+            nvn_gpu_cmd c = rp_side_begin("snap gland");
+            pthread_mutex_lock(&g_rmu);
+            uint64_t uid[GLAND_N], seq[GLAND_N], budget = 0, nog_serial = 0; unsigned m = 0, nog = 0, nobuf = 0;
+            for (unsigned i = 0; c && i < g_ngst; i++) {
+                struct gland_st *s = &g_gst[i];
+                const nvn_gpu_tex g = s->x ? s->x->g : s->own;
+                if (s->st != GL_CAND || (m && budget + s->bytes > GLAND_BUDGET)) continue;
+                if (!g) { if (!nog++) nog_serial = s->t.serial; continue; }
+                nvn_gpu_err err = {0};
+                if (s->buf) g_gland_reuse++;
+                else if (!nvn_gpu_ok(gland_buf_create(s->bytes, &s->buf, &err)) || !s->buf) { s->buf = NULL; nobuf++; continue; }
+                for (uint32_t lv = 0; lv < s->nlv; lv++) {
+                    const uint32_t w = s->t.d.width >> lv ? s->t.d.width >> lv : 1, hh = s->t.d.height >> lv ? s->t.d.height >> lv : 1;
+                    NVNcopyRegion r = {0, 0, 0, (int32_t)w, (int32_t)hh, 1};
+                    nvn_gpu_copy_tex_buf(c, g, lv, 0, &r, s->buf, s->off[lv], s->pitch[lv], s->pitch[lv] * hh);
+                }
+                s->seq = ++g_gst_seq; s->want = 0; gland_set(s, GL_STAGING);
+                uid[m] = s->uid; seq[m++] = s->seq; budget += s->bytes;
             }
-            s->seq = ++g_gst_seq; s->want = 0; gland_set(s, GL_STAGING);
-            uid[m] = s->uid; seq[m++] = s->seq; budget += s->bytes;
+            pthread_mutex_unlock(&g_rmu);
+            const uint64_t f = c ? rp_side_commit(c) : 0;   // 开了段就交（空段也占时间线的一格）
+            rp_tex_hold_end();
+            int ok = f != 0;
+            while (ok) {   // 后端栅栏等待，等到时限
+                const uint64_t now = gd_now();
+                if (now >= deadline) { ok = 0; break; }
+                const nvn_gpu_rc w = nvn_gpu_fence_wait(f, deadline - now, NULL);
+                if (nvn_gpu_ok(w)) break;
+                if (w.code != NVN_GPU_E_TIMEOUT) ok = 0; else gd_nap();
+            }
+            pthread_mutex_lock(&g_rmu);
+            for (unsigned k = 0; k < m; k++) for (unsigned i = 0; i < g_ngst; i++) {   // 放锁期间项可能被挪动 / 丢掉：按身份和暂存序号认
+                struct gland_st *s = &g_gst[i];
+                if (s->uid != uid[k] || s->seq != seq[k] || s->st != GL_STAGING) continue;
+                if (ok) { gland_set(s, GL_READY); g_gland_staged++; if (s->own) { nvn_gpu_tex_release(s->own); s->own = NULL; } }
+                else { s->want = 1; gland_set(s, GL_CAND); }   // 没等到：退回未落（缓冲留着，下次提交末尾照常暂存）
+                break;
+            }
+            if (!m && (nog || nobuf)) {   // 一项也录不了：不是没等到，是内容已经不在了 / 暂存缓冲建不出来
+                char b_[400]; snprintf(b_, sizeof b_, "【红】即时存档排空：%u 项 GPU 写过、没落回的贴图宿主存储已经没了，GPU 内容不在了、落不回游戏内存（首个序号 %llu）；%u 项建不出暂存缓冲",
+                    nog, (unsigned long long)nog_serial, nobuf);
+                nvn_plat_log(NVN_PLAT_LOG_RED, "tex", b_);
+            }
+            if (!ok || !m) rc = -1;   // 开不了段 / 交不出 / 等不到 / 一项也录不了（没有宿主贴图、建不出暂存缓冲）
         }
-        pthread_mutex_unlock(&g_rmu);
-        const uint64_t f = c ? rp_side_commit(c) : 0;   // 开了段就交（空段也占时间线的一格）
-        rp_tex_hold_end();
-        int ok = f != 0;
-        while (ok) {   // 后端栅栏等待，等到时限
-            const uint64_t now = gd_now();
-            if (now >= deadline) { ok = 0; break; }
-            const nvn_gpu_rc w = nvn_gpu_fence_wait(f, deadline - now, NULL);
-            if (nvn_gpu_ok(w)) break;
-            if (w.code != NVN_GPU_E_TIMEOUT) ok = 0; else gd_nap();
+        // ③ 做完未落 READY：全部落进游戏内存，后写的先落（同 gland_pull）
+        const uint64_t done0 = g_gland_done; unsigned nland = 0;
+        for (;;) {
+            struct gland_st *best = NULL;
+            for (unsigned i = 0; i < g_ngst; i++) if (g_gst[i].st == GL_READY && (!best || g_gst[i].wsub > best->wsub)) best = &g_gst[i];
+            if (!best) break;
+            best->asap = 0; gland_land(best); nland++;
         }
-        pthread_mutex_lock(&g_rmu);
-        for (unsigned k = 0; k < m; k++) for (unsigned i = 0; i < g_ngst; i++) {   // 放锁期间项可能被挪动 / 丢掉：按身份和暂存序号认
-            struct gland_st *s = &g_gst[i];
-            if (s->uid != uid[k] || s->seq != seq[k] || s->st != GL_STAGING) continue;
-            if (ok) { gland_set(s, GL_READY); g_gland_staged++; if (s->own) { nvn_gpu_tex_release(s->own); s->own = NULL; } }
-            else { s->want = 1; gland_set(s, GL_CAND); }   // 没等到：退回未落（缓冲留着，下次提交末尾照常暂存）
-            break;
+        if (g_gland_done - done0 != nland) {   // gland_land 读不出暂存（映射不了 / 作废缓存失败）或交织缓冲分配不了：项记成落过，内容没写进游戏内存
+            char b_[160]; snprintf(b_, sizeof b_, "【红】即时存档排空：%u 项做完的暂存有 %u 项没落进游戏内存（暂存读不出或分配不了）", nland, nland - (unsigned)(g_gland_done - done0));
+            nvn_plat_log(NVN_PLAT_LOG_RED, "tex", b_); rc = -1;
         }
-        if (!ok || !m) rc = -1;   // 开不了段 / 交不出 / 等不到 / 一项也录不了（没有宿主贴图、建不出暂存缓冲）
-    }
-    // ③ 做完未落 READY：全部落进游戏内存，后写的先落（同 gland_pull）
-    const uint64_t done0 = g_gland_done; unsigned nland = 0;
-    for (;;) {
-        struct gland_st *best = NULL;
-        for (unsigned i = 0; i < g_ngst; i++) if (g_gst[i].st == GL_READY && (!best || g_gst[i].wsub > best->wsub)) best = &g_gst[i];
-        if (!best) break;
-        best->asap = 0; gland_land(best); nland++;
-    }
-    if (g_gland_done - done0 != nland) {   // gland_land 读不出暂存（映射不了 / 作废缓存失败）或交织缓冲分配不了：项记成落过，内容没写进游戏内存
-        char b_[160]; snprintf(b_, sizeof b_, "【红】即时存档排空：%u 项做完的暂存有 %u 项没落进游戏内存（暂存读不出或分配不了）", nland, nland - (unsigned)(g_gland_done - done0));
-        nvn_plat_log(NVN_PLAT_LOG_RED, "tex", b_); rc = -1;
     }
     if (gland_n_locked(GL_STAGING, GL_LANDING) || gland_n_locked(GL_CAND, GL_READY)) rc = -1;
     pthread_mutex_unlock(&g_rmu);

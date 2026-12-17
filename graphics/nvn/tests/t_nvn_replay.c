@@ -2857,6 +2857,25 @@ static void t_snap_drain(void) {
         CHECK(gland_read(&r) == 2);
         CHECK(!memcmp(a.mem, want, a.L.size) && rp_tex_gland_count() == c0 + 2 && rp_tex_gland_staged() == s0 + 2 && rp_tex_gland_reuse() > u0 && g_buf_creates == b1);   // 不另建缓冲：用的是排空建的那份
         rp_tex_land_pending(pend); CHECK(pend[0] == 0 && pend[1] == 0 && pend[2] == 0); }
+    // ⑦ 读者要过（want）、暂存做完未落（READY），之后 GPU 又写了它（again）：排空第一轮落的是旧一份、项回到 CAND，
+    //    要再来一轮把最新的落进去，回 0。替身：GPU 内容按暂存拷贝时的 g_tb_xor 算，第二次写之后换成 0x5A（期望值同样经 nvn_swizzle 排出）
+    {   res_fresh();
+        tex_t a = mk_tex(9506, 0, NVN_FORMAT_RG8, 64, 64, 1, 0);
+        static uint8_t lin1[64 * 64 * 2], want1[64 * 64 * 2 + 8192];
+        for (int q = 0; q < 64 * 128; q++) lin1[q] = lin[q] ^ 0x5A;
+        memset(want1, 0, sizeof want1); CHECK(nvn_swizzle(&a.d, 0, 0, lin1, 128, want1) == 0);
+        gland_gpu_write(&a, 1);
+        tex_t r = mk_tex(9507, 4096, NVN_FORMAT_RG8, 64, 64, 1, 0);
+        nvn_be_sub_begin(); nvn_be_tex_cpu_inferred(&r); (void)rp_tex_resolve(&r, &g_fake_cmd); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);   // 读者要：提交末尾暂存、做完未落
+        rp_tex_land_pending(pend); CHECK(pend[2] == 1 && all_zero(a.mem, a.L.size));
+        g_tb_xor = 0x5A;
+        nvn_be_sub_begin(); CHECK(rp_tex_resolve(&a, &g_fake_cmd) != NULL); rp_tex_mark_gpu_written(&a); nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);   // GPU 又写
+        rp_tex_land_pending(pend); CHECK(pend[2] == 1);
+        const int red0 = g_red_lines; g_auto_done = 1;
+        CHECK(rp_snap_drain(1000000000ull) == 0 && g_red_lines == red0);
+        g_auto_done = 0; g_tb_xor = 0;
+        CHECK(!memcmp(a.mem, want1, a.L.size));
+        rp_tex_land_pending(pend); CHECK(pend[0] == 0 && pend[1] == 0 && pend[2] == 0); }
     // ⑤ 暂存做完了、读不出来（替身：作废 CPU 缓存失败）：内容没落进游戏内存，排空打红、回 -1；项不卡在中间状态
     {   res_fresh();
         tex_t a = mk_tex(9505, 0, NVN_FORMAT_RG8, 64, 64, 1, 0);
@@ -2879,7 +2898,7 @@ static void t_snap_drain(void) {
         rp_tex_land_pending(pend); CHECK(pend[3] == 0 && lwb_landed(&u) && rp_buf_gpu_unlanded() == 0);
         nvn_be_tex_release(&u); nvn_be_alias_drop_pool(&g_tp); nvn_be_pool_del(g_tmem); }
     g_flag_gland = 0; g_buf_cpu_auto = cpu_auto; g_tb_fill = tb; g_caps_readback[2] = rb2; g_auto_done = ad; res_fresh();
-    printf("snap-drain: 栅栏超时 / 在途落回超时 / 强制落 CAND / 之后平时落回 / 暂存读不出打红 / 推线性回写 已核\n");
+    printf("snap-drain: 栅栏超时 / 在途落回超时 / 强制落 CAND / 之后平时落回 / 暂存读不出打红 / 推线性回写 / 未落时又被写再落一轮 已核\n");
 }
 static void t_snap_seq(void) {   // 栅栏回拨：发出值与完成值都设成存档时的值，之前的算完成、之后的不算
     fake_complete(NVN_GPU_DONE_OK);
