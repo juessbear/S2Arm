@@ -114,6 +114,14 @@ int rp_snap_restore(const char *dir) {
     { uint64_t ca = 0, cu = 0, vu = 0; s2a_snap_arena_get(&ca, &cu, &vu);
       if (ca != lv.ca_base) return rs_red("命令记录区基址不同（快照 %#llx，本进程 %#llx），影子块放不回原地址", (unsigned long long)lv.ca_base, (unsigned long long)ca); }
     nvn_serial_floor(lv.serial + 1);
+    // 栅栏回拨放在第 2–7 步的任何旁路提交之前：第 7 步每条交段（含载回核对的读回）都取存档栅栏之后的值，后端时间线严格递增，
+    //   恢复一完成后端完成值就过了存档栅栏（恢复后游戏直接等 ≤ 存档栅栏的值、读回先等 nvn_be_last_fence() 都走得通）。
+    //   前提：本进程回放核到这里还没交过段。后端时间线只经 nvn_gpu_cmd_commit 推进，调用方全在回放核、signal 都取自 g_fence；
+    //   恢复入口在起游戏线程之前（android/native/runtime/runtime.c 恢复线程代替游戏主线程），起局只开设备、预建管线 / 缓冲，不交段。
+    //   前提不成立时回拨会让下一次 signal 不大于后端已收的值、时间线永久失败：打红拒收
+    if (nvn_be_last_fence() > lv.fence)
+        return rs_red("恢复前本进程已交过段（栅栏 %llu > 存档栅栏 %llu），回拨会让后端时间线倒退", (unsigned long long)nvn_be_last_fence(), (unsigned long long)lv.fence);
+    rp_snap_seq_set(lv.fence);
     // ② 命令影子块按原址放回，记录区游标接到存档时的用量之后
     uint64_t nsh = 0, bsh = 0;
     { FILE *f = rs_open(dir, "gfx_shadow.bin", FREC_MAGIC, 2); if (!f) return -1;
@@ -131,10 +139,11 @@ int rp_snap_restore(const char *dir) {
     { FILE *f = rs_open(dir, "gfx_rp.bin", FREC_MAGIC, 4); if (!f) return -1;
       const int e = frec_gva_load(f); fclose(f); if (e) return rs_red("恢复第 4 步：gfx_rp.bin 没有 GPU 地址表段"); }
     // ⑤ 源快照逐条存进并 pin 住
-    uint32_t nsrc = 0, nopin = 0;
+    uint32_t nsrc = 0, nopin = 0, refused = 0;
     { FILE *f = rs_open(dir, "gfx_sources.bin", FREC_MAGIC, 5); if (!f) return -1;
-      const int e = rp_frec_sources_load(f, &nsrc, &nopin); fclose(f);
+      const int e = rp_frec_sources_load(f, &nsrc, &nopin, &refused); fclose(f);
       if (e) return rs_red("恢复第 5 步：gfx_sources.bin 读不全");
+      if (refused) return rs_red("恢复第 5 步：gfx_sources.bin %u 条被源存储拒收（s2a_source_keep 失败）", refused);
       if (nopin) return rs_red("恢复第 5 步：gfx_sources.bin %u 条存进去了但 pin 不住（会被淘汰，恢复后缺源跳笔）", nopin); }
     // ⑥ 贴图序号 → 对象地址表，再让前端按它把 CPU 后填贴图重新登记
     int nta;
@@ -156,8 +165,8 @@ int rp_snap_restore(const char *dir) {
         FILE *f = rs_open(dir, "gfx_codec.bin", 0, 8); if (!f) return -1;
         const int r = g_snap_codec_restore(f); fclose(f); if (r < 0) return rs_red("恢复第 8 步：gfx_codec.bin 载不回（%d）", r);
     }
-    // ⑨ 栅栏、出图票号、帧号回拨到存档时（游戏内存里的同步对象与窗口票据记的是存档时的数）
-    rp_snap_seq_set(lv.fence); rp_present_snap_set(lv.ticket); nvn_be_set_frame(lv.frame);
+    // ⑨ 出图票号、帧号回拨到存档时（游戏内存里的窗口票据记的是存档时的数；栅栏在第 1 步之后已回拨）
+    rp_present_snap_set(lv.ticket); nvn_be_set_frame(lv.frame);
     char m[400]; snprintf(m, sizeof m, "即时存档恢复：安卓图形层 影子块 %llu 块、贴图地址 %d 条、GPU 贴图 %u 份、源快照 %u 条、栅栏 %llu、票号 %llu", (unsigned long long)nsh, nta, ngt, nsrc,
                           (unsigned long long)lv.fence, (unsigned long long)lv.ticket);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "snap", m);

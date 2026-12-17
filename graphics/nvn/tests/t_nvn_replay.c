@@ -276,7 +276,9 @@ int nvn_gpu_arena_fill_take(uint64_t t) {
 void nvn_gpu_cmd_abort(nvn_gpu_cmd c) { fill_run_to(UINT64_MAX); c->live = 0; g_aborts++; }
 // t_fence_sync：后端收到提交那一刻，被盯的同步对象是否已按这次的栅栏值对游戏线程可见（可见即可能等到后端还没见过的值）
 static const sync_t *g_watch_sync; static int g_watch_pub_at_commit = -1;
+static uint64_t g_sig_hi; static int g_sig_bad;   // 时间线：收过的最大 signal；不大于它的提交次数（真后端 backend_vulkan.c 拒收这种提交、时间线永久失败）
 nvn_gpu_rc nvn_gpu_cmd_commit(nvn_gpu_cmd c, uint64_t signal, nvn_gpu_done_fn done, void *user, nvn_gpu_err *err) {
+    if (signal <= g_sig_hi) g_sig_bad++; else g_sig_hi = signal;
     if (g_watch_sync) { uint64_t v = 0; g_watch_pub_at_commit = sync_published(g_watch_sync, &v) && v == signal; }
     (void)err; fill_run_to(UINT64_MAX); c->live = 0; g_commits++; g_last_signal = signal; if (!c->is_pre) { g_main_commits++; if (g_ncd < 16) g_cd[g_ncd++] = g_gdraws; } g_pend[g_npend].fn = done; g_pend[g_npend].user = user; g_pend[g_npend].signal = signal; g_pend[g_npend].nts = c->nts; memcpy(g_pend[g_npend].ts, c->ts, sizeof c->ts); g_npend++; return (nvn_gpu_rc){NVN_GPU_OK}; }
 nvn_gpu_rc nvn_gpu_fence_wait(uint64_t v, uint64_t timeout_ns, nvn_gpu_err *err) { (void)timeout_ns; (void)err; if (g_auto_done && v > g_fdone && g_npend) fake_complete(NVN_GPU_DONE_OK); return (nvn_gpu_rc){v <= g_fdone ? NVN_GPU_OK : NVN_GPU_E_TIMEOUT}; }
@@ -2946,7 +2948,7 @@ static void t_snap_texaddr(void) {   // 贴图序号 → 对象地址：存、�
 int rp_snap_save(const char *dir);
 void nvn_snap_codec_register(int (*save)(FILE *), int (*restore)(FILE *));
 static void rt_gpu_tex(tex_t *t); static uint64_t un_cnt(const char *name);   // 定义在本文件后面
-int rp_frec_sources_load(FILE *f, uint32_t *ok, uint32_t *nopin);   // rp_frec.inc：帧回放载回源快照（play_sources 的读法）
+int rp_frec_sources_load(FILE *f, uint32_t *ok, uint32_t *nopin, uint32_t *refused);   // rp_frec.inc：帧回放载回源快照（play_sources 的读法）
 static int g_vpool_live;
 int nvn_vpool_live_count(void) { return g_vpool_live; }
 uint64_t nvn_serial_now(void) { return 4242; }
@@ -2967,7 +2969,9 @@ int s2a_source_export(int (*cb)(void *ctx, const uint8_t key[8], uint32_t array_
     return 2;
 }
 static struct { uint8_t key[8]; uint32_t ai, cb, clb; uint8_t code[24], ctl[16]; } g_kept[4]; static int g_nkept;
+static int g_keep_refuse;   // 非 0：第 g_keep_refuse 条（从 1 数）拒收
 int s2a_source_keep(const uint8_t key[8], uint32_t ai, const void *code, uint32_t cb, const void *ctl, uint32_t clb) {
+    if (g_keep_refuse && g_nkept + 1 == g_keep_refuse) { g_nkept++; return -1; }
     if (g_nkept < 4 && cb <= 24 && clb <= 16) { memcpy(g_kept[g_nkept].key, key, 8); g_kept[g_nkept].ai = ai; g_kept[g_nkept].cb = cb; g_kept[g_nkept].clb = clb; memcpy(g_kept[g_nkept].code, code, cb); memcpy(g_kept[g_nkept].ctl, ctl, clb); }
     g_nkept++; return 0;
 }
@@ -3021,9 +3025,9 @@ static void t_snap_save(void) {
         printf("snap-save-files：gfx_gpu 记录 %d 条，序号 %llu、%llu 字节，内容%s\n", nr, (unsigned long long)(nr > 0 ? t0.serial : 0), (unsigned long long)n0, nr > 0 && snap_px_gpu(px, 32, 4) ? "对" : "不对");
         CHECK(nr == 1 && t0.serial == 9701 && n0 == 128 && snap_px_gpu(px, 32, 4));
         // 源快照按帧回放的读法（play_sources → rp_frec_sources_load）载回：两条，key / 下标 / 内容逐字节与导出的相同
-        f = snap_open(d, "gfx_sources.bin"); uint32_t mg = 0, ok = 0, nopin = 0; g_nkept = 0;
-        if (f) { CHECK(fread(&mg, 4, 1, f) == 1 && mg == 0x31435246u && rp_frec_sources_load(f, &ok, &nopin) == 0); fclose(f); }
-        int same = g_nkept == 2 && ok == 2 && nopin == 0;
+        f = snap_open(d, "gfx_sources.bin"); uint32_t mg = 0, ok = 0, nopin = 0, refused = 0; g_nkept = 0;
+        if (f) { CHECK(fread(&mg, 4, 1, f) == 1 && mg == 0x31435246u && rp_frec_sources_load(f, &ok, &nopin, &refused) == 0); fclose(f); }
+        int same = g_nkept == 2 && ok == 2 && nopin == 0 && refused == 0;
         for (int k = 0; same && k < 2; k++) same = !memcmp(g_kept[k].key, g_src_key[k], 8) && g_kept[k].ai == g_src_ai[k] && g_kept[k].cb == 24 && g_kept[k].clb == 16 && !memcmp(g_kept[k].code, g_src_code[k], 24) && !memcmp(g_kept[k].ctl, g_src_ctl[k], 16);
         CHECK(same);
         snap_rmdir(d); nvn_be_tex_release(&a); nvn_be_alias_drop_pool(&g_tp); nvn_be_pool_del(g_tmem); }
@@ -3087,7 +3091,9 @@ static int snap_codec_restore(FILE *f) { char c; g_codec_restores++; return frea
 static tex_t g_snap_obj;   // 恢复用例的贴图对象放静态区：测试用「游戏窗口」罩住它和 g_tmem
 static struct rp_state g_snap_S0; static struct rp_target g_snap_R0;
 // 存一份现场：一个池、一张 GPU 写过的 8x4 RGBA8（序号 9711，替身读回给 gpu_byte）、影子块按下标填、rp_S / rp_R 里设几个可辨认的值、栅栏 / 票号设定值
-static uint64_t snap_rt_save(char d[32], uint8_t sh0[SHADOW_N]) {
+static void fake_timeline_at(uint64_t v) { g_sig_hi = v; g_fdone = v; g_sig_bad = 0; }   // 换一个进程的后端：时间线收到 / 做完到 v
+// fz_want：0 = 取一个比当前大得多的值；非 0 = 就用它（模拟存档那一局只交过很少几段）
+static uint64_t snap_rt_save(char d[32], uint8_t sh0[SHADOW_N], uint64_t fz_want) {
     res_fresh(); nvn_unimpl_reset(); g_buf_cpu_auto = 1; g_auto_done = 1; g_tb_fill = 1; g_tb_xor = 0;
     { const uint64_t a = (uint64_t)(uintptr_t)&g_snap_obj, b = (uint64_t)(uintptr_t)g_tmem, ae = a + sizeof g_snap_obj, be = b + sizeof g_tmem;
       g_win_b = a < b ? a : b; g_win_s = (ae > be ? ae : be) - g_win_b; }
@@ -3096,7 +3102,7 @@ static uint64_t snap_rt_save(char d[32], uint8_t sh0[SHADOW_N]) {
     for (int i = 0; i < SHADOW_N; i++) shadow_blk()[i] = sh0[i] = (uint8_t)(0x11 + i * 3);
     rp_S.alpha_ref = 0.375f; rp_S.patch_size = 7; rp_R.has_sc = 1; rp_R.sc.x = 13; rp_R.sc.h = 21;
     memcpy(&g_snap_S0, &rp_S, sizeof rp_S); memcpy(&g_snap_R0, &rp_R, sizeof rp_R);
-    const uint64_t fz = (nvn_be_last_fence() / 64 + 100) * 64; rp_snap_seq_set(fz); g_fdone = fz; rp_present_snap_set(654);
+    const uint64_t fz = fz_want ? fz_want : (nvn_be_last_fence() / 64 + 100) * 64; rp_snap_seq_set(fz); fake_timeline_at(fz); rp_present_snap_set(654);
     snap_dir(d); CHECK(rp_snap_save(d) == 0);
     return fz;
 }
@@ -3104,7 +3110,7 @@ static uint64_t snap_rt_save(char d[32], uint8_t sh0[SHADOW_N]) {
 static void snap_rt_clear(void) {
     nvn_be_tex_release(&g_snap_obj); nvn_be_alias_drop_pool(&g_tp);
     for (int k = 0; k < 2 && rp_pool_count(); k++) nvn_be_pool_del(g_tmem);
-    rp_res_reset(); rp_buf_reset(); rp_present_reset(); rp_snap_seq_set(0); g_fdone = 0;
+    rp_res_reset(); rp_buf_reset(); rp_present_reset(); rp_snap_seq_set(0); fake_timeline_at(0);   // 新进程：回放核与后端时间线都从 0 起
     memset(&rp_S, 0, sizeof rp_S); memset(&rp_R, 0, sizeof rp_R); memset(shadow_blk(), 0xEE, SHADOW_N);
     g_tb_fill = 0; g_nup = 0; g_nkept = 0;
     g_hle_restores = g_pk_loads = g_floor_calls = g_arena_sets = g_ft_restores = g_gva_restores = g_snap_dirty_adds = g_codec_restores = 0; g_floor_v = 0; g_ft_got = NULL;
@@ -3121,7 +3127,7 @@ static void t_snap_restore(void) {
     char d[32]; uint8_t sh0[SHADOW_N]; static struct rp_state S1; static struct rp_target R1;
     memcpy(&S1, &rp_S, sizeof rp_S); memcpy(&R1, &rp_R, sizeof rp_R);
     // snap-roundtrip：存、清空、恢复。期望值都是存前设的 / 手算的（栅栏、票号、序号 + 1、记录区用量 0x5000 / 0x600、读回按 gpu_byte），不经被测实现
-    {   const uint64_t fz = snap_rt_save(d, sh0); const int np0 = rp_pool_count();
+    {   const uint64_t fz = snap_rt_save(d, sh0, 0); const int np0 = rp_pool_count();
         snap_rt_clear();
         CHECK(rp_pool_count() == 0 && rp_tex_live_addr(9711) == NULL && nvn_be_last_fence() == 0 && rp_present_ticket_now() == 0 && shadow_blk()[0] == 0xEE);   // 确实清空了
         const int red0 = g_red_lines;
@@ -3132,34 +3138,51 @@ static void t_snap_restore(void) {
         CHECK(np0 == 1 && rp_pool_count() == 1 && rp_tex_pre_live_and_pool(9711, (uint64_t)(uintptr_t)g_tmem, 128) == 1);   // 池表一项、地址照旧
         CHECK(!memcmp(&rp_S, &g_snap_S0, sizeof rp_S) && !memcmp(&rp_R, &g_snap_R0, sizeof rp_R));
         CHECK(nvn_be_tex_gpu_owned(9711) == 1);
-        CHECK(nvn_be_last_fence() == fz && rp_present_ticket_now() == 654 && rp_tex_live_addr(9711) == &g_snap_obj);
-        // 读回 = 存前 GPU 上的内容。先交一次空提交（同游戏恢复后的第一次提交）：读回要先等 nvn_be_last_fence()，回拨后它是存档时的值，本进程的后端要有一次提交才走到它之后
-        nvn_be_sub_begin(); nvn_be_sub_commit();
+        // 栅栏：第 1 步后回拨到 fz，第 7 步这一张贴图交两段（载回一段、载回核对读回一段），各加 64；存档前的值都算完成。票号回拨到存档时
+        CHECK(nvn_be_last_fence() == fz + 2 * 64 && rp_fence_done(fz) && rp_present_ticket_now() == 654 && rp_tex_live_addr(9711) == &g_snap_obj && g_sig_bad == 0);
+        // 读回 = 存前 GPU 上的内容（恢复后直接读，读回先等 nvn_be_last_fence()）
         { uint8_t px[128]; memset(px, 0, sizeof px); NVNcopyRegion r = {0, 0, 0, 8, 4, 1}; nvn_be_read_texels(&g_snap_obj, 0, 0, &r, px, 32, 128); CHECK(snap_px_gpu(px, 32, 4)); }
         CHECK(g_hle_restores == 1 && g_pk_loads == 1 && g_floor_calls == 1 && g_floor_v == 4243 && g_arena_sets == 1 && g_arena_set_v[0] == 0x5000 && g_arena_set_v[1] == 0x600);
         CHECK(g_ft_restores == 1 && g_ft_got == &g_snap_obj && g_gva_restores == 1 && g_snap_dirty_adds == 1 && g_nkept == 2);
         CHECK(!memcmp(shadow_blk(), sh0, SHADOW_N));   // 影子块按原址放回、内容是存档时的
         snap_rmdir(d); }
     // snap-restore-reject-magic：gfx_live.bin 魔数换成苹果的：打红回 -1，前端一样没动
-    {   snap_rt_save(d, sh0); const uint32_t apple = 0x31534E4Eu; CHECK(snap_patch(d, "gfx_live.bin", 0, &apple, 4) == 0); snap_rt_clear(); const int red0 = g_red_lines;
+    {   snap_rt_save(d, sh0, 0); const uint32_t apple = 0x31534E4Eu; CHECK(snap_patch(d, "gfx_live.bin", 0, &apple, 4) == 0); snap_rt_clear(); const int red0 = g_red_lines;
         CHECK(rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "【红】") && g_hle_restores == 0 && g_floor_calls == 0);
         printf("snap-restore-reject-magic：%s\n", g_last_red); snap_rmdir(d); }
     // snap-restore-reject-rps：gfx_rp.bin 里记的 rp_S 大小加 8：结构变了，打红回 -1
-    {   snap_rt_save(d, sh0); const long at = snap_rps_at(d); uint64_t sz = 0;
+    {   snap_rt_save(d, sh0, 0); const long at = snap_rps_at(d); uint64_t sz = 0;
         { FILE *f = snap_open(d, "gfx_rp.bin"); CHECK(f && at > 0 && fseek(f, at, SEEK_SET) == 0 && fread(&sz, 8, 1, f) == 1); if (f) fclose(f); }
         sz += 8; CHECK(snap_patch(d, "gfx_rp.bin", at, &sz, 8) == 0); snap_rt_clear(); const int red0 = g_red_lines;
         CHECK(rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "结构变了"));
         printf("snap-restore-reject-rps：%s\n", g_last_red); snap_rmdir(d); }
     // snap-restore-reject-arena：本进程命令记录区基址与快照不同：打红回 -1，影子块没放、前端没动
-    {   snap_rt_save(d, sh0); snap_rt_clear(); g_arena_base = 0x7200000000ull; const int red0 = g_red_lines;
+    {   snap_rt_save(d, sh0, 0); snap_rt_clear(); g_arena_base = 0x7200000000ull; const int red0 = g_red_lines;
         CHECK(rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "【红】") && g_hle_restores == 0 && g_arena_sets == 0 && shadow_blk()[0] == 0xEE);
         printf("snap-restore-reject-arena：%s\n", g_last_red); g_arena_base = 0x7100000000ull; snap_rmdir(d); }
     // snap-restore-missing：删掉 gfx_gpu.bin：打红点名这个文件、回 -1
-    {   snap_rt_save(d, sh0); char q[300]; snprintf(q, sizeof q, "%s/gfx_gpu.bin", d); CHECK(unlink(q) == 0); snap_rt_clear(); const int red0 = g_red_lines;
+    {   snap_rt_save(d, sh0, 0); char q[300]; snprintf(q, sizeof q, "%s/gfx_gpu.bin", d); CHECK(unlink(q) == 0); snap_rt_clear(); const int red0 = g_red_lines;
         CHECK(rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "gfx_gpu.bin"));
         printf("snap-restore-missing：%s\n", g_last_red); snap_rmdir(d); }
+    // snap-restore-small-fence：存档那一局只交过 1 段（fz = 64），第 7 步交 2 段（128）。期望：恢复后游戏的第一次提交 signal 仍严格大于后端收过的所有值
+    //   （fz + 2 * 64 之后再 + 64 = 256），读回直接拿到存前内容，替身后端没收到不递增的 signal
+    {   const uint64_t fz = snap_rt_save(d, sh0, 64); snap_rt_clear(); const int red0 = g_red_lines;
+        CHECK(fz == 64 && rp_snap_restore(d) == 0 && g_red_lines == red0);
+        nvn_be_sub_begin(); const uint64_t f1 = nvn_be_sub_commit();
+        { uint8_t px[128]; memset(px, 0, sizeof px); NVNcopyRegion r = {0, 0, 0, 8, 4, 1}; nvn_be_read_texels(&g_snap_obj, 0, 0, &r, px, 32, 128); CHECK(snap_px_gpu(px, 32, 4)); }
+        printf("snap-restore-small-fence：fz %llu，恢复后首次提交 %llu，不递增 signal %d 次，红行 +%d\n", (unsigned long long)fz, (unsigned long long)f1, g_sig_bad, g_red_lines - red0);
+        CHECK(f1 == 256 && g_sig_bad == 0 && g_red_lines == red0);
+        snap_rmdir(d); }
+    // snap-restore-fence-ahead：恢复入口前本进程回放核已交过段（栅栏超过存档栅栏）：前提不成立，打红回 -1，前端没动
+    {   snap_rt_save(d, sh0, 64); snap_rt_clear(); nvn_be_sub_begin(); nvn_be_sub_commit(); nvn_be_sub_begin(); nvn_be_sub_commit(); const int red0 = g_red_lines;
+        CHECK(nvn_be_last_fence() == 128 && rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "回拨会让后端时间线倒退") && g_hle_restores == 0 && g_sig_bad == 0);
+        printf("snap-restore-fence-ahead：%s\n", g_last_red); snap_rmdir(d); }
+    // snap-restore-src-refused：源存储拒收第 2 条：打红回 -1，点名 gfx_sources.bin
+    {   snap_rt_save(d, sh0, 0); snap_rt_clear(); g_keep_refuse = 2; const int red0 = g_red_lines;
+        CHECK(rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "gfx_sources.bin") && strstr(g_last_red, "拒收"));
+        printf("snap-restore-src-refused：%s\n", g_last_red); g_keep_refuse = 0; snap_rmdir(d); }
     // snap-restore-codec：gfx_codec.bin 在、登记过解码器就调它的 restore；在、没登记就打红回 -1
-    {   nvn_snap_codec_register(snap_codec_save, snap_codec_restore); snap_rt_save(d, sh0); snap_rt_clear();
+    {   nvn_snap_codec_register(snap_codec_save, snap_codec_restore); snap_rt_save(d, sh0, 0); snap_rt_clear();
         CHECK(rp_snap_restore(d) == 0 && g_codec_restores == 1);
         snap_rt_clear(); nvn_snap_codec_register(NULL, NULL); const int red0 = g_red_lines;
         CHECK(rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "gfx_codec.bin"));

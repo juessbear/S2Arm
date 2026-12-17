@@ -817,9 +817,9 @@ static int play_gva(void) {
 //   超过 S2A_SOURCE_MAX_ENTRIES（4096）就按最旧淘汰——f6600 载回 6129 条、淘汰 2033 条，每遍 1894 / 2886 笔缺源没画（12-03）。
 //   回放进程里这些 pin 不解：同录制时活程序整局持有一样。
 // 魔数之后的 {key, 下标, code 字节, control 字节, code, control}* 逐条 s2a_source_keep 并 pin（帧回放 sources.bin；即时存档恢复 gfx_sources.bin 同一读法）。
-//   调用方已读过魔数、查过 s2a_source_keep。*ok = 存进且 pin 住的条数，*nopin = 存进了但 pin 不住的；回 -1 = 读不全
-int rp_frec_sources_load(FILE *f, uint32_t *ok, uint32_t *nopin);
-int rp_frec_sources_load(FILE *f, uint32_t *ok, uint32_t *nopin) {
+//   调用方已读过魔数、查过 s2a_source_keep。*ok = 存进且 pin 住的条数，*nopin = 存进了但 pin 不住的，*refused = s2a_source_keep 拒收的；回 -1 = 读不全
+int rp_frec_sources_load(FILE *f, uint32_t *ok, uint32_t *nopin, uint32_t *refused);
+int rp_frec_sources_load(FILE *f, uint32_t *ok, uint32_t *nopin, uint32_t *refused) {
     uint8_t key[8]; uint32_t ai, cb, clb; int e = 0;
     while (!e && fread(key, 8, 1, f) == 1 && fread(&ai, 4, 1, f) == 1 && fread(&cb, 4, 1, f) == 1 && fread(&clb, 4, 1, f) == 1) {
         uint8_t *code = malloc(cb ? cb : 1), *ctl = malloc(clb ? clb : 1);
@@ -827,14 +827,14 @@ int rp_frec_sources_load(FILE *f, uint32_t *ok, uint32_t *nopin) {
         else if (!s2a_source_keep(key, ai, code, cb, ctl, clb)) {
             struct s2a_source_pin_ref pr;
             if (s2a_source_pin_key && !s2a_source_pin_key(key, &pr)) (*ok)++; else (*nopin)++;
-        }
+        } else (*refused)++;
         free(code); free(ctl);
     }
     return e ? -1 : 0;
 }
 static int play_sources(uint32_t *ok) {
     FILE *f = play_open("sources.bin"); if (!f) return play_red("sources.bin 打不开");
-    uint32_t nopin = 0; const int e = rp_frec_sources_load(f, ok, &nopin);
+    uint32_t nopin = 0, refused = 0; const int e = rp_frec_sources_load(f, ok, &nopin, &refused);   // 帧回放只计不判拒收（行为同前）
     fclose(f);
     if (nopin) return play_red("sources.bin：%u 条存进去了但 pin 不住（会被淘汰，回放会缺源跳笔）", nopin);
     return e ? play_red("sources.bin 读不全") : 0;
