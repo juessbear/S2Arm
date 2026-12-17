@@ -71,14 +71,14 @@ static int frec_sec(FILE *f, uint32_t tag, const void *p, uint64_t n) { return f
 
 // 帧开头的状态：K 那次出图时（持提交锁，帧内提交还没开始）存进内存流
 static void frec_fail(const char *what) { char m[200]; snprintf(m, sizeof m, "帧录：%s 失败（errno %d %s）", what, errno, strerror(errno)); nvn_plat_log(NVN_PLAT_LOG_RED, "frec", m); }
-static int frec_state_capture(void) {
-    char path[1100]; snprintf(path, sizeof path, "%s/pending-state.bin", g_frec_root);
-    errno = 0; FILE *f = fopen(path, "wb"); if (!f) { frec_fail("帧开头状态 打开 pending-state.bin"); return -1; }
+// 从魔数到 FREC_END 写进 f（帧录 pending-state.bin、即时存档 gfx_rp.bin 共用；开关文件归调用方）。
+//   回 0 = 都写进了；-1 = 某一段写不进（没打红，调用方打）；-2 = 池表就写不进、后面没写（已打红「池表」）
+static int frec_state_write(FILE *f) {
     uint32_t mg = FREC_MAGIC; int e = frec_w(f, &mg, 4);
     pthread_mutex_lock(&g_mu);
     e |= frec_sec(f, FREC_POOL, g_pool, (uint64_t)g_npool * sizeof g_pool[0]);
     pthread_mutex_unlock(&g_mu);
-    if (e) { frec_fail("池表"); fclose(f); return -1; }
+    if (e) { frec_fail("池表"); return -2; }
     { int64_t gl[5] = {g_depth_zero, g_origin_ll, g_present_ll, (int64_t)g_frame, 0}; e |= frec_sec(f, FREC_GLOB, gl, sizeof gl); }
     if (rp_res_frec_save) {   // 段长先占位，写完回填
         uint32_t tag = FREC_RES; uint64_t len = 0; e |= frec_w(f, &tag, 4); long at = ftell(f); e |= frec_w(f, &len, 8);
@@ -93,6 +93,13 @@ static int frec_state_capture(void) {
         e |= frec_sec(f, FREC_GVA, t, (uint64_t)n * 24); free(t);
     }
     e |= frec_sec(f, FREC_END, NULL, 0);
+    return e ? -1 : 0;
+}
+static int frec_state_capture(void) {
+    char path[1100]; snprintf(path, sizeof path, "%s/pending-state.bin", g_frec_root);
+    errno = 0; FILE *f = fopen(path, "wb"); if (!f) { frec_fail("帧开头状态 打开 pending-state.bin"); return -1; }
+    int e = frec_state_write(f);
+    if (e == -2) { fclose(f); return -1; }
     long sz = ftell(f); g_frec_state_n = sz > 0 ? (uint64_t)sz : 0;
     if (fclose(f)) { frec_fail("帧开头状态 fclose"); e = -1; }
     else if (e) frec_fail("帧开头状态（某一段写不进内存流）");
@@ -114,6 +121,12 @@ static int frec_src_cb(void *ctx, const uint8_t key[8], uint32_t ai, const uint8
     struct frec_src *s = ctx;
     s->e |= frec_w(s->f, key, 8) | frec_w(s->f, &ai, 4) | frec_w(s->f, &cb, 4) | frec_w(s->f, &clb, 4) | frec_w(s->f, code, cb) | frec_w(s->f, ctl, clb);
     s->bytes += cb + clb; return s->e;
+}
+// 魔数 + s2a_source_export 逐条（帧录 sources.bin、即时存档 gfx_sources.bin 共用；调用方先查 s2a_source_export 有没有、管开关文件）。*n = 导出的条数（-1 = 导出失败）
+static int frec_sources_write(FILE *f, int *n, uint64_t *bytes) {
+    struct frec_src src = {0}; src.f = f; uint32_t mg = FREC_MAGIC; src.e = frec_w(f, &mg, 4);
+    *n = s2a_source_export(frec_src_cb, &src); *bytes = src.bytes;
+    return src.e;
 }
 
 static void frec_mem_at_submit(uint32_t sub);   // 下面：游戏内存按提交那一刻存
@@ -326,6 +339,12 @@ static void frec_shadow_cb(void *ctx, const void *mem, size_t size) {
     struct frec_sh *s = ctx; uint64_t a = (uint64_t)(uintptr_t)mem, n = size;
     s->e |= frec_w(s->f, &a, 8) | frec_w(s->f, &n, 8) | frec_w(s->f, mem, size); s->bytes += size; s->n++;
 }
+// 魔数 + s2a_hle_cmdshadow_list 逐块（帧录 shadow.bin、即时存档 gfx_shadow.bin 共用；调用方先查 s2a_hle_cmdshadow_list 有没有、管开关文件）
+static int frec_shadow_write(FILE *f, uint32_t *n, uint64_t *bytes) {
+    struct frec_sh sh = {0}; sh.f = f; uint32_t mg = FREC_MAGIC; sh.e = frec_w(f, &mg, 4);
+    s2a_hle_cmdshadow_list(frec_shadow_cb, &sh); *n = sh.n; *bytes = sh.bytes;
+    return sh.e;
+}
 
 static void frec_dump(const tex_t *t, double period, const int crop[4]) {
     const char *root = nvn_plat_dir(NVN_PLAT_DIR_CACHE);
@@ -376,10 +395,10 @@ static void frec_dump(const tex_t *t, double period, const int crop[4]) {
         nvn_plat_log(NVN_PLAT_LOG_INFO, "frec", m);
     }
     free(g_fm_seg); free(g_fm_hash); g_fm_seg = NULL; g_fm_hash = NULL; g_fm_e = -1;
-    struct frec_sh sh = {0};
+    uint32_t sh_n = 0; uint64_t sh_bytes = 0;
     if (s2a_hle_cmdshadow_list) {
-        char path[1200]; snprintf(path, sizeof path, "%s/shadow.bin", dir); sh.f = fopen(path, "wb");
-        if (!sh.f) e = -1; else { uint32_t mg = FREC_MAGIC; sh.e = frec_w(sh.f, &mg, 4); s2a_hle_cmdshadow_list(frec_shadow_cb, &sh); if (fclose(sh.f)) sh.e = -1; e |= sh.e; }
+        char path[1200]; snprintf(path, sizeof path, "%s/shadow.bin", dir); FILE *f = fopen(path, "wb");
+        if (!f) e = -1; else { int se = frec_shadow_write(f, &sh_n, &sh_bytes); if (fclose(f)) se = -1; e |= se; }
     }
     // compile_ctx.bin：编译上下文原值（档案 JSON、档案摘要、ABI、翻译闭包、离线库可用、绘制参数、存储缓冲对齐）——回放宿主按它答，不在容器里重新合成档案
     { struct s2a_direct_compile_context pc; memset(&pc, 0, sizeof pc);
@@ -401,18 +420,18 @@ static void frec_dump(const tex_t *t, double period, const int crop[4]) {
       else { pthread_mutex_lock(&g_frec_prog_mu); nprog = g_frec_nprog;
              for (uint32_t i = 0; i < g_frec_nprog; i++) { for (int k = 0; k < 32; k++) fprintf(f, "%02x", g_frec_prog[i].id[k]); fprintf(f, "\t%s\t%s\n", g_frec_prog[i].compute ? "cs" : "gfx", g_frec_prog[i].lib ? "lib" : "live"); }
              g_frec_nprog = 0; pthread_mutex_unlock(&g_frec_prog_mu); if (fclose(f)) e = -1; } }
-    struct frec_src src = {0}; int nsrc = -1;
+    int nsrc = -1; uint64_t src_bytes = 0;
     if (s2a_source_export) {
-        char path[1200]; snprintf(path, sizeof path, "%s/sources.bin", dir); src.f = fopen(path, "wb");
-        if (!src.f) e = -1; else { uint32_t mg = FREC_MAGIC; src.e = frec_w(src.f, &mg, 4); nsrc = s2a_source_export(frec_src_cb, &src); if (fclose(src.f)) src.e = -1; e |= src.e | (nsrc < 0 ? -1 : 0); }
+        char path[1200]; snprintf(path, sizeof path, "%s/sources.bin", dir); FILE *f = fopen(path, "wb");
+        if (!f) e = -1; else { int se = frec_sources_write(f, &nsrc, &src_bytes); if (fclose(f)) se = -1; e |= se | (nsrc < 0 ? -1 : 0); }
     }
     { char path[1200]; snprintf(path, sizeof path, "%s/manifest.tsv", dir); FILE *f = fopen(path, "w");
       if (!f) e = -1;
       else { fprintf(f, "schema\ts2h-frec-v1\nframe\t%llu\nwindow_base\t0x%llx\nwindow_size\t%llu\nsubmits\t%u\nmem_bytes\t%llu\nmem_segs\t%u\nshadow_blocks\t%u\nshadow_bytes\t%llu\nstate_bytes\t%llu\npage_size\t%d\nprograms\t%u\nsources\t%d\nsource_bytes\t%llu\n",
-                     (unsigned long long)g_frame, (unsigned long long)wb, (unsigned long long)ws, g_frec_nsub, (unsigned long long)mem_bytes, nseg, sh.n, (unsigned long long)sh.bytes, (unsigned long long)g_frec_state_n, getpagesize(), nprog, nsrc, (unsigned long long)src.bytes);
+                     (unsigned long long)g_frame, (unsigned long long)wb, (unsigned long long)ws, g_frec_nsub, (unsigned long long)mem_bytes, nseg, sh_n, (unsigned long long)sh_bytes, (unsigned long long)g_frec_state_n, getpagesize(), nprog, nsrc, (unsigned long long)src_bytes);
              if (fclose(f)) e = -1; } }
     char m[1400]; snprintf(m, sizeof m, "帧录：%s 第 %llu 帧，%u 次提交、游戏内存 %llu MB、影子块 %u 个 %llu KB%s", e ? "【红】写盘有失败，" : "已落盘", (unsigned long long)g_frame, g_frec_nsub,
-                           (unsigned long long)(mem_bytes >> 20), sh.n, (unsigned long long)(sh.bytes >> 10), e ? "（录像不完整，别用）" : "");
+                           (unsigned long long)(mem_bytes >> 20), sh_n, (unsigned long long)(sh_bytes >> 10), e ? "（录像不完整，别用）" : "");
     nvn_plat_log(e ? NVN_PLAT_LOG_RED : NVN_PLAT_LOG_INFO, "frec", m);
     if (e) frec_file(dir, "INCOMPLETE", "1", 1);   // 回放宿主见到这个文件就拒收
 }
@@ -784,21 +803,28 @@ static int play_gva(void) {
     fclose(f);
     return done ? 0 : play_red("state.bin 没有 GPU 地址表段");
 }
-// 录像里的源快照全是录制那一刻活程序 pin 着的（导出只出在用的条目）。载回时照样 pin 住：不 pin 的话它们落进「可淘汰」区，
+// 录像里的源快照是录制那一刻源存储里的全部活条目（android/native/direct/source_store.c s2a_source_export）。载回时照样 pin 住：不 pin 的话它们落进「可淘汰」区，
 //   超过 S2A_SOURCE_MAX_ENTRIES（4096）就按最旧淘汰——f6600 载回 6129 条、淘汰 2033 条，每遍 1894 / 2886 笔缺源没画（12-03）。
 //   回放进程里这些 pin 不解：同录制时活程序整局持有一样。
-static int play_sources(uint32_t *ok) {
-    FILE *f = play_open("sources.bin"); if (!f) return play_red("sources.bin 打不开");
-    uint8_t key[8]; uint32_t ai, cb, clb; int e = 0; uint32_t nopin = 0;
+// 魔数之后的 {key, 下标, code 字节, control 字节, code, control}* 逐条 s2a_source_keep 并 pin（帧回放 sources.bin；即时存档恢复 gfx_sources.bin 同一读法）。
+//   调用方已读过魔数、查过 s2a_source_keep。*ok = 存进且 pin 住的条数，*nopin = 存进了但 pin 不住的；回 -1 = 读不全
+int rp_frec_sources_load(FILE *f, uint32_t *ok, uint32_t *nopin);
+int rp_frec_sources_load(FILE *f, uint32_t *ok, uint32_t *nopin) {
+    uint8_t key[8]; uint32_t ai, cb, clb; int e = 0;
     while (!e && fread(key, 8, 1, f) == 1 && fread(&ai, 4, 1, f) == 1 && fread(&cb, 4, 1, f) == 1 && fread(&clb, 4, 1, f) == 1) {
         uint8_t *code = malloc(cb ? cb : 1), *ctl = malloc(clb ? clb : 1);
         if (!code || !ctl || fread(code, 1, cb, f) != cb || fread(ctl, 1, clb, f) != clb) e = 1;
         else if (!s2a_source_keep(key, ai, code, cb, ctl, clb)) {
             struct s2a_source_pin_ref pr;
-            if (s2a_source_pin_key && !s2a_source_pin_key(key, &pr)) (*ok)++; else nopin++;
+            if (s2a_source_pin_key && !s2a_source_pin_key(key, &pr)) (*ok)++; else (*nopin)++;
         }
         free(code); free(ctl);
     }
+    return e ? -1 : 0;
+}
+static int play_sources(uint32_t *ok) {
+    FILE *f = play_open("sources.bin"); if (!f) return play_red("sources.bin 打不开");
+    uint32_t nopin = 0; const int e = rp_frec_sources_load(f, ok, &nopin);
     fclose(f);
     if (nopin) return play_red("sources.bin：%u 条存进去了但 pin 不住（会被淘汰，回放会缺源跳笔）", nopin);
     return e ? play_red("sources.bin 读不全") : 0;

@@ -2938,6 +2938,132 @@ static void t_snap_texaddr(void) {   // 贴图序号 → 对象地址：存、�
     { FILE *g = tmpfile(); CHECK(g != NULL); if (g) { const uint64_t n = 2; fwrite(&n, 8, 1, g); rewind(g); CHECK(rp_snap_texaddr_load(g, wb, ws) == -1); fclose(g); } }   // 读不全
     fclose(f);
 }
+// 即时存档存档（rp_snap.inc rp_snap_save）：前端几样的替身（回放核单测不链 hle_nvn.c / 源存储 / runtime，这里按签名给，记下内容好核对）
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include "nvn_program_pins.h"   // struct s2a_source_pin_ref
+int rp_snap_save(const char *dir);
+void nvn_snap_codec_register(int (*save)(FILE *), int (*restore)(FILE *));
+static void rt_gpu_tex(tex_t *t); static uint64_t un_cnt(const char *name);   // 定义在本文件后面
+int rp_frec_sources_load(FILE *f, uint32_t *ok, uint32_t *nopin);   // rp_frec.inc：帧回放载回源快照（play_sources 的读法）
+static int g_vpool_live;
+int nvn_vpool_live_count(void) { return g_vpool_live; }
+uint64_t nvn_serial_now(void) { return 4242; }
+void s2a_snap_arena_get(uint64_t *base, uint64_t *used, uint64_t *vused) { *base = 0x7100000000ull; *used = 0x5000; *vused = 0x600; }
+int hle_snap_save(FILE *f) { return fwrite("HLS1", 1, 4, f) == 4 ? 0 : -1; }
+int s2a_hle_pk_save(FILE *f) { return fwrite("PKT", 1, 3, f) == 3 ? 3 : -1; }
+static uint8_t g_shadow_blk[48];
+int s2a_hle_cmdshadow_list(void (*cb)(void *ctx, const void *mem, size_t size), void *ctx) { cb(ctx, g_shadow_blk, sizeof g_shadow_blk); return 1; }
+int nvn_gva_snapshot(uint64_t *out, int cap) { (void)out; (void)cap; return 0; }
+static const uint8_t g_src_key[2][8] = {{1, 2, 3, 4, 5, 6, 7, 8}, {9, 8, 7, 6, 5, 4, 3, 2}}; static const uint32_t g_src_ai[2] = {0, 4};
+static uint8_t g_src_code[2][24], g_src_ctl[2][16];
+int s2a_source_export(int (*cb)(void *ctx, const uint8_t key[8], uint32_t array_index, const uint8_t *code, uint32_t code_bytes, const uint8_t *control, uint32_t control_bytes), void *ctx) {
+    for (int k = 0; k < 2; k++) if (cb(ctx, g_src_key[k], g_src_ai[k], g_src_code[k], sizeof g_src_code[k], g_src_ctl[k], sizeof g_src_ctl[k])) return -1;
+    return 2;
+}
+static struct { uint8_t key[8]; uint32_t ai, cb, clb; uint8_t code[24], ctl[16]; } g_kept[4]; static int g_nkept;
+int s2a_source_keep(const uint8_t key[8], uint32_t ai, const void *code, uint32_t cb, const void *ctl, uint32_t clb) {
+    if (g_nkept < 4 && cb <= 24 && clb <= 16) { memcpy(g_kept[g_nkept].key, key, 8); g_kept[g_nkept].ai = ai; g_kept[g_nkept].cb = cb; g_kept[g_nkept].clb = clb; memcpy(g_kept[g_nkept].code, code, cb); memcpy(g_kept[g_nkept].ctl, ctl, clb); }
+    g_nkept++; return 0;
+}
+int s2a_source_pin_key(const uint8_t key[8], struct s2a_source_pin_ref *out) { (void)key; memset(out, 0, sizeof *out); return 0; }
+static int g_codec_saves;
+static int snap_codec_save(FILE *f) { g_codec_saves++; return fwrite("C", 1, 1, f) == 1 ? 1 : -1; }
+static int snap_has(const char *d, const char *name) { char p[300]; snprintf(p, sizeof p, "%s/%s", d, name); return access(p, F_OK) == 0; }
+static FILE *snap_open(const char *d, const char *name) { char p[300]; snprintf(p, sizeof p, "%s/%s", d, name); return fopen(p, "rb"); }
+static int snap_gfx_files(const char *d) { DIR *o = opendir(d); int n = 0; struct dirent *e; while (o && (e = readdir(o))) n += !strncmp(e->d_name, "gfx_", 4); if (o) closedir(o); return n; }
+static void snap_rmdir(const char *d) { DIR *o = opendir(d); struct dirent *e; char p[300];
+    while (o && (e = readdir(o))) { if (e->d_name[0] != '.') { snprintf(p, sizeof p, "%s/%s", d, e->d_name); unlink(p); } }
+    if (o) closedir(o);
+    rmdir(d); }
+static char *snap_dir(char d[32]) { snprintf(d, 32, "/tmp/t_snap_XXXXXX"); char *r = mkdtemp(d); CHECK(r != NULL); return r; }
+// gfx_gpu.bin：魔数之后 {tex_t, 级, 层, 字节, 内容}*（同帧录 gpu_tex.bin）。回条数，第一条交出来；版式不对回 -1
+static int snap_gpu_records(const char *d, tex_t *t0, uint8_t *b0, uint64_t cap, uint64_t *n0) {
+    FILE *f = snap_open(d, "gfx_gpu.bin"); if (!f) return -1;
+    uint32_t mg = 0; int k = 0;
+    if (fread(&mg, 4, 1, f) != 1 || mg != 0x31435246u) { fclose(f); return -1; }
+    for (;;) {
+        tex_t t; uint32_t lv, ly; uint64_t n;
+        if (fread(&t, sizeof t, 1, f) != 1) break;
+        if (fread(&lv, 4, 1, f) != 1 || fread(&ly, 4, 1, f) != 1 || fread(&n, 8, 1, f) != 1) { k = -1; break; }
+        if (!k) { *t0 = t; *n0 = n; if (n > cap || fread(b0, 1, (size_t)n, f) != n) { k = -1; break; } }
+        else if (fseek(f, (long)n, SEEK_CUR)) { k = -1; break; }
+        k++;
+    }
+    fclose(f); return k;
+}
+static int snap_px_gpu(const uint8_t *px, uint64_t row, uint64_t rows) { for (uint64_t y = 0; y < rows; y++) for (uint64_t i = 0; i < row; i++) if (px[y * row + i] != gpu_byte(0, 0, 0, 0, y, i)) return 0; return 1; }
+static void t_snap_save(void) {
+    const int cpu_auto = g_buf_cpu_auto, tb = g_tb_fill, ad = g_auto_done;
+    for (int k = 0; k < 2; k++) { for (int i = 0; i < 24; i++) g_src_code[k][i] = (uint8_t)(0x30 + k * 50 + i); for (int i = 0; i < 16; i++) g_src_ctl[k][i] = (uint8_t)(0xA0 + k * 7 + i); }
+    char d[32]; static uint8_t px[4096]; tex_t t0; uint64_t n0 = 0;
+    // snap-save-files：一个池、一张 GPU 写过的 8x4 RGBA8（替身读回给 gpu_byte）。期望值：栅栏 / 票号是这里设的值，读回内容按 gpu_byte 逐字节算，不经被测实现
+    {   res_fresh(); nvn_unimpl_reset(); g_buf_cpu_auto = 1; g_auto_done = 1; g_tb_fill = 1; g_tb_xor = 0;
+        nvn_be_pool_add(g_tmem, sizeof g_tmem);
+        tex_t a = mk_tex(9701, 0, NVN_FORMAT_RGBA8, 8, 4, 1, 0); rt_gpu_tex(&a);
+        const uint64_t fz = (nvn_be_last_fence() / 64 + 100) * 64; rp_snap_seq_set(fz); g_fdone = fz; rp_present_snap_set(321);   // 替身后端也做完到这个值（读回先等之前的栅栏）
+        snap_dir(d);
+        CHECK(rp_snap_save(d) == 0);
+        static const char *const need[8] = {"gfx_live.bin", "gfx_rp.bin", "gfx_hle.bin", "gfx_progkeys.bin", "gfx_shadow.bin", "gfx_sources.bin", "gfx_texaddr.bin", "gfx_gpu.bin"};
+        int have = 0; for (int i = 0; i < 8; i++) have += snap_has(d, need[i]);
+        CHECK(have == 8 && !snap_has(d, "gfx_gs.bin") && !snap_has(d, "gfx_codec.bin"));   // 没有 nvn2_snap_gs_save、没登记解码器：这两份不写
+        FILE *f = snap_open(d, "gfx_live.bin"); uint32_t hd[2] = {0, 0}; uint64_t v[7] = {0};
+        if (f) { CHECK(fread(hd, 4, 2, f) == 2 && fread(v, 8, 7, f) == 7 && fgetc(f) == EOF); fclose(f); }
+        printf("snap-save-files：gfx_live 魔数 %#x 版本 %u 栅栏 %llu（设 %llu）票号 %llu 序号 %llu 记录区 %#llx/%#llx/%#llx\n", hd[0], hd[1], (unsigned long long)v[0], (unsigned long long)fz,
+               (unsigned long long)v[1], (unsigned long long)v[3], (unsigned long long)v[4], (unsigned long long)v[5], (unsigned long long)v[6]);
+        CHECK(hd[0] == 0x314C5352u && hd[1] == 1 && v[0] == fz && v[1] == 321 && v[3] == 4242 && v[4] == 0x7100000000ull && v[5] == 0x5000 && v[6] == 0x600);
+        const int nr = snap_gpu_records(d, &t0, px, sizeof px, &n0);
+        printf("snap-save-files：gfx_gpu 记录 %d 条，序号 %llu、%llu 字节，内容%s\n", nr, (unsigned long long)(nr > 0 ? t0.serial : 0), (unsigned long long)n0, nr > 0 && snap_px_gpu(px, 32, 4) ? "对" : "不对");
+        CHECK(nr == 1 && t0.serial == 9701 && n0 == 128 && snap_px_gpu(px, 32, 4));
+        // 源快照按帧回放的读法（play_sources → rp_frec_sources_load）载回：两条，key / 下标 / 内容逐字节与导出的相同
+        f = snap_open(d, "gfx_sources.bin"); uint32_t mg = 0, ok = 0, nopin = 0; g_nkept = 0;
+        if (f) { CHECK(fread(&mg, 4, 1, f) == 1 && mg == 0x31435246u && rp_frec_sources_load(f, &ok, &nopin) == 0); fclose(f); }
+        int same = g_nkept == 2 && ok == 2 && nopin == 0;
+        for (int k = 0; same && k < 2; k++) same = !memcmp(g_kept[k].key, g_src_key[k], 8) && g_kept[k].ai == g_src_ai[k] && g_kept[k].cb == 24 && g_kept[k].clb == 16 && !memcmp(g_kept[k].code, g_src_code[k], 24) && !memcmp(g_kept[k].ctl, g_src_ctl[k], 16);
+        CHECK(same);
+        snap_rmdir(d); nvn_be_tex_release(&a); nvn_be_alias_drop_pool(&g_tp); nvn_be_pool_del(g_tmem); }
+    // snap-save-vpool：本局有 2 个虚拟池：打红点名阶段 4b、回 -1，目录里一份 gfx_ 也没有（在排空、读回、写任何文件之前）
+    {   g_vpool_live = 2; snap_dir(d); const int red0 = g_red_lines;
+        CHECK(rp_snap_save(d) == -1 && g_red_lines == red0 + 1 && strstr(g_last_red, "【红】") && strstr(g_last_red, "2 个稀疏虚拟池") && strstr(g_last_red, "阶段 4b"));
+        printf("snap-save-vpool：%s；gfx_ 文件 %d 份\n", g_last_red, snap_gfx_files(d));
+        CHECK(snap_gfx_files(d) == 0);
+        g_vpool_live = 0; snap_rmdir(d); }
+    // snap-save-unreadable：再加一张多重采样的 GPU 贴图：它读不回，逐张打红、计数进读数行（带【红】），存档照样回 0，gfx_gpu.bin 只有可读的那 1 条；登记过解码器就写 gfx_codec.bin
+    {   res_fresh(); nvn_unimpl_reset(); nvn_be_pool_add(g_tmem, sizeof g_tmem);
+        tex_t a = mk_tex(9702, 0, NVN_FORMAT_RGBA8, 8, 4, 1, 0); rt_gpu_tex(&a);
+        tex_t ms = mk_tex(9703, 0x10000, NVN_FORMAT_RGBA8, 8, 4, 1, 0); ms.d.target = NVN_TEXTURE_TARGET_2D_MULTISAMPLE; ms.d.samples = 4; nvn_tex_layout(&ms.d, &ms.L); rt_gpu_tex(&ms);
+        nvn_snap_codec_register(snap_codec_save, NULL); g_codec_saves = 0;
+        snap_dir(d); const int red0 = g_red_lines;
+        CHECK(rp_snap_save(d) == 0);
+        printf("snap-save-unreadable：%s（红行 +%d）\n", g_last_red, g_red_lines - red0);
+        CHECK(g_red_lines == red0 + 3 && strstr(g_last_red, "【红】") && strstr(g_last_red, "读不回 1 份") && strstr(g_last_red, "GPU 贴图 1 份"));   // 读回路径的未接首行 + 读不回那张一行 + 读数行
+        CHECK(snap_gpu_records(d, &t0, px, sizeof px, &n0) == 1 && t0.serial == 9702 && snap_px_gpu(px, 32, 4));
+        CHECK(snap_has(d, "gfx_codec.bin") && g_codec_saves == 1);
+        nvn_snap_codec_register(NULL, NULL);
+        snap_rmdir(d); nvn_be_tex_release(&a); nvn_be_tex_release(&ms); nvn_be_alias_drop_pool(&g_tp); nvn_be_pool_del(g_tmem); }
+    // snap-save-linear：线性渲染目标、内容只在 GPU 上：存档读回照帧录开诊断读回（nvn_be_read_texels_linear_gpu），读得出；存完开关放回 0，游戏路径照旧拒
+    {   res_fresh(); nvn_unimpl_reset(); nvn_be_pool_add(g_tmem, sizeof g_tmem);
+        tex_t lin = mk_tex(9704, 0x63000, NVN_FORMAT_RGBA8, 1, 1, 1, NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET); rt_gpu_tex(&lin);
+        snap_dir(d); const int red0 = g_red_lines;
+        CHECK(rp_snap_save(d) == 0 && g_red_lines == red0);
+        const int nr = snap_gpu_records(d, &t0, px, sizeof px, &n0);
+        printf("snap-save-linear：gfx_gpu 记录 %d 条，序号 %llu、%llu 字节\n", nr, (unsigned long long)(nr > 0 ? t0.serial : 0), (unsigned long long)n0);
+        CHECK(nr == 1 && t0.serial == 9704 && n0 == 4 && snap_px_gpu(px, 4, 1));
+        const uint64_t un0 = un_cnt("read_texels"); NVNcopyRegion r1 = {.width = 1, .height = 1, .depth = 1}; uint8_t q[16];
+        nvn_be_read_texels(&lin, 0, 0, &r1, q, 4, 4);
+        CHECK(un_cnt("read_texels") == un0 + 1);
+        snap_rmdir(d); nvn_be_tex_release(&lin); nvn_be_alias_drop_pool(&g_tp); nvn_be_pool_del(g_tmem); }
+    // snap-save-drain-timeout：交一段、替身不完成：排空到 5 秒时限打红、存档回 -1，没有 gfx_gpu.bin（一份 gfx_ 都不写）
+    {   res_fresh(); g_auto_done = 0;
+        nvn_be_sub_begin(); nvn_be_sub_commit();
+        snap_dir(d); const int red0 = g_red_lines;
+        CHECK(rp_snap_save(d) == -1 && g_red_lines == red0 + 1 && strstr(g_last_red, "卡在栅栏"));
+        printf("snap-save-drain-timeout：%s；gfx_ 文件 %d 份\n", g_last_red, snap_gfx_files(d));
+        CHECK(!snap_has(d, "gfx_gpu.bin") && snap_gfx_files(d) == 0);
+        fake_complete(NVN_GPU_DONE_OK); snap_rmdir(d); }
+    g_buf_cpu_auto = cpu_auto; g_tb_fill = tb; g_auto_done = ad; rp_present_reset(); res_fresh();
+}
 uint64_t rp_tex_gland_skip_same(void);
 static void t_tex_gpu_land_fast(void) {
     res_fresh(); nvn_unimpl_reset();
@@ -15147,7 +15273,7 @@ int main(int argc, char **argv) {
     t_gpu_tex_reregister();
     t_tex_gpu_land();
     t_tex_gpu_land_eager();
-    t_snap_drain(); t_snap_seq(); t_snap_ticket();
+    t_snap_drain(); t_snap_seq(); t_snap_ticket(); t_snap_save();
     t_tex_gpu_land_fast();
     t_linear_wb_land(); t_linear_wb_retry(); t_linear_rt_upload(); t_linear_cpu_no_access_upload(); t_linear_rt_video_pool_upload();
     t_tex_gpu_land_pool_wake();
