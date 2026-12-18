@@ -490,6 +490,8 @@ s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/hmap_aos_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/dirty_span_memo_mutation_test.py"
 # 存储缓冲槽长度语义：地址有效、长度 0 按硬件语义绑真实内存（池剩余长度，回写按它登记），没有可绑内存才绑空缓冲照画；5 个点变异各撤一处必红（纯宿主 C）
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/storage_unmapped_mutation_test.py"
+# 即时存档贴图地址表载回（rp_entry.c rp_snap_texaddr_load）与存档端同一判据（s2a_mem_mapped + 序号，不要求在游戏窗口里）：把窗口判据加回去（2 条断言各拦一次）/ 不查序号，3 个变异体必红（纯宿主 C）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/snap_texaddr_mutation_test.py"
 # 计算派发里「贴图字在游戏常量缓冲里的类型 3 句柄」（#1594 片 10）：读计算阶段绑的常量缓冲、采样器号 = 字高位 | 池下标 + 池起点、没登记绑默认采样器 / 建不出具名跳过、
 #   形状校验、取视图带声明；7 个点变异各撤一处必红（纯宿主 C）
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/cs_ubo_sampler_mutation_test.py"

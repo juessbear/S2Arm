@@ -2921,7 +2921,7 @@ static void t_snap_ticket(void) {   // 出图票号回拨：存档时票号之�
     CHECK(nvn_be_present(NULL, 0, NULL) == 501 && rp_present_ticket_now() == 501);
     rp_present_reset();
 }
-static void t_snap_texaddr(void) {   // 贴图序号 → 对象地址：存、清表、载回只登记地址在游戏窗口里且对象序号对得上的
+static void t_snap_texaddr(void) {   // 贴图序号 → 对象地址：存、清表、载回登记映射着且对象序号对得上的（与存档端同一判据，不看是否在窗口里）
     static tex_t win[4]; memset(win, 0, sizeof win);   // 测试用「游戏窗口」：[win, win + 4)
     win[1].serial = 7; win[2].serial = 9;
     const uint64_t wb = (uint64_t)(uintptr_t)win, ws = sizeof win;
@@ -2939,8 +2939,10 @@ static void t_snap_texaddr(void) {   // 贴图序号 → 对象地址：存、�
     rewind(f); CHECK(rp_snap_texaddr_load(f, wb, ws) == 1 && g_red_lines == red0 + 1 && strstr(g_last_red, "【红】"));
     CHECK(rp_tex_live_addr(7) == &win[1] && rp_tex_live_addr(9) == NULL && rp_tex_live_addr(8) == NULL);
     nvn_be_tex_release(&win[1]);
-    rewind(f); CHECK(rp_snap_texaddr_load(f, wb + sizeof(tex_t) * 2, ws - sizeof(tex_t) * 2) == 0 && g_red_lines == red0 + 3);   // 窗口外的地址：都不登记
-    CHECK(rp_tex_live_addr(7) == NULL);
+    // 判据与存档端相同（s2a_mem_mapped + 序号，不要求在 [wb, wb + ws) 里）：窗口缩到没罩住它们，仍映射着、序号对得上的 win[1] 照登记；win[2] 序号 8 ≠ 9 打红
+    rewind(f); CHECK(rp_snap_texaddr_load(f, wb + sizeof(tex_t) * 2, ws - sizeof(tex_t) * 2) == 1 && g_red_lines == red0 + 2 && strstr(g_last_red, "序号对不上"));
+    CHECK(rp_tex_live_addr(7) == &win[1] && rp_tex_live_addr(9) == NULL);
+    nvn_be_tex_release(&win[1]);
     { FILE *g = tmpfile(); CHECK(g != NULL); if (g) { const uint64_t n = 2; fwrite(&n, 8, 1, g); rewind(g); CHECK(rp_snap_texaddr_load(g, wb, ws) == -1); fclose(g); } }   // 读不全
     fclose(f);
 }
@@ -2987,6 +2989,34 @@ static void t_snap_texaddr_stale(void) {
     int st = 0; CHECK(waitpid(pid, &st, 0) == pid);
     if (!WIFEXITED(st)) printf("snap-texaddr-stale：子进程被信号 %d 打死\n", WIFSIGNALED(st) ? WTERMSIG(st) : -1);
     CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+// snap-texaddr-module：贴图对象在游戏窗口 [wb, wb + ws) 之外（安卓模块区里的 .data / .bss）：存档端 s2a_mem_mapped 认、载回也要认。
+//   两个对象：一个在测试「窗口」缓冲里，一个在另一段 mmap 出来的区（模拟模块 .bss）。存、清表、载回：回 2、第二个序号指向模块区对象、没有红行；
+//   再存一次文件里还是 2 条（防恢复后表里永久少一条）
+static void t_snap_texaddr_module(void) {
+    static tex_t win[2]; memset(win, 0, sizeof win);
+    const long pg = getpagesize();
+    uint8_t *m = mmap(NULL, (size_t)pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); CHECK(m != MAP_FAILED); if (m == MAP_FAILED) return;
+    tex_t *mod = (tex_t *)m; memset(mod, 0, sizeof *mod);
+    win[0].serial = 21; mod->serial = 22;
+    const uint64_t wb = (uint64_t)(uintptr_t)win, ws = sizeof win;
+    CHECK((uint64_t)(uintptr_t)mod < wb || (uint64_t)(uintptr_t)mod - wb >= ws);   // 模块区对象确实在窗口外
+    nvn_be_tex_init(&win[0]); nvn_be_tex_init(mod);
+    FILE *f = tmpfile(), *g = tmpfile(); CHECK(f != NULL && g != NULL);
+    if (f && g) {
+        const int red0 = g_red_lines;
+        CHECK(rp_snap_texaddr_save(f) == 0);
+        nvn_be_tex_release(&win[0]); nvn_be_tex_release(mod);
+        CHECK(rp_tex_live_addr(22) == NULL && rp_tex_live_n() == 0);
+        rewind(f); CHECK(rp_snap_texaddr_load(f, wb, ws) == 2);
+        CHECK(rp_tex_live_addr(21) == &win[0] && rp_tex_live_addr(22) == mod && g_red_lines == red0);
+        CHECK(rp_snap_texaddr_save(g) == 0);
+        uint64_t n = 0; rewind(g); CHECK(fread(&n, 8, 1, g) == 1 && n == 2);
+        nvn_be_tex_release(&win[0]); nvn_be_tex_release(mod);
+    }
+    if (f) fclose(f);
+    if (g) fclose(g);
+    munmap(m, (size_t)pg);
 }
 // 即时存档存档（rp_snap.inc rp_snap_save）：前端几样的替身（回放核单测不链 hle_nvn.c / 源存储 / runtime，这里按签名给，记下内容好核对）
 #include <dirent.h>
@@ -15536,7 +15566,7 @@ int main(int argc, char **argv) {
         t_pass_superset();
         return g_fail != 0;
     }
-    CHECK(rp_tex_live_n() == 0); t_snap_texaddr(); t_snap_texaddr_stale();   // 放在最前：表里只有这条用例登记的两项（别的用例登记过的贴图对象地址不在它的窗口里，会多出红行）
+    CHECK(rp_tex_live_n() == 0); t_snap_texaddr(); t_snap_texaddr_stale(); t_snap_texaddr_module();   // 放在最前：表要是空的（别的用例登记过的贴图对象会多出存档条目、对不上两条的计数）
     t_invalidated_attachment_pin();
     t_registered_view_pin();
     t_registered_view_freed_with_storage();

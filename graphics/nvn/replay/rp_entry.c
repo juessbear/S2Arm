@@ -407,19 +407,22 @@ int rp_snap_texaddr_save(FILE *f) {
     nvn_plat_log(NVN_PLAT_LOG_INFO, "snap", m);
     return e ? -1 : 0;
 }
+// 载回判据与存档端 rp_snap_texaddr_save 相同：对象内存还在游戏映射表里（s2a_mem_mapped）且对象里的序号对得上，不要求对象在游戏窗口 [wb, wb + ws) 里：
+//   安卓的模块（.data / .bss 里的静态贴图对象）在模块区、窗口之外，存档端认、载回也要认，否则恢复后表里永久少这几条。
+//   wb / ws 不再使用，签名不动（调用方 rp_snap.inc）。红行原因只有两种：那里的内存没映射 / 那里的对象序号对不上
 int rp_snap_texaddr_load(FILE *f, uint64_t wb, uint64_t ws) {
+    (void)wb; (void)ws;
     if (!s2a_mem_mapped) return -1;
     uint64_t n; if (fread(&n, 8, 1, f) != 1) return -1;
     int ok = 0; uint64_t bad = 0;
     for (uint64_t k = 0; k < n; k++) {
         uint64_t rec[2]; if (fread(rec, 8, 2, f) != 2) return -1;
         const uint64_t a = rec[1];
-        const int in = ws >= sizeof(tex_t) && a >= wb && a - wb <= ws - sizeof(tex_t);   // 对象整个在游戏窗口里
-        const int mapped = in && s2a_mem_mapped(a, sizeof(tex_t));   // 窗口里也有没映射 / 不可访问的页：先查再读
+        const int mapped = s2a_mem_mapped(a, sizeof(tex_t));   // 没映射 / 不可访问的页：先查再读
         const int same = mapped && ((const tex_t *)(uintptr_t)a)->serial == rec[0];
         if (!same) {
             if (++bad <= 8) { char b[200]; snprintf(b, sizeof b, "【红】即时存档贴图地址表：序号 %llu 地址 %#llx %s，不登记", (unsigned long long)rec[0], (unsigned long long)a,
-                                                    !in ? "不在游戏窗口里" : !mapped ? "那里的内存没映射" : "那里的对象序号对不上");
+                                                    !mapped ? "那里的内存没映射" : "那里的对象序号对不上");
                               nvn_plat_log(NVN_PLAT_LOG_RED, "snap", b); }
             continue;
         }
