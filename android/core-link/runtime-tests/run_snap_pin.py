@@ -78,6 +78,7 @@ win_case('restore-noman', 'restore-noman', {'S2A_SNAP_RESTORE': 'x'}, '快照清
 # 模块区（快照块里虚拟池区之后 4 GiB）：恢复局按清单「命令记录区」at + len 占；被占时打红、不盖占位页
 win_case('restore-mod-busy', 'restore-mod-busy', {**restore, 'S2A_TEST_BUSY': f'{0x2000000000 + WIN + 2 * GIB + (1 << 20):#x}'}, '【红】即时存档恢复：模块区')
 win_case('mod-arena-full', 'mod-arena-full', {'S2A_TEST_SNAP_PROP': '1'}, '切满')
+win_case('mod-arena-huge', 'mod-arena-huge', {'S2A_TEST_SNAP_PROP': '1'}, '切满')   # len 超过模块区：不回绕，同切满
 # mod-arena-none：占位页放在 150 / 300 / 400 GiB，档位 64 GiB × i（i = 1..5）起的 141 GiB 块都压到占位页，39 位里也没有 141 GiB 的空当；
 #   72 GiB 窗口仍能放进 [64, 150) GiB（plat_vm_reserve 第 1 档）
 win_case('mod-arena-none', 'mod-arena-none', {'S2A_TEST_SNAP_PROP': '1', 'S2A_TEST_BUSY': '0x2580000000,0x4b00000000,0x6400000000'}, '【红】即时存档地址')

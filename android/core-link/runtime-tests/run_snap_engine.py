@@ -443,6 +443,17 @@ r.stderr += ''.join(x + '\n' for x in bad)
 record('dump-mod-range', r, r.returncode == 0 and not bad)
 dump_mod_ok = r.returncode == 0 and not bad
 
+# 宿主地址槽（loader.c relocate 末尾登记、s2a_snap_hostslots_reapply 重写）：真编 loader.c + nrodefer.c，两个子进程同一模块地址存 / 取。
+#   hostslot-arena：模块区内的 RELATIVE / GLOB_DAT 槽恢复后是运行中的值；hostslot-host：真宿主地址槽仍按本进程重写
+LOADER_C = root / 'runtime/src/loader.c'
+hs_cmd = [a.cc, '-std=gnu11', '-D_GNU_SOURCE', '-Wall', '-Wextra', '-Werror', '-DS2A_UNIT_TEST', '-I', str(root / 'runtime/include'), '-I', str(root / 'runtime/src'),
+          '-I', str(root / 'tests/support/hoststub'), str(test.with_name('snap_hostslot_test.c')), '@SRC', str(root / 'runtime/src/nrodefer.c'), '-pthread', '-o', '@OUT']
+hs_exe = out / 'snap-hostslot'
+r = subprocess.run([x.replace('@SRC', str(LOADER_C)).replace('@OUT', str(hs_exe)) for x in hs_cmd], capture_output=True, text=True)
+for c in ['arena', 'host']:
+    x = subprocess.run([str(hs_exe), c], capture_output=True, text=True, timeout=30, env=clean_env) if r.returncode == 0 else r
+    record(f'hostslot-{c}', x, r.returncode == 0 and x.returncode == 0 and f'PASS {c}' in x.stdout)
+
 # 负对照（本段新用例）：批里去掉 snap_far_none.o 必须报缺定义；同一个目标文件放两份必须报重复；定时线程去掉开关判断 / 一次性标志、图形占位改成「非空即跳过」、装回写 x18、装回整个换 pstate 都必须被对应用例拒掉。
 print('【负对照开始】', flush=True)
 neg = []
@@ -544,6 +555,8 @@ try:
         dm_mut('dump-mod-after-scan', CALL, 'snap_plat_region_next(0, 0) && ' + CALL)
         dm_mut('dump-mod-ignore-abandoned', 'ri < nrg && !afail && !atomic_load(&g_snap_abandoned)', 'ri < nrg')
         dm_mut('dump-mod-unregistered', '// 弱链接[android]：s2a_snap_mod_range', '// s2a_snap_mod_range')
+    # 宿主地址槽：去掉模块区判定（模块内部的槽又记成宿主地址槽）→ hostslot-arena 必须红
+    mut('hostslot-no-arena', LOADER_C, '          if (s2a_mod_arena_has && s2a_mod_arena_has((const void *)(uintptr_t)v, 1)) continue;\n', '', hs_cmd, [(['arena'], {})])
 finally:
     print('【负对照结束】', flush=True)
 for n, ok in neg: print(f'  negative control {n}:', 'PASS (rejected)' if ok else 'FAIL (not rejected)')

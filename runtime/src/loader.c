@@ -592,6 +592,10 @@ static int reloc_foreign_debug(void) {
 // 即时存档：宿主地址槽登记（装载期）与恢复时重写
 static struct { uint64_t where, v; } *g_hslot; static size_t g_nhslot, g_caphslot;
 int s2a_snap_mode(void);   // snapshot.c：存档模式 / 恢复局（关着不记槽表，装载期不多分配）
+#if !defined(__APPLE__)
+// 弱链接[android]：s2a_mod_arena_has（android/native/runtime/platform/vawin_android.inc 提供：地址在模块区里回 1；鸿蒙 / 不链安卓平台层的单测没有，没有就按窗口判）
+int s2a_mod_arena_has(const void *p, uint64_t n) __attribute__((weak));
+#endif
 static void s2a_snap_hostslot_add(uint64_t where, uint64_t v) {
     if (!s2a_snap_mode()) return;
     if (g_nhslot == g_caphslot) { g_caphslot = g_caphslot ? g_caphslot * 2 : 4096; g_hslot = realloc(g_hslot, sizeof *g_hslot * g_caphslot); }
@@ -709,6 +713,10 @@ static void relocate(module_t *m) {
     if (s2a_snap_mode()) { uint64_t wb, ws; s2a_window_get(&wb, &ws);
       for (int t = 0; t < 2; t++) for (uint64_t i = 0; i < sizes[t] / sizeof(Elf64_Rela); i++) {
           uint64_t *where = (uint64_t *)(m->base + tabs[t][i].r_offset), v = *where;
+#if !defined(__APPLE__)
+          // 安卓模块区在窗口外：指向模块内部的槽（RELATIVE / GLOB_DAT）不是宿主地址，模块内容随快照写回、落点两局相同；记进来恢复时会把游戏运行中改过的值改回装载值
+          if (s2a_mod_arena_has && s2a_mod_arena_has((const void *)(uintptr_t)v, 1)) continue;
+#endif
           if (v && (v < wb || v >= wb + ws)) s2a_snap_hostslot_add((uint64_t)(uintptr_t)where, v);
       } }
     LOG("%s: 重定位 relative=%u abs/glob=%u jump=%u（libc 直通 %u，无定义弱符号置 0 %u）", m->name, cnt[0], cnt[1], cnt[2], nlibc, nweak0);

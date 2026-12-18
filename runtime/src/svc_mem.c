@@ -3076,7 +3076,10 @@ int s2a_snap_svcmem_load(FILE *f) {
             for (int b = 0, n; b < (int)(HPG >> 12); b += n) {
                 for (n = 0; b + n < (int)(HPG >> 12) && (v >> (b + n) & 1); ) n++;
                 if (!n) { n = 1; continue; }
-                e |= snap_commit(a + (uint64_t)b * 0x1000, (uint64_t)n * 0x1000); nphys += (uint64_t)n;
+                // 快照机是 4 KB 页、本机是 16 KB 页时子页段不按宿主页对齐：映射不了（背板映射在 replace_pages_locked 里失败即中止），打红拒绝恢复
+                uint64_t lo = a + (uint64_t)b * 0x1000, len = (uint64_t)n * 0x1000; size_t pg = plat_page_size();
+                if (!pg || ((lo | len) & (pg - 1))) { LOG("【红】即时存档恢复：物理映射页 %#llx+%#llx 不按本机宿主页 %#zx 对齐（快照机页大小不同），拒绝恢复", (unsigned long long)lo, (unsigned long long)len, pg); e = -1; break; }
+                e |= snap_commit(lo, len); nphys += (uint64_t)n;
             }
 #else
             e |= snap_rw(a, a + HPG);

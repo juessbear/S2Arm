@@ -119,6 +119,16 @@ static int t_mod_arena_full(void) {   // 切满：回 NULL、打红、这一局�
     return 0;
 }
 
+static int t_mod_arena_huge(void) {   // len 大于模块区（按 2 MB 取整会回绕成 0）：同切满，回 NULL、关存档，游标不动
+    CHECK(s2a_window_ok());
+    CHECK(s2a_mod_arena_take(UINT64_MAX) == NULL);
+    CHECK(s2a_mod_arena_take(UINT64_MAX - MIB) == NULL);
+    CHECK(s2a_snap_off_reason() == S2A_SNAP_OFF_ADDRESS);
+    uint64_t ml = 0, mn = 1;
+    CHECK(s2a_snap_mod_range(&ml, &mn) == 1 && mn == 0);
+    return 0;
+}
+
 static int t_mod_arena_none(void) {   // 开快照但整块占不到：没有模块区，构造期关存档
     CHECK(s2a_window_ok());
     uint64_t ml, mn;
@@ -204,7 +214,7 @@ int main(int argc, char **argv) {
         {"off", t_off}, {"pin", t_pin}, {"pin-busy", t_pin_busy}, {"trim-keeps-arena", t_trim_keeps_arena},
         {"restore", t_restore}, {"restore-busy", t_restore_busy}, {"restore-ca-busy", t_restore_ca_busy},
         {"restore-noman", t_restore_noman}, {"restore-mod-busy", t_restore_mod_busy},
-        {"mod-arena-full", t_mod_arena_full}, {"mod-arena-none", t_mod_arena_none},
+        {"mod-arena-full", t_mod_arena_full}, {"mod-arena-huge", t_mod_arena_huge}, {"mod-arena-none", t_mod_arena_none},
     };
     if (argc != 2) { fprintf(stderr, "用法: %s <用例>\n", argv[0]); return 2; }
     for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++)

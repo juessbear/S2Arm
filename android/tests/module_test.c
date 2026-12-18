@@ -177,8 +177,10 @@ int main(int argc, char **argv) {
     if (g_arena == MAP_FAILED) g_arena = NULL;
     else {
         static const char *const arena_cases[] = {"arena-map", "arena-unmap", "arena-none"};
+        unsigned hit = 0;
         for (unsigned i = 0; i < 3; i++)
-            if (argc != 2 || !strcmp(argv[1], arena_cases[i])) arena_case(arena_cases[i], text, text_len, near);
+            if (argc != 2 || !strcmp(argv[1], arena_cases[i])) { arena_case(arena_cases[i], text, text_len, near); hit++; }
+        if (!hit) { fprintf(stderr, "FAIL 未知用例 %s\n", argv[1]); failures++; }   // 用例名写错不能当通过
     }
     if (argc == 2) return finish();
     const char *apple_text = "# BUILD_ID\t00\n# PATCH_OFF\t0x10000\n";

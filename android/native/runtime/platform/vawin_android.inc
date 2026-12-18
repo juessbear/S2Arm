@@ -25,9 +25,10 @@ static uint64_t g_ca_base, g_va_cap; static int g_ca_cut;   // 命令记录区�
 static uint64_t g_mod_base, g_mod_used;   // 模块区基址（0 = 没有模块区）/ 已切；游标持 g_ca_mu
 void *s2a_mod_arena_take(uint64_t len) {   // 回 NULL：没有模块区（调用方照旧 mmap(NULL)）或切满（这一局关存档）
     if (!g_mod_base || !len) return NULL;
-    uint64_t n = (len + MOD_ALIGN - 1) & ~(MOD_ALIGN - 1); void *r = NULL;
+    // len 大于模块区按切满算（不先取整：接近 2^64 时取整回绕成 0）
+    uint64_t n = len > SNAP_MOD_ARENA ? 0 : (len + MOD_ALIGN - 1) & ~(MOD_ALIGN - 1); void *r = NULL;
     pthread_mutex_lock(&g_ca_mu);
-    if (n <= SNAP_MOD_ARENA - g_mod_used) { r = (void *)(uintptr_t)(g_mod_base + g_mod_used); g_mod_used += n; }
+    if (n && n <= SNAP_MOD_ARENA - g_mod_used) { r = (void *)(uintptr_t)(g_mod_base + g_mod_used); g_mod_used += n; }
     else {
         static int once; if (!once++) LOG("【红】模块区 %llu MB 切满：之后的模块落点不固定，这一局不能存档", (unsigned long long)(SNAP_MOD_ARENA >> 20));
         s2a_snap_disable(S2A_SNAP_OFF_ADDRESS);
