@@ -45,5 +45,23 @@ for case in CASES+['snapshot-syntax','weak-ref']:
     if case=='snapshot-syntax' and rc==0 and se:print(se)
     passed=rc==0;results.append(dict(case=case,passed=passed,returncode=rc,stdout=so,stderr=se));print(case,'PASS' if passed else 'FAIL')
     if not passed:print(se)
+# 负对照：私有段按拷贝建别名（snap_plat_alias_ro）的三种变异各编一份 snap_plat.h（-I 排在 runtime/src 前），alias 用例必须红在期望的那一句上
+MUTS=[('alias-nocopy','process_vm_readv(getpid(), &lv, 1, &rv, 1, 0)','((void)lv, (void)rv, (ssize_t)len)','别名与原页不等'),
+      ('alias-writable','if (ok && !mprotect(dst, (size_t)n, PROT_READ))','if (ok && !mprotect(dst, (size_t)n, PROT_READ | PROT_WRITE))','期望 1（只读）'),
+      ('alias-einval','if (strcmp(perm, "---p") || ino) {','if (strcmp(perm, "---p") || ino) { ok = 0; step = SNAP_ALIAS_PRIVATE; break; } if (0) {','建别名失败 步骤「私有段')]
+src=(root/'runtime/src/snap_plat.h').read_text()
+print('【负对照开始】',flush=True)
+for name,old,new,want in MUTS:
+    d=out/f'mut-{name}';d.mkdir(exist_ok=True)
+    if src.count(old)!=1:rc,so,se=-2,'',f'变异点不唯一或找不到：{old}'
+    else:
+        (d/'snap_plat.h').write_text(src.replace(old,new))
+        i=flags.index('-I');mf=flags[:i]+['-I',str(d)]+flags[i:]
+        subprocess.run(mf+['-c',str(pathlib.Path(__file__).with_name('snap_plat_test.c')),'-o',str(d/'t.o')],check=True)
+        subprocess.run(flags+[str(d/'t.o'),str(out/'lz4.o'),str(out/'far_none.o'),str(out/'snapdel.o'),'-o',str(d/'t')],check=True)
+        r=subprocess.run([str(d/'t'),'alias'],capture_output=True,text=True,timeout=10);rc,so,se=r.returncode,r.stdout,r.stderr
+    passed=rc>0 and want in se;results.append(dict(case='neg-'+name,passed=passed,returncode=rc,stdout=so,stderr=se))
+    print('neg-'+name,'PASS（变异被拒）' if passed else 'FAIL（变异没被抓到）');print(se.strip())
+print('【负对照结束】',flush=True)
 (out/'results.json').write_text(json.dumps(results,ensure_ascii=False,indent=2)+'\n')
 if not all(x['passed'] for x in results):raise SystemExit(1)

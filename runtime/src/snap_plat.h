@@ -309,7 +309,11 @@ static inline uint64_t snap_plat_fd_obj(int fd) {
 //   连续页并成一块，所以要逐段拼（苹果 vm_remap 本身就跨映射项）。
 //   mremap 旧长 0 从段的文件偏移起取长度、不查段界（主机实测：越过段尾会别名到文件里的下一页，越过文件尾读时 SIGBUS），所以每段只取段内部分。
 //   跳过、留在占位里读成零的：未映射的空隙，和「---p 且 inode 为 0」的私有匿名段（窗口的 PROT_NONE 保留占位，没有内容）。
-//   其余私有段（可读写、可能有数据；内核对私有段回 EINVAL 并在 dmesg 记一行，这里先按 maps 的 p 标志拦下）：回 NULL / EINVAL，调用方放弃这次存档，不存成零
+//   其余私有段（有数据；mremap 旧长 0 对私有段回 EINVAL，这里先按 maps 的 p 标志认出）：占位里对应那段先改读写，用 process_vm_readv 拷进来，
+//   最后随整块一起改只读。安卓窗口里 TLS/IO 区（TLR 页、TLS 块 / 线程对象）与栈区是私有匿名（svc_mem.c s2a_tlr_alloc / 主线程栈 / MapMemory 拷贝路径：
+//   安卓 GUEST_COMMIT 为空，直接 mprotect 窗口占位；栈区不迁 memfd 见 #1217 Q8），12-18 小米真机窗口起点的 TLR 页 rw-p 16 KB 建不出别名，每次存档都放弃。
+//   拷贝与别名读到的相同：私有页不受宿主写跟踪改权限（跟踪只管 memfd 背板页），游戏线程在 dump_mem 读完之前一直冻住。
+//   拷不满（段不可读等，process_vm_readv 回 EFAULT）：回 NULL，步骤记「私有段」、errno 原样，调用方放弃这次存档，不存成零
 // 最近一次建别名失败的原因（本线程；dump_mem 打红时读，定因用）：哪一步、errno、请求的 [addr, addr + n)、出事那一段的 maps 原样行（占位 / mprotect 失败时为空）
 enum { SNAP_ALIAS_OK = 0, SNAP_ALIAS_RESERVE, SNAP_ALIAS_MAPS, SNAP_ALIAS_PRIVATE, SNAP_ALIAS_MREMAP, SNAP_ALIAS_MPROTECT };
 typedef struct { int step, err; uint64_t addr, n; char line[256]; } snap_alias_fail;
@@ -336,8 +340,13 @@ static inline const uint8_t *snap_plat_alias_ro(uint64_t addr, uint64_t n) {
         if (l > at) at = l;   // 空隙：占位里读出来是零
         uint64_t e = h < end ? h : end;
         if (perm[3] != 's') {
-            if (strcmp(perm, "---p") || ino) { ok = 0; step = SNAP_ALIAS_PRIVATE; break; }   // 有数据的私有段
-            at = e; continue;   // 保留占位
+            if (strcmp(perm, "---p") || ino) {   // 有数据的私有段：拷进占位
+                uint8_t *d = dst + (at - addr); size_t len = (size_t)(e - at);
+                struct iovec lv = { d, len }, rv = { (void *)(uintptr_t)at, len };
+                ssize_t got = mprotect(d, len, PROT_READ | PROT_WRITE) ? -1 : process_vm_readv(getpid(), &lv, 1, &rv, 1, 0);
+                if (got != (ssize_t)len) { er = got < 0 ? errno : EFAULT; ok = 0; step = SNAP_ALIAS_PRIVATE; break; }
+            }
+            at = e; continue;   // 保留占位：留零
         }
         if (mremap((void *)(uintptr_t)at, 0, (size_t)(e - at), MREMAP_MAYMOVE | MREMAP_FIXED, dst + (at - addr)) == MAP_FAILED) { er = errno; ok = 0; step = SNAP_ALIAS_MREMAP; break; }
         at = e;

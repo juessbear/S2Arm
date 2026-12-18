@@ -186,19 +186,34 @@ static int t_alias(void) {
     if (snap_plat_region_next(a, &r) != 0 || r.lo != a || r.prot != 0) FAIL("alias：建别名后原段 lo=%#llx prot=%u，期望 lo=%#llx prot=0", (unsigned long long)r.lo, r.prot, (unsigned long long)a);
     snap_plat_alias_free(v, U);
     if (snap_plat_region_next(a, &r) != 0 || r.lo != a || r.prot != 0) FAIL("alias：释放别名后原段 lo=%#llx prot=%u，期望 lo=%#llx prot=0", (unsigned long long)r.lo, r.prot, (unsigned long long)a);
-    if (snap_plat_alias_ro((uint64_t)(uintptr_t)q, U)) FAIL("alias：私有匿名映射建出了别名，期望 NULL");
-    // 失败原因（dump_mem 打红定因用）：步骤 = 私有段、errno EINVAL、请求区间原样、maps 行是出事那段（起址 = q、权限 rw-p）
-    { char head[32]; snprintf(head, sizeof head, "%llx-", (unsigned long long)(uintptr_t)q);
-      if (snap_alias_why.step != SNAP_ALIAS_PRIVATE || snap_alias_why.err != EINVAL || snap_alias_why.addr != (uint64_t)(uintptr_t)q || snap_alias_why.n != U
-          || strncmp(snap_alias_why.line, head, strlen(head)) || !strstr(snap_alias_why.line, " rw-p "))
-          FAIL("alias：失败原因 期望 步骤「%s」errno %d 区间 %#llx+%llu 段行以 %s 起、含 rw-p → 实 步骤「%s」errno %d 区间 %#llx+%llu 段行「%s」",
-               snap_plat_alias_step(SNAP_ALIAS_PRIVATE), EINVAL, (unsigned long long)(uintptr_t)q, (unsigned long long)U, head,
-               snap_plat_alias_step(snap_alias_why.step), snap_alias_why.err, (unsigned long long)snap_alias_why.addr, (unsigned long long)snap_alias_why.n, snap_alias_why.line); }
+    // 有数据的私有段（安卓窗口里的 TLR / TLS 块 / 栈：12-18 小米真机窗口起点 rw-p 16 KB 建不出别名、整次存档放弃）：
+    //   可读写（rw-p）与只读（r--p，游戏 SetMemoryPermission 收成只读的栈页）都要建得出，逐字节等于原页，别名只读，原段权限不变
+    for (int k = 0; k < 2; k++) {
+        const int sp = k ? PROT_READ : PROT_READ | PROT_WRITE; const char *nm = k ? "r--p" : "rw-p";
+        uint8_t *s = k ? anon16(1, PROT_READ | PROT_WRITE) : q; if (!s) FAIL("alias：mmap 失败 errno=%d", errno);
+        for (size_t i = 0; i < U; i++) s[i] = (uint8_t)(i * 7 + 3 + k);
+        if (k) mprotect(s, U, sp);
+        uint64_t sa = (uint64_t)(uintptr_t)s;
+        const uint8_t *w = snap_plat_alias_ro(sa, U);
+        if (!w) FAIL("alias：私有 %s 段建别名失败 步骤「%s」errno %d，期望建得出", nm, snap_plat_alias_step(snap_alias_why.step), snap_alias_why.err);
+        if (memcmp(w, s, U)) FAIL("alias：私有 %s 段别名与原页不等", nm);
+        if (snap_plat_region_next((uint64_t)(uintptr_t)w, &r) != 0 || r.lo != (uint64_t)(uintptr_t)w || r.prot != 1) FAIL("alias：私有 %s 段的别名 prot=%u，期望 1（只读）", nm, r.prot);
+        if (snap_plat_region_next(sa, &r) != 0 || r.lo != sa || r.prot != (uint32_t)(k ? 1 : 3)) FAIL("alias：私有 %s 段建别名后原段 prot=%u，期望 %d", nm, r.prot, k ? 1 : 3);
+        snap_plat_alias_free(w, U);
+        if (snap_plat_region_next(sa, &r) != 0 || r.lo != sa || r.prot != (uint32_t)(k ? 1 : 3)) FAIL("alias：私有 %s 段释放别名后原段 prot=%u", nm, r.prot);
+    }
+    // 失败原因（dump_mem 打红定因用）：占位 mmap 失败（请求大到地址空间放不下 → ENOMEM）时步骤 = 占位、errno 原样、请求区间原样、段行为空
+    { const uint64_t big = 1ull << 62; errno = 0;
+      if (snap_plat_alias_ro(a, big)) FAIL("alias：请求 2^62 字节建出了别名，期望 NULL");
+      if (snap_alias_why.step != SNAP_ALIAS_RESERVE || snap_alias_why.err != ENOMEM || errno != ENOMEM || snap_alias_why.addr != a || snap_alias_why.n != big || snap_alias_why.line[0])
+          FAIL("alias：失败原因 期望 步骤「%s」errno %d 区间 %#llx+%#llx 段行空 → 实 步骤「%s」errno %d / %d 区间 %#llx+%#llx 段行「%s」",
+               snap_plat_alias_step(SNAP_ALIAS_RESERVE), ENOMEM, (unsigned long long)a, (unsigned long long)big,
+               snap_plat_alias_step(snap_alias_why.step), snap_alias_why.err, errno, (unsigned long long)snap_alias_why.addr, (unsigned long long)snap_alias_why.n, snap_alias_why.line); }
     return 0;
 }
 
 // 同一 memfd 的共享映射被 mprotect 切成相邻三段（RW / R / 无权限）：跨段别名要建得出、每段读到原字节、原段权限不变。
-//   mremap 旧长 0 按段的文件偏移取长度、不看段界：跨到匿名段 / 越过映射尾（文件尾之后未映射）/ 未映射地址必须回 NULL，不能别名成文件里的别的页
+//   mremap 旧长 0 按段的文件偏移取长度、不看段界：跨到私有匿名段要按拷贝读到匿名段自己的字节、未映射的空隙读成零，不能别名成文件里的别的页
 static int t_alias_span(void) {
     int fd = memfd_create("snap-alias-span", 0); snap_region r;
     if (fd < 0 || ftruncate(fd, 3 * U)) FAIL("alias-span：memfd 失败 errno=%d", errno);
@@ -214,10 +229,29 @@ static int t_alias_span(void) {
         if (snap_plat_region_next((uint64_t)(uintptr_t)(p + i * U), &r) != 0 || r.lo != (uint64_t)(uintptr_t)(p + i * U) || r.prot != want[i]) FAIL("alias-span：建别名后第 %d 段 lo=%#llx prot=%u，期望 prot=%u", i, (unsigned long long)r.lo, r.prot, want[i]);
     }
     snap_plat_alias_free(v, 3 * U);
-    mmap(p + 2 * U, U, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-    errno = 0;
-    if (snap_plat_alias_ro((uint64_t)(uintptr_t)p, 3 * U) || errno != EINVAL) FAIL("alias-span：跨到匿名段的 [p, p+3U) 期望 NULL / EINVAL，实 errno=%d", errno);
+    // 第三段换成有数据的私有匿名：跨进去的部分按拷贝取，读到的必须是匿名段自己的 0x44，不能是 memfd 第三页的旧字节 0x33
+    mmap(p + 2 * U, U, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0); memset(p + 2 * U, 0x44, U);
+    v = snap_plat_alias_ro((uint64_t)(uintptr_t)p, 3 * U);
+    if (!v) FAIL("alias-span：跨到私有匿名段的 [p, p+3U) 建别名失败 步骤「%s」errno %d", snap_plat_alias_step(snap_alias_why.step), snap_alias_why.err);
+    for (int i = 0; i < 3; i++) { const uint8_t e = i == 2 ? 0x44 : (uint8_t)(0x11 * (i + 1));
+        for (size_t j = 0; j < U; j++) if (v[i * U + j] != e) FAIL("alias-span：跨到私有段 第 %d 段 +%zu = %#x，期望 %#x", i, j, v[i * U + j], e); }
+    snap_plat_alias_free(v, 3 * U);
     munmap(p, 3 * U);
+    // 混合块「共享 | 私有 | 占位」（安卓窗口：memfd 堆 / 别名区、私有的 TLR / 栈、PROT_NONE 保留占位）：一次建别名，三段依次读到 0x11 / 0x55 / 0，
+    //   整块只读，原段权限依次 RW / RW / 无不变
+    { int mf = memfd_create("snap-alias-mix", 0); uint8_t *m = anon16(3, PROT_NONE);
+      if (mf < 0 || ftruncate(mf, U) || !m || mmap(m, U, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, mf, 0) == MAP_FAILED
+          || mmap(m + U, U, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) FAIL("alias-span：混合块造映射失败 errno=%d", errno);
+      memset(m, 0x11, U); memset(m + U, 0x55, U);
+      const uint8_t *w = snap_plat_alias_ro((uint64_t)(uintptr_t)m, 3 * U);
+      if (!w) FAIL("alias-span：混合块（共享 | 私有 | 占位）建别名失败 步骤「%s」errno %d", snap_plat_alias_step(snap_alias_why.step), snap_alias_why.err);
+      static const uint8_t ev[3] = {0x11, 0x55, 0}; static const uint32_t mp[3] = {3, 3, 0};
+      for (int i = 0; i < 3; i++) {
+          for (size_t j = 0; j < U; j++) if (w[i * U + j] != ev[i]) FAIL("alias-span：混合块第 %d 段 +%zu = %#x，期望 %#x", i, j, w[i * U + j], ev[i]);
+          if (snap_plat_region_next((uint64_t)(uintptr_t)(w + i * U), &r) != 0 || r.prot != 1) FAIL("alias-span：混合块别名第 %d 段 prot=%u，期望 1（只读）", i, r.prot);
+          if (snap_plat_region_next((uint64_t)(uintptr_t)(m + i * U), &r) != 0 || r.lo != (uint64_t)(uintptr_t)(m + i * U) || r.prot != mp[i]) FAIL("alias-span：混合块原第 %d 段 prot=%u，期望 %u", i, r.prot, mp[i]);
+      }
+      snap_plat_alias_free(w, 3 * U); munmap(m, 3 * U); close(mf); }
     // 未映射的空隙留在占位里读成零（窗口里没分配的地方没有内容），不再回 NULL
     v = snap_plat_alias_ro((uint64_t)(uintptr_t)p, U);
     if (!v) FAIL("alias-span：未映射的空隙期望建出全零别名，实 NULL errno=%d", errno);
@@ -297,7 +331,7 @@ static int t_region_16k_tinycode(void) {
 }
 
 // 32 KB 占位（PROT_NONE 私有匿名）里前 16 KB 换成 memfd 共享映射：别名前半是 0xAB、后半（保留占位）是零；
-//   后半换成可读写私有匿名（可能有数据）则必须回 NULL / EINVAL，不能悄悄存成零
+//   后半换成有数据的私有匿名（可读写 / 只读）则按拷贝读到原字节，不能悄悄存成零
 static uint8_t *reserve_with_shared_head(int *fdout) {
     int fd = memfd_create("snap-reserve", 0);
     if (fd < 0 || ftruncate(fd, U)) return NULL;
@@ -321,12 +355,14 @@ static int t_alias_private_data(void) {
     if (!p) FAIL("alias-private-data：造映射失败 errno=%d", errno);
     if (mmap(p + U, U, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) FAIL("alias-private-data：mmap 失败 errno=%d", errno);
     memset(p + U, 0xCD, U);
-    errno = 0;
-    const uint8_t *v = snap_plat_alias_ro((uint64_t)(uintptr_t)p, 2 * U);
-    if (v || errno != EINVAL) FAIL("alias-private-data：后半是有数据的私有段，期望 NULL / EINVAL，实 %p errno=%d", (const void *)v, errno);
-    // 负对照：私有段若是只读（有内容的 r--p）同样不能当保留占位
-    mprotect(p + U, U, PROT_READ); errno = 0;
-    if (snap_plat_alias_ro((uint64_t)(uintptr_t)p, 2 * U) || errno != EINVAL) FAIL("alias-private-data：只读私有段期望 NULL / EINVAL");
+    // 有数据的私有段不能当保留占位读成零：按拷贝取，后半读到 0xcd；只读（r--p）同样
+    for (int k = 0; k < 2; k++) {
+        if (k) mprotect(p + U, U, PROT_READ);
+        const uint8_t *v = snap_plat_alias_ro((uint64_t)(uintptr_t)p, 2 * U);
+        if (!v) FAIL("alias-private-data：%s 私有段建别名失败 errno=%d", k ? "只读" : "可读写", errno);
+        for (size_t i = 0; i < 2 * U; i++) if (v[i] != (i < U ? 0xAB : 0xCD)) FAIL("alias-private-data：%s 私有段 +%zu = %#x，期望 %#x", k ? "只读" : "可读写", i, v[i], i < U ? 0xAB : 0xCD);
+        snap_plat_alias_free(v, 2 * U);
+    }
     return 0;
 }
 
