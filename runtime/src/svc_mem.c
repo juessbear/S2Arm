@@ -3021,6 +3021,15 @@ static int snap_rw(uint64_t lo, uint64_t hi) {
 #ifdef S2A_UNIT_TEST
 int s2a_test_snap_rw(uint64_t lo, uint64_t hi) { return snap_rw(lo, hi); }
 #endif
+// 堆 / 物理映射页的放开（调用方持 g_mu）。安卓：与运行时同口径盖 memfd 背板（MAP_SHARED，pgoff = VA），
+//   NVN 别名（plat_vm_alias + 背板引用）才认得到源；snap_rw 放开的是私有匿名页，别名查不到源。
+//   不调 backing_prepare_locked：恢复局里游戏线程还没起，这些偏移上的 memfd 从没写过（全零），没有旧内容要清；页内容随后由 snapshot.c 写回。
+//   栈 / TLR / 确定性 arena 运行时也是私有段 + mprotect，仍走 snap_rw。其它平台：snap_rw。
+#ifdef __ANDROID__
+static int snap_commit(uint64_t lo, uint64_t n) { replace_pages_locked(lo, n, 1); return 0; }
+#else
+#define snap_commit(lo, n) snap_rw(lo, lo + n)
+#endif
 int s2a_snap_svcmem_load(FILE *f) {
     uint32_t mg = 0; uint64_t heap, hc, phys, mstack, nz = 0, tf, tn, uec, dat;
     if (snap_r(f, &mg, 4) || mg != SNAP_SVCMEM_MAGIC) { LOG("【红】即时存档恢复：内存账文件头不对（旧的整块格式本版不读）"); return -1; }
@@ -3041,9 +3050,12 @@ int s2a_snap_svcmem_load(FILE *f) {
     GMU_LOCK();
     int e = 0;
     g_heap = (uint8_t *)(uintptr_t)heap; g_heap_cur = hc; g_phys = phys; g_mstack = mstack; g_pool_grown = 0; if (mem_used() > APP_POOL) g_pool_grown = mem_used();   // 快照时扩过的池：恢复后照已用量接上
-    if (hc) e |= snap_rw(heap, heap + hc);
+    if (hc) e |= snap_commit(heap, hc);
     // 映射表、跨度、权限 / 属性账、物理映射掩码：整表换成快照的
     g_nmap = 0; g_nspan = 0; free(g_perm); g_perm = NULL; g_nperm = 0; free(g_attr); g_attr = NULL; g_nattr = 0; int cperm = 0, cattr = 0, far_pages = 0;
+#ifdef __ANDROID__
+    uint64_t nphys = 0;
+#endif
     for (;;) {
         int t = sfr_rec(&r); if (t == 0) break; if (t < 0) { e = -1; break; }
         switch ((int)sfr_u64(&r, 50, 0)) {
@@ -3058,12 +3070,20 @@ int s2a_snap_svcmem_load(FILE *f) {
             *amask_at(L.alias_base + ix * HPG) = v;
             uint64_t a = L.alias_base + ix * HPG, wb, ws; s2a_window_get(&wb, &ws);
             if (a + HPG > wb + ws) { far_pages++; break; }
-            e |= snap_rw(a, a + HPG); break; }
+#ifdef __ANDROID__
+            for (int b = 0; b < (int)(HPG >> 12); b++) if (v >> b & 1) { e |= snap_commit(a + (uint64_t)b * 0x1000, 0x1000); nphys++; }   // 按 4 KB 子页：没映射的子页保持不可访问
+#else
+            e |= snap_rw(a, a + HPG);
+#endif
+            break; }
         default: break;   // 新版加的种类：本版不认，跳过
         }
         if (e) break;
     }
     sfr_done(&r);
+#ifdef __ANDROID__
+    LOG("即时存档恢复：堆 %llu MB、物理映射 %llu 页按背板放开", (unsigned long long)(hc >> 20), (unsigned long long)nphys);
+#endif
     if (far_pages) LOG("即时存档恢复：物理映射有 %d 页在远端（窗口外），由远端按游戏地址恢复（far.bin）", far_pages);
     // 映射表里各段的宿主侧做出来（共享内存除外，等服务重放）
     int nalias = 0, ncopy = 0, nshared = 0;

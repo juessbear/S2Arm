@@ -19,7 +19,9 @@ int s2a_tmem_get(uint32_t h, uint64_t *a, uint64_t *n, uint32_t *p) { if (h != 7
 uint64_t guest_tick(void) { return 0; }
 #endif
 module_t *module_of(const void *p) { (void)p; return NULL; }
-void s2a_window_get(uint64_t *b, uint64_t *s) { *b = *s = 0; } void s2a_window_trim(uint64_t s) { (void)s; }
+// 宿主窗口：缺省 0（无窗口，物理映射页按「远端」处理）；需要窗口内物理页的用例（vm_test.c snap-load-backing）先设这两个变量
+uint64_t g_endpoint_win_base, g_endpoint_win_size;
+void s2a_window_get(uint64_t *b, uint64_t *s) { *b = g_endpoint_win_base; *s = g_endpoint_win_size; } void s2a_window_trim(uint64_t s) { (void)s; }
 
 // 137fa新增NPDM诊断；该夹具使用显式测试布局，不调用s2a_mem_init。
 int s2a_svc_check_perm(const uint64_t p[3], char *out, size_t cap) { (void)p; (void)out; (void)cap; assert(!"unexpected NPDM parser in VM fixture"); return -1; }

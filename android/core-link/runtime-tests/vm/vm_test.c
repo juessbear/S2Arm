@@ -271,10 +271,11 @@ static int compare_u64(const void *left, const void *right) {
     return a<b ? -1 : a>b;
 }
 // ---------- P2 用例共用的窗口：别名区 + 堆区 + 映射区互不重叠 ----------
+static void *arena_fixed_window;   // 非 NULL：不再保留，用这块（snap-load-backing 的两个子进程要同一地址布局）
 static void arena_prepare(uint64_t alias_size, uint64_t heap_size, uint64_t map_size) {
     uint64_t total=alias_size+heap_size+map_size;
-    void *window=NULL;
-    assert(!plat_vm_reserve(total,2u<<20,1ull<<39,&window));
+    void *window=arena_fixed_window;
+    if (!window) assert(!plat_vm_reserve(total,2u<<20,1ull<<39,&window));
     arena_alias=window; arena_heap=(uint8_t *)window+alias_size; arena_map=(uint8_t *)window+alias_size+heap_size;
     s2a_mem_test_setup((uintptr_t)arena_alias,alias_size,(uintptr_t)window,total,arena_heap,0);
     s2a_mem_test_sysres(0x4000,heap_size);
@@ -1050,6 +1051,69 @@ static int disk_case(const char *mode) {
     assert(!munmap(a, 2*pg));
     return 0;
 }
+// ---------- 即时存档恢复（安卓）：堆与物理映射页必须按 memfd 背板放开 ----------
+// 原先恢复端用 snap_rw 把这些页放成私有匿名页：NVN 别名（plat_vm_alias + 背板引用）认不到源。
+// 两个子进程：1 号按运行时路径建堆 / 物理子页并存内存账；2 号同布局从空开局读回，查 /proc/self/maps。
+int s2a_snap_svcmem_save(FILE *f);
+int s2a_snap_svcmem_load(FILE *f);
+void s2a_mem_test_tlr(uint64_t base, uint64_t next);
+static int maps_line(void *address, char *out, size_t cap) {
+    FILE *f=fopen("/proc/self/maps","r"); assert(f); char line[512]; unsigned long lo,hi;
+    while (fgets(line,sizeof line,f)) if (sscanf(line,"%lx-%lx",&lo,&hi)==2 && lo<=(uintptr_t)address && (uintptr_t)address<hi) { fclose(f); snprintf(out,cap,"%s",line); return 1; }
+    fclose(f); out[0]=0; return 0;
+}
+static int snap_backing_fixture(void *window,uint64_t total) {
+    arena_fixed_window=window; arena_prepare(2u<<20,2u<<20,0x40000);
+    s2a_mem_test_tlr((uintptr_t)arena_map,(uintptr_t)arena_map+0x200);   // TLR 起点在窗口内，已用 0x200
+    g_endpoint_win_base=(uintptr_t)window; g_endpoint_win_size=total;
+    return 0;
+}
+static int snap_backing_save(void *window,uint64_t total,const char *path) {
+    snap_backing_fixture(window,total);
+    assert(!call(0x01,0,2u<<20,0,0,0));
+    memset(arena_heap,0x5a,0x1000);
+    uint8_t *phys=arena_alias+0x10000;   // 16 KB 宿主页：只映射第 0、2 个 4 KB 子页
+    assert(!call(0x2C,(uintptr_t)phys,0x1000,0,0,0)); assert(!call(0x2C,(uintptr_t)phys+0x2000,0x1000,0,0,0));
+    phys[0]=0x6b; phys[0x2000]=0x6b;
+    FILE *f=fopen(path,"wb"); assert(f); assert(!s2a_snap_svcmem_save(f)); assert(!fclose(f));
+    return 0;
+}
+static int snap_backing_load(void *window,uint64_t total,const char *path) {
+    snap_backing_fixture(window,total);
+    FILE *f=fopen(path,"rb"); assert(f);
+    int rc=s2a_snap_svcmem_load(f); fclose(f);
+    if (rc) FAIL_CASE("s2a_snap_svcmem_load rc=%d",rc);
+    char line[512]; uint8_t *phys=arena_alias+0x10000;
+    if (!maps_line(arena_heap,line,sizeof line) || !strstr(line," rw-s ") || !strstr(line,"memfd:")) FAIL_CASE("堆首页不是 rw-s memfd：%s",line);
+    for (int i=0;i<4;i+=2) {
+        if (!maps_line(phys+i*0x1000,line,sizeof line) || !strstr(line," rw-s ") || !strstr(line,"memfd:")) FAIL_CASE("物理子页 %d 不是 rw-s memfd：%s",i,line);
+    }
+    for (int i=1;i<4;i+=2) if (maps_perm(phys+i*0x1000)!=0) FAIL_CASE("未映射的物理子页 %d 被放开了 perm=%d",i,maps_perm(phys+i*0x1000));
+    if (s2a_mem_backing_alias_ref((uintptr_t)arena_heap,0x1000)!=1) FAIL_CASE("堆首页背板别名引用取不到（私有匿名页没有背板）");
+    uint8_t *dst=arena_map+0x20000;   // 夹具自己保留的一页
+    assert(!plat_vm_alias(dst,arena_heap,0x1000,PROT_READ|PROT_WRITE));
+    dst[9]=0x77;
+    if (arena_heap[9]!=0x77) FAIL_CASE("写别名后原页读不到：%02x",arena_heap[9]);
+    s2a_mem_backing_alias_unref((uintptr_t)arena_heap,0x1000);
+    if (!maps_line(arena_map,line,sizeof line) || !strstr(line," rw-p ")) FAIL_CASE("TLR 段应仍是 rw-p：%s",line);
+    printf("PASS snap-load-backing: 堆与物理子页 0/2 为 rw-s memfd，子页 1/3 未放开，NVN 别名认到源，TLR 仍 rw-p\n");
+    return 0;
+}
+static int case_snap_load_backing(void) {
+    const uint64_t total=(2u<<20)+(2u<<20)+0x40000;
+    void *window=NULL; assert(!plat_vm_reserve(total,2u<<20,1ull<<39,&window));
+    char path[]="/tmp/s2a-snap-load-backing-XXXXXX"; int fd=mkstemp(path); assert(fd>=0); close(fd);
+    int result=1;
+    for (int step=0;step<2;step++) {
+        fflush(NULL); pid_t child=fork(); assert(child>=0);
+        if (!child) _exit(step ? snap_backing_load(window,total,path) : snap_backing_save(window,total,path));
+        int status; assert(waitpid(child,&status,0)==child);
+        if (!WIFEXITED(status) || WEXITSTATUS(status)) { fprintf(stderr,"FAIL snap-load-backing: 子进程 %d 状态 %d\n",step+1,status); goto done; }
+    }
+    result=0;
+done:
+    unlink(path); return result;
+}
 int s2a_snap_svcmem_shared(void);
 int main(int argc,char **argv) {
     assert(argc==2); const char *mode=argv[1];
@@ -1087,6 +1151,7 @@ int main(int argc,char **argv) {
     if (!strcmp(mode,"punch-stats")) return case_punch_stats();
     if (!strcmp(mode,"vma-far")) return case_vma_far();
     if (!strcmp(mode,"nvn-alias-16k")) return case_nvn_alias_16k();
+    if (!strcmp(mode,"snap-load-backing")) return case_snap_load_backing();
     if (!strcmp(mode,"private-stack-mirror")) {
         void *window=NULL; assert(!plat_vm_reserve(0x100000,0x4000,1ull<<39,&window));
         target=(uint8_t *)window+0x4000; source=(uint8_t *)window+0x80000;
