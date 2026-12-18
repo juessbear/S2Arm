@@ -33,6 +33,12 @@ int s2a_key_page_writable(module_t *m) {
 #define PAGE16 0x4000ull
 #define UP16(x) (((x) + PAGE16 - 1) & ~(PAGE16 - 1))
 
+// 模块区（android/native/runtime/platform/vawin_android.inc）：开快照的局 / 恢复局里模块映像的固定落点。只链本文件的单测没有它，所以弱
+// 弱链接[androiddraw]：s2a_mod_arena_take
+__attribute__((weak)) void *s2a_mod_arena_take(uint64_t len);
+// 弱链接[androiddraw]：s2a_mod_arena_has
+__attribute__((weak)) int s2a_mod_arena_has(const void *p, uint64_t n);
+
 static const char *const key_name[S2A_KEY_N] = {"K18", "KTLS", "KTLR", "KGATE"};
 
 static int fail(char *err, size_t n, int error, const char *fmt, ...) {
@@ -277,8 +283,10 @@ int s2a_module_map_mem(const char *what, const char *fixups, size_t fixups_len, 
     // backing is remapped shared, excluding the text, key and patch pages.
     // Replacing mappings is safe here: this range was just reserved by us and
     // no bytes, pointers or executable pages have been published yet.
-    uint8_t *a = mmap(NULL, pre + lb + span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (a == MAP_FAILED) { e = errno; return fail(err, n, e, "mmap %#llx bytes", (unsigned long long)(pre + lb + span)); }
+    // 模块区给了落点（开快照的局 / 恢复局）就盖在那段保留上；没给（开关关、没有模块区、切满）照旧 mmap(NULL)
+    void *at = s2a_mod_arena_take ? s2a_mod_arena_take(pre + lb + span) : NULL;
+    uint8_t *a = mmap(at, pre + lb + span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (at ? MAP_FIXED : 0), -1, 0);
+    if (a == MAP_FAILED || (at && a != at)) { e = a == MAP_FAILED ? errno : EEXIST; return fail(err, n, e, "mmap %#llx bytes", (unsigned long long)(pre + lb + span)); }
     m->map = a; m->map_size = pre + lb + span; m->base = a + pre + lb;   // 映射从 base − 偏置起：base + DATA_OFF 落在宿主页边界
     uint64_t parts[4];
     writable_parts(l, size, parts);
@@ -395,7 +403,10 @@ void s2a_module_unmap(struct s2a_module *m) {
     if (m->platform_owner) { dlclose(m->platform_owner); m->platform_owner = NULL; }
     else if (m->map) munmap(m->map, m->map_size);
 #else
-    if (m->map) munmap(m->map, m->map_size);
+    // 模块区里的映像盖回不可访问保留（同一段之后不再切，不留洞让别的映射落进来）
+    if (m->map && s2a_mod_arena_has && s2a_mod_arena_has(m->map, m->map_size))
+        mmap(m->map, m->map_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    else if (m->map) munmap(m->map, m->map_size);
 #endif
     m->map = m->base = NULL; m->map_size = m->patch_size = 0;
 }

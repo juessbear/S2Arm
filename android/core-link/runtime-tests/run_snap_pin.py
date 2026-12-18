@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""即时存档地址固定：memory.c 里只占地址的两个原语（reserve_at / reserve_ladder）、命令记录区切块，以及安卓窗口构造期按开关 / 快照清单定落点（vawin_android.inc）。Linux 直接跑。"""
+"""即时存档地址固定：memory.c 里只占地址的两个原语（reserve_at / reserve_ladder）、命令记录区切块，安卓窗口构造期按开关 / 快照清单定落点（vawin_android.inc），以及模块映射落进模块区（module.c）。Linux 直接跑。"""
 import argparse, json, os, pathlib, re, subprocess
 p = argparse.ArgumentParser(); p.add_argument('--out', type=pathlib.Path, required=True); p.add_argument('--cc', default='cc'); a = p.parse_args()
 root = pathlib.Path(__file__).resolve().parents[3]; out = a.out.resolve(); out.mkdir(parents=True, exist_ok=True)
@@ -62,8 +62,8 @@ WIN = 72 << 30; GIB = 1 << 30
 restore = {'S2A_SNAP_RESTORE': 'x', 'S2A_TEST_MAN_WIN': '0x2000000000+0x1000000000', 'S2A_TEST_MAN_CA': f'{0x2000000000 + WIN}\t{2 * GIB}'}
 win = build_win('snap-pin-win')
 def win_case(label, case, env, need=None):
-    r = run_env(win, case, env)
-    ok = r.returncode == 0 and (need is None or need in r.stderr) and (need is not None or '即时存档' not in r.stderr)
+    r = run_env(win, case, env); needs = [need] if isinstance(need, str) else need or []
+    ok = r.returncode == 0 and all(n in r.stderr for n in needs) and (need is not None or '即时存档' not in r.stderr)
     record(label, r, ok)
     return r
 win_case('off', 'off', {})
@@ -71,14 +71,20 @@ for v in ['true', 'on', '01', '0']: win_case(f'prop-not-1/{v}', 'off', {'S2A_TES
 win_case('pin', 'pin', {'S2A_TEST_SNAP_PROP': '1'}, '确定基址第 1 档')
 win_case('pin-busy', 'pin-busy', {'S2A_TEST_SNAP_PROP': '1', 'S2A_TEST_BUSY': '0x1000000000'}, '第 2 档')
 win_case('trim-keeps-arena', 'trim-keeps-arena', {'S2A_TEST_SNAP_PROP': '1'}, '确定基址第 1 档')
-win_case('restore', 'restore', restore, '窗口按快照原址占')
+win_case('restore', 'restore', restore, ['窗口按快照原址占', '模块区按快照占在'])
 win_case('restore-busy', 'restore-busy', {**restore, 'S2A_TEST_BUSY': '0x2400000000'}, '窗口占不到快照时的地址')
 win_case('restore-ca-busy', 'restore-ca-busy', {**restore, 'S2A_TEST_BUSY': f'{0x2000000000 + WIN + (1 << 20):#x}'}, '命令记录区占不到快照时的地址')
 win_case('restore-noman', 'restore-noman', {'S2A_SNAP_RESTORE': 'x'}, '快照清单里读不出窗口')
-# pin-twice：起两次 pin，窗口基址与区基址都必须一样（跨进程确定）。
+# 模块区（快照块里虚拟池区之后 4 GiB）：恢复局按清单「命令记录区」at + len 占；被占时打红、不盖占位页
+win_case('restore-mod-busy', 'restore-mod-busy', {**restore, 'S2A_TEST_BUSY': f'{0x2000000000 + WIN + 2 * GIB + (1 << 20):#x}'}, '【红】即时存档恢复：模块区')
+win_case('mod-arena-full', 'mod-arena-full', {'S2A_TEST_SNAP_PROP': '1'}, '切满')
+# mod-arena-none：占位页放在 150 / 300 / 400 GiB，档位 64 GiB × i（i = 1..5）起的 141 GiB 块都压到占位页，39 位里也没有 141 GiB 的空当；
+#   72 GiB 窗口仍能放进 [64, 150) GiB（plat_vm_reserve 第 1 档）
+win_case('mod-arena-none', 'mod-arena-none', {'S2A_TEST_SNAP_PROP': '1', 'S2A_TEST_BUSY': '0x2580000000,0x4b00000000,0x6400000000'}, '【红】即时存档地址')
+# pin-twice：起两次 pin，窗口基址、区基址、模块区基址都必须一样（跨进程确定）。
 lays = []
 for _ in range(2):
-    r = run_env(win, 'pin', {'S2A_TEST_SNAP_PROP': '1'}); m = re.search(r'win=(0x[0-9a-f]+) ca=(0x[0-9a-f]+)', r.stdout)
+    r = run_env(win, 'pin', {'S2A_TEST_SNAP_PROP': '1'}); m = re.search(r'win=(0x[0-9a-f]+) ca=(0x[0-9a-f]+) mod=(0x[0-9a-f]+)', r.stdout)
     lays.append(m.groups() if m and r.returncode == 0 else None)
 record('pin-twice', r, lays[0] is not None and lays[0] == lays[1])
 # ohos-syntax：鸿蒙也编 vawin_android.inc（runtime/src/vawin.c），没有系统属性接口；不加 S2A_UNIT_TEST 必须编过。
@@ -86,6 +92,16 @@ ohos = out / 'ohos_vawin.c'
 ohos.write_text(f'#include "{root / "android/native/runtime/platform/vawin_android.inc"}"\n')
 r = subprocess.run(flags + ['-D__OHOS__', '-fsyntax-only', str(ohos)], capture_output=True, text=True)
 record('ohos-syntax', r, r.returncode == 0)
+
+# 模块映射落进模块区（android/native/module.c；模块区替身在 module_test.c）：每项单独起进程跑。
+module_c = root / 'android/native/module.c'; module_test = root / 'android/tests/module_test.c'
+def build_mod(name, src=module_c):
+    exe = out / name
+    subprocess.run(flags + [str(module_test), str(src), '-o', str(exe)], check=True)
+    return exe
+mod_exe = build_mod('module-test')
+for case in ['arena-map', 'arena-unmap', 'arena-none']:
+    r = run(mod_exe, case); record(f'module/{case}', r, r.returncode == 0)
 
 # 负对照：生产 mmap 标志里 NOREPLACE 换成 MAP_FIXED（会覆盖已有映射），at-busy 必须失败。
 old = 'MAP_NORESERVE | MAP_FIXED_NOREPLACE'
@@ -101,7 +117,7 @@ finally:
     print('【负对照结束】', flush=True)
 # 负对照 2：vawin_android.inc 里的原址占 s2a_android_reserve_at( 换成 MAP_FIXED 覆盖（测试文件里的 mutant_fixed_at），restore-busy 必须失败（占位页被盖掉）。
 inc = (root / 'android/native/runtime/platform/vawin_android.inc').read_text()
-if inc.count('s2a_android_reserve_at(') != 2: raise SystemExit(f"FAIL: vawin_android.inc 里 s2a_android_reserve_at( 出现 {inc.count('s2a_android_reserve_at(')} 次（应为窗口、命令记录区各 1 次），负对照无法构造")
+if inc.count('s2a_android_reserve_at(') != 3: raise SystemExit(f"FAIL: vawin_android.inc 里 s2a_android_reserve_at( 出现 {inc.count('s2a_android_reserve_at(')} 次（应为窗口、命令记录区、模块区各 1 次），负对照无法构造")
 minc = out / 'vawin_android_fixed_overwrite.inc'
 minc.write_text(inc.replace('s2a_android_reserve_at(', 'mutant_fixed_at('))
 print('【负对照开始】', flush=True)
@@ -110,10 +126,24 @@ try:
     r2 = run_env(bad_win, 'restore-busy', {**restore, 'S2A_TEST_BUSY': '0x2400000000'})
 finally:
     print('【负对照结束】', flush=True)
+# 负对照 3：module.c 去掉向模块区要落点的调用（退回 mmap(NULL)），arena-map 必须失败。
+take = 's2a_mod_arena_take ? s2a_mod_arena_take(pre + lb + span) : NULL'
+msrc = module_c.read_text()
+if msrc.count(take) != 1: raise SystemExit(f'FAIL: module.c 里 {take!r} 出现 {msrc.count(take)} 次，负对照无法构造')
+mmut = out / 'module-no-arena.c'
+mmut.write_text(msrc.replace(take, 'NULL'))
+print('【负对照开始】', flush=True)
+try:
+    bad_mod = build_mod('module-test-mutant', mmut)
+    r3 = run(bad_mod, 'arena-map')
+finally:
+    print('【负对照结束】', flush=True)
 (out / 'results.json').write_text(json.dumps(results, ensure_ascii=False, indent=2) + '\n')
 # 变异体只有「正常失败」才算被拒：退出码 1 且 stderr 有 CHECK 打的 FAIL；崩溃 / 超时 / 其他退出码都是红。
 if r.returncode != 1 or 'FAIL' not in r.stderr: raise SystemExit(f'FAIL: MAP_FIXED 变异体没有按预期失败（退出码 {r.returncode}，stderr: {r.stderr!r}）')
 print(f'负对照·预期：negative control: PASS (MAP_FIXED mutant rejected, exit {r.returncode})')
 if r2.returncode != 1 or 'FAIL' not in r2.stderr: raise SystemExit(f'FAIL: 窗口原址占 MAP_FIXED 变异体没有按预期失败（退出码 {r2.returncode}，stderr: {r2.stderr!r}）')
 print(f'负对照·预期：negative control: PASS (vawin MAP_FIXED mutant rejected, exit {r2.returncode})')
+if r3.returncode != 1 or 'arena-map' not in r3.stderr: raise SystemExit(f'FAIL: module.c 去掉模块区落点的变异体 arena-map 没有按预期失败（退出码 {r3.returncode}，stderr: {r3.stderr!r}）')
+print(f'负对照·预期：negative control: PASS (module.c no-arena mutant rejected by arena-map, exit {r3.returncode})')
 if not all(x['passed'] for x in results): raise SystemExit(1)

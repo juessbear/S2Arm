@@ -35,18 +35,21 @@ int plat_vm_reserve(size_t size, size_t alignment, uint64_t limit, void **out) {
     return e;
 }
 
-// S2A_TEST_BUSY=<十六进制地址>：早于窗口构造（101）在那里放一页可写映射、写满 0x5a，模拟别人先占着。
+// S2A_TEST_BUSY=<十六进制地址>[,<十六进制地址>…]：早于窗口构造（101）在每个地址放一页可写映射、写满 0x5a，模拟别人先占着（busy_intact 只核第一页）。
 static uint8_t *g_busy;
 #pragma GCC diagnostic ignored "-Wpragmas"
 #pragma GCC diagnostic ignored "-Wprio-ctor-dtor"   // 100 是保留段的最后一档：只为排在窗口构造 101 之前，本测试进程里没有别的 100
 __attribute__((constructor(100))) static void busy_page(void) {
     const char *v = getenv("S2A_TEST_BUSY");
     if (!v) return;
-    uint64_t at = strtoull(v, NULL, 16);
-    void *p = mmap((void *)(uintptr_t)at, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    if (p != (void *)(uintptr_t)at) { fprintf(stderr, "FAIL 占位页 %#llx 放不下\n", (unsigned long long)at); _exit(3); }
-    memset(p, 0x5a, 4096);
-    g_busy = p;
+    for (char *e; *v; v = *e == ',' ? e + 1 : e) {
+        uint64_t at = strtoull(v, &e, 16);
+        if (e == v) { fprintf(stderr, "FAIL S2A_TEST_BUSY 格式不对\n"); _exit(3); }
+        void *p = mmap((void *)(uintptr_t)at, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p != (void *)(uintptr_t)at) { fprintf(stderr, "FAIL 占位页 %#llx 放不下\n", (unsigned long long)at); _exit(3); }
+        memset(p, 0x5a, 4096);
+        if (!g_busy) g_busy = p;
+    }
 }
 static int busy_intact(void) {
     if (!g_busy) return 0;
@@ -62,8 +65,20 @@ static int mapped(uint64_t a) { unsigned char v; return !mincore((void *)(uintpt
 static uint64_t win_base(void) { uint64_t b, s; s2a_window_get(&b, &s); return b; }
 static uint64_t win_size(void) { uint64_t b, s; s2a_window_get(&b, &s); return s; }
 static void print_layout(void) {
-    uint64_t cb, cu, vu; s2a_snap_arena_get(&cb, &cu, &vu);
-    printf("win=%#llx ca=%#llx\n", (unsigned long long)win_base(), (unsigned long long)cb);
+    uint64_t cb, cu, vu, ml = 0, mn = 0; s2a_snap_arena_get(&cb, &cu, &vu); s2a_snap_mod_range(&ml, &mn);
+    printf("win=%#llx ca=%#llx mod=%#llx\n", (unsigned long long)win_base(), (unsigned long long)cb, (unsigned long long)ml);
+}
+// [lo, hi) 整段都在 maps 里、权限都是 ---p（本进程的不可访问保留，中间没有洞）
+struct none_walk { uint64_t lo, hi, next; int bad; };
+static void none_visit(uint64_t lo, uint64_t hi, const char prot[4], void *arg) {
+    struct none_walk *w = arg;
+    if (hi <= w->next || lo >= w->hi) return;
+    if (lo > w->next || memcmp(prot, "---p", 4)) w->bad = 1;
+    w->next = hi;
+}
+static int reserved_none(uint64_t lo, uint64_t n) {
+    struct none_walk w = {lo, lo + n, lo, 0};
+    return !read_maps(none_visit, &w) && !w.bad && w.next >= w.hi;
 }
 
 static int t_off(void) {   // 开关关（含 true / on / 01 / 0）：不占区
@@ -85,7 +100,31 @@ static int t_pin(void) {
     memset(c, 0xa5, 100);
     CHECK(c[99] == 0xa5);
     CHECK((uint64_t)(uintptr_t)s2a_vp_arena_map(MIB) == b + S2A_WIN_SIZE + GIB);
+    uint64_t mod = b + S2A_WIN_SIZE + GIB + 64 * GIB, ml = 0, mn = 1;
+    CHECK(reserved_none(mod, 4 * GIB));                        // 模块区：块里虚拟池区之后的 4 GiB，PROT_NONE 保留
+    CHECK(s2a_snap_mod_range(&ml, &mn) == 1 && ml == mod && mn == 0);
+    CHECK((uint64_t)(uintptr_t)s2a_mod_arena_take(3 * MIB) == mod);
+    CHECK((uint64_t)(uintptr_t)s2a_mod_arena_take(MIB) == mod + 4 * MIB);   // 按 2 MB 对齐切
+    CHECK(s2a_mod_arena_has((void *)(uintptr_t)mod, 4 * GIB) && !s2a_mod_arena_has((void *)(uintptr_t)mod, 4 * GIB + 1));
+    CHECK(s2a_snap_mod_range(&ml, &mn) == 1 && ml == mod && mn == 6 * MIB);
     print_layout();
+    return 0;
+}
+
+static int t_mod_arena_full(void) {   // 切满：回 NULL、打红、这一局关存档（原因 = 地址）
+    CHECK(s2a_window_ok());
+    CHECK(s2a_mod_arena_take(4 * GIB + 2 * MIB) == NULL);
+    CHECK(s2a_snap_off_reason() == S2A_SNAP_OFF_ADDRESS);
+    CHECK(s2a_mod_arena_take(4 * GIB) != NULL);   // 没切出去的还在：整 4 GiB 仍能一次切
+    return 0;
+}
+
+static int t_mod_arena_none(void) {   // 开快照但整块占不到：没有模块区，构造期关存档
+    CHECK(s2a_window_ok());
+    uint64_t ml, mn;
+    CHECK(s2a_snap_mod_range(&ml, &mn) == 0);
+    CHECK(s2a_mod_arena_take(MIB) == NULL);
+    CHECK(s2a_snap_off_reason() == S2A_SNAP_OFF_ADDRESS);
     return 0;
 }
 
@@ -121,6 +160,21 @@ static int t_restore(void) {
     CHECK(win_size() == S2A_WIN_SIZE);   // 不是清单里收尾后的 0x1000000000
     CHECK(s2a_snap_arena_len() == 2 * GIB);
     CHECK((uint64_t)(uintptr_t)s2a_cmd_arena_map(1) == man_ca());
+    uint64_t mod = man_ca() + 2 * GIB, ml = 0, mn = 0;   // 清单「命令记录区」at + len
+    CHECK(reserved_none(mod, 4 * GIB));
+    CHECK(s2a_snap_mod_range(&ml, &mn) == 1 && ml == mod);
+    CHECK((uint64_t)(uintptr_t)s2a_mod_arena_take(1) == mod);
+    CHECK(s2a_snap_off_reason() == 0);
+    return 0;
+}
+
+static int t_restore_mod_busy(void) {   // 模块区被占：不占、不盖占位页，模块退回任意放
+    CHECK(s2a_window_ok());
+    CHECK(busy_intact());
+    CHECK((uint64_t)(uintptr_t)s2a_cmd_arena_map(1) == man_ca());
+    uint64_t ml, mn;
+    CHECK(s2a_snap_mod_range(&ml, &mn) == 0);
+    CHECK(s2a_mod_arena_take(MIB) == NULL);
     return 0;
 }
 
@@ -149,7 +203,8 @@ int main(int argc, char **argv) {
     static const struct { const char *name; int (*fn)(void); } cases[] = {
         {"off", t_off}, {"pin", t_pin}, {"pin-busy", t_pin_busy}, {"trim-keeps-arena", t_trim_keeps_arena},
         {"restore", t_restore}, {"restore-busy", t_restore_busy}, {"restore-ca-busy", t_restore_ca_busy},
-        {"restore-noman", t_restore_noman},
+        {"restore-noman", t_restore_noman}, {"restore-mod-busy", t_restore_mod_busy},
+        {"mod-arena-full", t_mod_arena_full}, {"mod-arena-none", t_mod_arena_none},
     };
     if (argc != 2) { fprintf(stderr, "用法: %s <用例>\n", argv[0]); return 2; }
     for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++)

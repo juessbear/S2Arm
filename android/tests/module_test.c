@@ -6,6 +6,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 
 static int failures;
@@ -53,6 +54,54 @@ static void perms(const void *p, char out[5]) {
 static void check_key_page(const struct s2a_module *m) {
     const uint64_t *page = (const uint64_t *)(m->base + m->l.key_page_off);
     for (unsigned k = 0; k < S2A_KEY_N; k++) CHECK(page[k] == slots[k]);
+}
+
+// 模块区替身（生产定义在 android/native/runtime/platform/vawin_android.inc，module.c 弱引用）：
+//   g_arena 是本测试 mmap(PROT_NONE) 的一段保留；g_arena_on 时 take 回它的起点，关着回 NULL（没有模块区）。
+#define ARENA_LEN (64ull << 20)
+static uint8_t *g_arena;
+static int g_arena_on;
+void *s2a_mod_arena_take(uint64_t len) { return g_arena_on && len <= ARENA_LEN ? g_arena : NULL; }
+int s2a_mod_arena_has(const void *p, uint64_t n) {
+    uintptr_t a = (uintptr_t)p, b = (uintptr_t)g_arena;
+    return g_arena && a >= b && a + n <= b + ARENA_LEN;
+}
+
+// arena-map / arena-unmap / arena-none；text 是 near 的 fixups.tsv。失败时往 stderr 打「FAIL <用例>」
+static void arena_case(const char *name, const char *text, size_t text_len, const uint8_t *near) {
+    char err[256], p[5];
+    struct s2a_module m;
+    int before = failures;
+    g_arena_on = strcmp(name, "arena-none") != 0;
+    CHECK(s2a_module_map_mem("asset near", text, text_len, near, 0x10010, slots, &m, err, sizeof err) == 0);
+    if (m.base) {
+        if (g_arena_on) CHECK(m.map == g_arena);
+        else CHECK(!s2a_mod_arena_has(m.map, 1));   // 没有模块区：照旧 mmap(NULL)，不落进保留段
+        CHECK(!memcmp(m.base, near, 0x1000) && !memcmp(m.base + 0x10000, near + 0x10000, 14));
+        CHECK(m.patch_size == 0x4000);
+        check_key_page(&m);
+        perms(m.base, p); CHECK(!strcmp(p, "r-xp"));
+        perms(m.base + 0x4000, p); CHECK(!strcmp(p, "r--p"));
+        perms(m.base + 0x8000, p); CHECK(!strcmp(p, "rw-s"));   // data / bss 仍是共享可写
+        perms(m.base + 0x10000, p); CHECK(!strcmp(p, "r-xp"));
+        uint8_t *map = m.map; size_t size = m.map_size;
+        s2a_module_unmap(&m);
+        if (!strcmp(name, "arena-unmap")) {   // 卸下后那段盖回不可访问保留，不留洞
+            perms(map, p); CHECK(!strcmp(p, "---p"));
+            perms(map + size - 1, p); CHECK(!strcmp(p, "---p"));
+        }
+    }
+    g_arena_on = 0;
+    if (failures != before) fprintf(stderr, "FAIL %s\n", name);
+}
+
+static int finish(void) {
+    char cmd[300];
+    snprintf(cmd, sizeof cmd, "rm -r '%s'", dir);
+    if (system(cmd)) failures++;
+    if (failures) return 1;
+    puts("rewritten module mapping: ok");
+    return 0;
 }
 
 // Optional: module_test <dir> <name> also maps real S2A_TARGET=android rewriter output.
@@ -122,6 +171,16 @@ int main(int argc, char **argv) {
         perms(m.base + 0x4000, p); CHECK(!strcmp(p, "r--p"));
         s2a_module_unmap(&m);
     }
+    // 模块区：module_test arena-map|arena-unmap|arena-none 只跑这一项（run_snap_pin.py 逐项起进程、负对照用）；不带参数三项都跑
+    g_arena = mmap(NULL, ARENA_LEN, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    CHECK(g_arena != MAP_FAILED);
+    if (g_arena == MAP_FAILED) g_arena = NULL;
+    else {
+        static const char *const arena_cases[] = {"arena-map", "arena-unmap", "arena-none"};
+        for (unsigned i = 0; i < 3; i++)
+            if (argc != 2 || !strcmp(argv[1], arena_cases[i])) arena_case(arena_cases[i], text, text_len, near);
+    }
+    if (argc == 2) return finish();
     const char *apple_text = "# BUILD_ID\t00\n# PATCH_OFF\t0x10000\n";
     CHECK(s2a_module_map_mem("asset apple", apple_text, strlen(apple_text), near, 0x10010, slots, &m, err, sizeof err) == ENOEXEC
           && strstr(err, "asset apple") && !m.base);
@@ -221,11 +280,6 @@ int main(int argc, char **argv) {
         else fprintf(stderr, "%s\n", err);
     }
 
-    char cmd[300];
-    snprintf(cmd, sizeof cmd, "rm -r '%s'", dir);
-    if (system(cmd)) failures++;
     free(near); free(far);
-    if (failures) return 1;
-    puts("rewritten module mapping: ok");
-    return 0;
+    return finish();
 }

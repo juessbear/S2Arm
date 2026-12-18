@@ -1,6 +1,6 @@
 // vawin.c 的 Android 平台实现；保留同一 guest 窗口接口，不伪装 Mach 地址表。
-// 即时存档地址（debug.s2a.snap，缺省关；snap_win_reserve）：开快照的局把窗口与其后的命令记录区、虚拟池区连成一块占在确定基址；
-//   恢复局（S2A_SNAP_RESTORE）在构造期按快照清单原址占窗口与命令记录区。恢复局占窗口的长度取 S2A_WIN_SIZE 而不是清单里的长度：
+// 即时存档地址（debug.s2a.snap，缺省关；snap_win_reserve）：开快照的局把窗口与其后的命令记录区、虚拟池区、模块区连成一块占在确定基址；
+//   恢复局（S2A_SNAP_RESTORE）在构造期按快照清单原址占窗口与命令记录区，模块区紧接清单「命令记录区」之后占。恢复局占窗口的长度取 S2A_WIN_SIZE 而不是清单里的长度：
 //   清单记的是收尾（s2a_window_trim）之后的长度，自检（selfcheck_android.inc）要求整 72 GiB，布局之后同样会收尾。
 #include "native.h"
 #include "platform/plat.h"
@@ -18,6 +18,30 @@ static uint64_t g_base, g_size, g_res;
 static uint64_t g_ca_base, g_va_cap; static int g_ca_cut;   // 命令记录区基址 / 虚拟池区长 / 切不切（cmd_arena_cut.inc 的包含方约定）
 #include "cmd_arena_cut.inc"
 #define SNAP_VP_ARENA (64ull << 30)   // 同 Mac vawin.c 的 VP_ARENA
+// 模块区：模块 / NRO 映像的落点（android/native/module.c 映射前向这里要）。安卓模块原先 mmap(NULL)，落点随 ASLR 变，
+//   快照清单核对模块落点必然不符；开快照的局与恢复局按同一装载顺序从同一游标切，落点一致。切的段本来就是本进程的 PROT_NONE 保留。
+#define SNAP_MOD_ARENA (4ull << 30)
+#define MOD_ALIGN (2ull << 20)
+static uint64_t g_mod_base, g_mod_used;   // 模块区基址（0 = 没有模块区）/ 已切；游标持 g_ca_mu
+void *s2a_mod_arena_take(uint64_t len) {   // 回 NULL：没有模块区（调用方照旧 mmap(NULL)）或切满（这一局关存档）
+    if (!g_mod_base || !len) return NULL;
+    uint64_t n = (len + MOD_ALIGN - 1) & ~(MOD_ALIGN - 1); void *r = NULL;
+    pthread_mutex_lock(&g_ca_mu);
+    if (n <= SNAP_MOD_ARENA - g_mod_used) { r = (void *)(uintptr_t)(g_mod_base + g_mod_used); g_mod_used += n; }
+    else {
+        static int once; if (!once++) LOG("【红】模块区 %llu MB 切满：之后的模块落点不固定，这一局不能存档", (unsigned long long)(SNAP_MOD_ARENA >> 20));
+        s2a_snap_disable(S2A_SNAP_OFF_ADDRESS);
+    }
+    pthread_mutex_unlock(&g_ca_mu);
+    return r;
+}
+int s2a_mod_arena_has(const void *p, uint64_t n) { uint64_t a = (uint64_t)(uintptr_t)p; return g_mod_base && a >= g_mod_base && a + n <= g_mod_base + SNAP_MOD_ARENA; }
+// 即时存档存内存时用：回 1 时 [*lo, *lo + *n) 是模块区已切的部分；没有模块区回 0
+int s2a_snap_mod_range(uint64_t *lo, uint64_t *n) {
+    if (!g_mod_base) return 0;
+    pthread_mutex_lock(&g_ca_mu); *lo = g_mod_base; *n = g_mod_used; pthread_mutex_unlock(&g_ca_mu);
+    return 1;
+}
 // 快照清单读取的弱缺省（没有清单）：与 vawin.c 苹果段同形；链上 snapshot.c 后由它的强定义接管（格式：「窗口」十六进制 基址+长度，「命令记录区」十进制 基址\t长度）
 __attribute__((weak)) int s2a_snap_manifest_win(uint64_t *base, uint64_t *size) { (void)base; (void)size; return -1; }
 __attribute__((weak)) int s2a_snap_manifest_u64(const char *key, uint64_t *a, uint64_t *b) { (void)key; (void)a; (void)b; return -1; }
@@ -58,16 +82,25 @@ static uint64_t snap_win_reserve(void) {
             else {
                 g_ca_base = at; g_ca_cut = 1; g_va_cap = len - CMD_ARENA;
                 LOG("即时存档恢复：命令记录区按快照占在 %#llx +%llu MB（其后虚拟池区 +%llu GB）", (unsigned long long)at, (unsigned long long)(CMD_ARENA >> 20), (unsigned long long)(g_va_cap >> 30));
+                // 模块区紧接其后（开快照的局块里同样的位置）；占不到时模块照旧 mmap(NULL)，恢复由清单核对模块落点拒绝
+                if ((error = s2a_android_reserve_at(at + len, SNAP_MOD_ARENA, &p)))
+                    LOG("【红】即时存档恢复：模块区占不到快照时的地址 %#llx +%llu MB（%s），模块退回任意放，恢复会被清单核对拒绝", (unsigned long long)(at + len), (unsigned long long)(SNAP_MOD_ARENA >> 20), strerror(error));
+                else {
+                    g_mod_base = at + len;
+                    LOG("即时存档恢复：模块区按快照占在 %#llx +%llu MB", (unsigned long long)g_mod_base, (unsigned long long)(SNAP_MOD_ARENA >> 20));
+                }
             }
         }
         return b;
     }
-    // 开快照的普通局：窗口 + 命令记录区 + 虚拟池区连成一块，逐档原址试确定基址 (2^39 / 8) * i；都占不到退回任意放。
-    const uint64_t blk = S2A_WIN_SIZE + CMD_ARENA + SNAP_VP_ARENA;
+    // 开快照的普通局：窗口 + 命令记录区 + 虚拟池区 + 模块区连成一块，逐档原址试确定基址 (2^39 / 8) * i；都占不到退回任意放。
+    const uint64_t blk = S2A_WIN_SIZE + CMD_ARENA + SNAP_VP_ARENA + SNAP_MOD_ARENA;
     unsigned rung = 0;
     int laddered = !s2a_android_reserve_ladder(blk, 1ull << 30, 1ull << 39, &p, &rung);
     if (!laddered && plat_vm_reserve(blk, 1ull << 30, 1ull << 39, &p)) {
-        LOG("【黄】即时存档地址：放不下窗口加命令记录区，这一局不占命令记录区");
+        // 没有模块区，模块落点随 ASLR 变，存下的快照恢复不了：这一局关存档
+        LOG("【红】即时存档地址：放不下窗口加命令记录区、虚拟池区、模块区（%llu GB），这一局不占命令记录区、不能存档", (unsigned long long)(blk >> 30));
+        s2a_snap_disable(S2A_SNAP_OFF_ADDRESS);
         return 0;
     }
     uint64_t b = (uint64_t)(uintptr_t)p;
@@ -79,6 +112,7 @@ static uint64_t snap_win_reserve(void) {
     else
         LOG("【黄】即时存档地址：确定基址各档都占不到，退回任意放 窗口 %#llx 命令记录区 %#llx", (unsigned long long)b, (unsigned long long)(b + S2A_WIN_SIZE));
     g_ca_base = b + S2A_WIN_SIZE; g_ca_cut = 1; g_va_cap = SNAP_VP_ARENA;
+    g_mod_base = g_ca_base + CMD_ARENA + SNAP_VP_ARENA;
     return b;
 }
 
