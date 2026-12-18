@@ -410,6 +410,39 @@ if r.returncode == 0:
         r = subprocess.run([str(freeze_exe), case], capture_output=True, text=True, timeout=30, env=clean_env)
         record(f'snap-freeze-{case}', r, r.returncode == 0 and f'PASS {case}' in r.stdout)
 
+# dump-mod-range（阶段 4b-1）：dump_mem 在窗口之外再扫模块区（s2a_snap_mod_range 回的 [g_mod_base, 已切字节)）。主机上没有跑真 dump_mem 的夹具（需要冻结的游戏线程 + 真映射），
+#   这里核源码接线：dump_mem 里的 s2a_snap_mod_range( 在 #if !defined(__APPLE__) 里、在 snap_plat_region_next( 扫描循环之前；外层区段循环遇「放弃 / 别名建不出」就停；
+#   弱引用声明在 #if !defined(__APPLE__) 里并登记「弱链接[android]」（苹果仍只扫窗口）。再用 -D__ANDROID__ -fsyntax-only 单独编一遍 snapshot.c
+SNAPSHOT_C = root / 'runtime/src/snapshot.c'
+MODDECL = 'int s2a_snap_mod_range(uint64_t *lo, uint64_t *n) __attribute__((weak));'
+def pp_top(text, pos):
+    """text[:pos] 里还没闭合的最内层预处理条件行（没有回 None）"""
+    st = []
+    for l in text[:pos].splitlines():
+        s = l.strip()
+        if s.startswith(('#if', '#ifdef', '#ifndef')): st.append(s)
+        elif s.startswith('#endif'): st.pop()
+    return st[-1] if st else None
+def dump_mod_bad(text):
+    b = fn_body(text, 'static int dump_mem(')
+    if b is None: return ['找不到 dump_mem']
+    i, j = b.find('s2a_snap_mod_range('), b.find('snap_plat_region_next(')
+    bad = []
+    if i < 0: return ['dump_mem 里没有 s2a_snap_mod_range(']
+    if j < 0 or i > j: bad.append('s2a_snap_mod_range( 不在 snap_plat_region_next( 扫描循环之前')
+    if pp_top(b, i) != '#if !defined(__APPLE__)': bad.append(f'dump_mem 里的 s2a_snap_mod_range( 不在 #if !defined(__APPLE__) 里（最内层 {pp_top(b, i)!r}）')
+    if 'for (int ri = 0; ri < nrg && !afail && !atomic_load(&g_snap_abandoned); ri++)' not in b: bad.append('外层区段循环缺「ri < nrg && !afail && !atomic_load(&g_snap_abandoned)」停止条件')
+    d = text.find(MODDECL)
+    if d < 0: bad.append('缺弱引用声明 ' + MODDECL)
+    elif pp_top(text, d) != '#if !defined(__APPLE__)': bad.append('弱引用声明不在 #if !defined(__APPLE__) 里')
+    if '// 弱链接[android]：s2a_snap_mod_range' not in text: bad.append('没登记「// 弱链接[android]：s2a_snap_mod_range」')
+    return bad
+bad = dump_mod_bad(SNAPSHOT_C.read_text(encoding='utf-8'))
+r = subprocess.run([a.cc, '-std=gnu11', '-D_GNU_SOURCE', '-D__ANDROID__', '-pthread', '-Wno-attributes', '-Wno-format-truncation', '-Wno-misleading-indentation', '-fsyntax-only'] + inc + ['-I', str(lz4), str(SNAPSHOT_C)], capture_output=True, text=True)
+r.stderr += ''.join(x + '\n' for x in bad)
+record('dump-mod-range', r, r.returncode == 0 and not bad)
+dump_mod_ok = r.returncode == 0 and not bad
+
 # 负对照（本段新用例）：批里去掉 snap_far_none.o 必须报缺定义；同一个目标文件放两份必须报重复；定时线程去掉开关判断 / 一次性标志、图形占位改成「非空即跳过」、装回写 x18、装回整个换 pstate 都必须被对应用例拒掉。
 print('【负对照开始】', flush=True)
 neg = []
@@ -502,6 +535,15 @@ try:
     freeze_mut('freeze-mem-entry-park0', 't->park_at = top ? 1 : 0;', 't->park_at = 0;', 'mem-entry')
     freeze_mut('freeze-nested-parks', '    if (!top && !atomic_load(&t->pause) && !atomic_load(&g_life_frz)) return;\n', '', 'nested')
     freeze_mut('freeze-nested-life-skips', 'if (!top && !atomic_load(&t->pause) && !atomic_load(&g_life_frz)) return;', 'if (!top) return;', 'nested-life')
+    if dump_mod_ok:   # 变异体必须被 dump_mod_bad 判红：去掉非苹果包裹 / 调用挪到扫描循环之后 / 外层循环不看放弃 / 声明不登记
+        st = SNAPSHOT_C.read_text(encoding='utf-8'); CALL = 's2a_snap_mod_range && s2a_snap_mod_range(&ml, &mn)'
+        def dm_mut(name, old, new):
+            assert st.count(old) == 1, f'{name}: {old!r} 出现 {st.count(old)} 次'
+            neg.append((name, bool(dump_mod_bad(st.replace(old, new)))))
+        dm_mut('dump-mod-no-apple-guard', '#if !defined(__APPLE__)\n    { uint64_t ml = 0, mn = 0;', '#if 1\n    { uint64_t ml = 0, mn = 0;')
+        dm_mut('dump-mod-after-scan', CALL, 'snap_plat_region_next(0, 0) && ' + CALL)
+        dm_mut('dump-mod-ignore-abandoned', 'ri < nrg && !afail && !atomic_load(&g_snap_abandoned)', 'ri < nrg')
+        dm_mut('dump-mod-unregistered', '// 弱链接[android]：s2a_snap_mod_range', '// s2a_snap_mod_range')
 finally:
     print('【负对照结束】', flush=True)
 for n, ok in neg: print(f'  negative control {n}:', 'PASS (rejected)' if ok else 'FAIL (not rejected)')

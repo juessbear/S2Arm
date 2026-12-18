@@ -321,6 +321,10 @@ static uint64_t page_hash(const uint8_t *p) {   // 四路乘法异或，只求�
     uint64_t h = h0 ^ (h1 >> 17) ^ (h2 << 13) ^ (h3 >> 29); h ^= h >> 31; h *= 0x9E3779B97F4A7C15ull; h ^= h >> 29; return h ? h : 1;
 }
 int s2a_snap_page_released(uint64_t hp) __attribute__((weak));   // svc_mem.c：游戏已释放、待清零的页（文件后备的懒清零）；不链 svc_mem 的单测没有
+#if !defined(__APPLE__)
+// 弱链接[android]：s2a_snap_mod_range（android/native/runtime/platform/vawin_android.inc 提供：模块区 [g_mod_base, 已切字节)；没有模块区回 0；鸿蒙 / 不链安卓平台层的单测没有，没有就只扫窗口）
+int s2a_snap_mod_range(uint64_t *lo, uint64_t *n) __attribute__((weak));
+#endif
 static _Atomic int g_snap_abandoned;   // 看门狗放弃了这次存档（定义在看门狗一节）：游戏已解冻、内存权限已还原，存档线程不能再读游戏内存
 #include "snapalias.h"   // 读游戏内存走只读别名（D-KNAN：原页权限不动，宿主线程冻结期间改原页权限也不影响读）
 #include "snapfile.h"   // 后备文件里「已写回、不在内存里」的页按实际分配的块找（snap_file_mark），单测与宿主自检同一份
@@ -355,6 +359,11 @@ static void dm_comp_one(void *ctx, size_t k) {
 static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
     uint64_t base, size; s2a_window_get(&base, &size); const uint64_t pg = 0x4000, CH = 8ull << 20;
     uint64_t sb[1024], sn[1024]; int ns = s2a_snap_shared_ranges(sb, sn, 1023);
+    // 扫描区段：[0] 是游戏窗口；安卓再追加模块区（窗口外的 4 GiB 模块区，模块 .data / .bss / 只读段 / NRO 落在这里，不扫就恢复成全零）。苹果只有窗口
+    uint64_t rb[2] = {base, 0}, rn[2] = {size, 0}; int nrg = 1; uint64_t mod_mb = 0; int mod_seg = 0;
+#if !defined(__APPLE__)
+    { uint64_t ml = 0, mn = 0; if (s2a_snap_mod_range && s2a_snap_mod_range(&ml, &mn) == 1 && mn) { rb[nrg] = ml; rn[nrg++] = mn; mod_mb = mn >> 20; } }
+#endif
     { int s2a_far_shadow_in_window(uint64_t *, uint64_t *); uint64_t fl, fh; if (s2a_far_shadow_in_window(&fl, &fh)) { sb[ns] = fl; sn[ns++] = fh - fl; } }   // 远端影子块按游戏地址另存（far.bin）
     span_t *sp = NULL; int nsp = 0, cap = 0; *nreg = 0;
     int s2a_guest_fd(void); int gfd = s2a_guest_fd(); uint64_t nfile = 0;   // vawin.c：客体内存文件后备的描述符（没开 = -1）
@@ -368,6 +377,8 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
     static char pre_wv[SNAP_PRE_WIN]; size_t pre_pages = 0; double pre_s = 0, t_scan0 = now_s();   // 多核先取回：当前窗口要看的页（snap_win_want）、取回页数、用时
     static uint8_t ps_cls[SNAP_PRE_WIN]; static uint64_t ps_h[SNAP_PRE_WIN]; size_t ps_i0 = 0, ps_n = 0, ps_pages = 0; double ps_s = 0;   // 多核先判零：当前窗口第 ps_i0 + k 页的判零 / 哈希（ps_n = 0：这个窗口没先算）
     // 1) 收集要存的连续页段：当前可读、非代码、不在服务层共享内存里、驻留（含换出）、非全零
+    for (int ri = 0; ri < nrg && !afail && !atomic_load(&g_snap_abandoned); ri++) {
+    base = rb[ri]; size = rn[ri]; int nreg0 = *nreg;
     for (uint64_t a = base; a < base + size; ) {
         snap_region vr; if (snap_plat_region_next(a, &vr) || vr.lo >= base + size) break;
         uint64_t lo = vr.lo < base ? base : vr.lo, hi = vr.hi > base + size ? base + size : vr.hi; a = vr.hi;
@@ -462,6 +473,9 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
         free(vec); snap_alias_unmap(&blk);
         if (afail) break;
     }
+    if (ri > 0) mod_seg = *nreg - nreg0;
+    }
+    if (mod_mb) LOG("即时存档：模块区 %llu MB 计入游戏内存（%d 段）", (unsigned long long)mod_mb, mod_seg);
     if (afail) LOG("【红】即时存档：游戏内存建只读别名失败（地址空间不够或段不可读），放弃这次存档（游戏照常跑）");
 #if !defined(__APPLE__)
     // 定因（12-17 小米真机这行红字不带现场，分不出私有段 / 驱动映射 / VMA 到上限）：哪一页、在哪一段、要建的块、哪一步失败、errno、出事那段的 maps 原样行、VMA 数与上限
