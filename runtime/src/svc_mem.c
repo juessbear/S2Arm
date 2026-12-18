@@ -3071,7 +3071,13 @@ int s2a_snap_svcmem_load(FILE *f) {
             uint64_t a = L.alias_base + ix * HPG, wb, ws; s2a_window_get(&wb, &ws);
             if (a + HPG > wb + ws) { far_pages++; break; }
 #ifdef __ANDROID__
-            for (int b = 0; b < (int)(HPG >> 12); b++) if (v >> b & 1) { e |= snap_commit(a + (uint64_t)b * 0x1000, 0x1000); nphys++; }   // 按 4 KB 子页：没映射的子页保持不可访问
+            // 相邻置位的子页合成一次背板映射：4 KB 页宿主只放开置位的子页（没映射的保持不可访问）；
+            //   16 KB 页宿主运行时只整页提交（掩码恒 0xF），一次 0x4000——逐 4 KB 的 mmap(MAP_FIXED) 在 16 KB 内核上 EINVAL
+            for (int b = 0, n; b < (int)(HPG >> 12); b += n) {
+                for (n = 0; b + n < (int)(HPG >> 12) && (v >> (b + n) & 1); ) n++;
+                if (!n) { n = 1; continue; }
+                e |= snap_commit(a + (uint64_t)b * 0x1000, (uint64_t)n * 0x1000); nphys += (uint64_t)n;
+            }
 #else
             e |= snap_rw(a, a + HPG);
 #endif

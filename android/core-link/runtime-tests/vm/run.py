@@ -31,7 +31,7 @@ if 'NVN 别名表' not in (root/'android/native/nvn/s2a_vp_alias.c').read_text()
     raise SystemExit('vpalias-wired FAIL: s2a_vp_alias.c 缺少入口对齐断言')
 print('vpalias-wired PASS',flush=True)
 results=[]
-for case in a.case or ['disk-budget','disk-off','disk-on','disk-low','disk-fail','backing-api','backing-api-16k','backing-vma-merge','physical-unmap-borrowed','backing-alias-shared','backing-alias-merge','backing-merge-unmap-serial','nvn-remap-ref','nvn-ref-race','nvn-dead-tail','deferred-report','tmem-close-mapped','borrow-invariant','stray-alias-refill','readonly-punch-race','nvn-stopworld','lockorder-abort','va-report-lock','npdm-ounce','punch-stats','vma-far','nvn-alias-16k','unmap-madvise-private','transfer-model16-source','code-model16-source','physical','physical-mirror','physical-mirror-report','physical-mirror-report-limit-unread','physical-mirror-syscall','owner-window-fail','physical-mirror-fallback','physical-mirror-split','physical-mirror-snapshot','physical-mirror-race','private-stack-mirror','heap','physical-map-fail','heap-grow-fail','physical-unmap-fail','heap-unmap-fail','physical-host16-partial','protect-4k','stack-4k','stack-copy','stack-readback','stack-source-readback','hooks-conflict','shared','partial-shared','shared-4k','shared-4k-unmap-fail','shared-4k-snap','snap-load-backing','shared-model16-source','shared-model16-target','shared-model16-partial','code','code-4k','transfer','transfer-4k','private-source','protect-fail','unmap-fail','quiesce-fail','poison']:
+for case in a.case or ['disk-budget','disk-off','disk-on','disk-low','disk-fail','backing-api','backing-api-16k','backing-vma-merge','physical-unmap-borrowed','backing-alias-shared','backing-alias-merge','backing-merge-unmap-serial','nvn-remap-ref','nvn-ref-race','nvn-dead-tail','deferred-report','tmem-close-mapped','borrow-invariant','stray-alias-refill','readonly-punch-race','nvn-stopworld','lockorder-abort','va-report-lock','npdm-ounce','punch-stats','vma-far','nvn-alias-16k','unmap-madvise-private','transfer-model16-source','code-model16-source','physical','physical-mirror','physical-mirror-report','physical-mirror-report-limit-unread','physical-mirror-syscall','owner-window-fail','physical-mirror-fallback','physical-mirror-split','physical-mirror-snapshot','physical-mirror-race','private-stack-mirror','heap','physical-map-fail','heap-grow-fail','physical-unmap-fail','heap-unmap-fail','physical-host16-partial','protect-4k','stack-4k','stack-copy','stack-readback','stack-source-readback','hooks-conflict','shared','partial-shared','shared-4k','shared-4k-unmap-fail','shared-4k-snap','snap-load-backing','snap-load-backing-16k','snap-load-backing-sparse','shared-model16-source','shared-model16-target','shared-model16-partial','code','code-4k','transfer','transfer-4k','private-source','protect-fail','unmap-fail','quiesce-fail','poison']:
     r=subprocess.run([str(exe),case],capture_output=True,text=True,timeout=15)
     passed=(r.returncode==-6 and '无法恢复地址保留' in r.stderr) if case=='poison' else (r.returncode==-6 and '背板映射失败' in r.stderr) if case in ['physical-map-fail','heap-grow-fail'] else (r.returncode==-6 and '页背板改权限失败' in r.stderr) if case in ['physical-unmap-fail','heap-unmap-fail'] else (r.returncode==-6 and '宿主writer协调失败 errno=95' in r.stderr) if case=='quiesce-fail' else r.returncode==0
     if case == 'physical-mirror-fallback' and passed:
@@ -73,16 +73,23 @@ if not a.svc_source and (not a.case or 'backing-merge-unmap-serial' in a.case):
         passed=r.returncode==1 and want in r.stderr
         results.append(dict(case=tag,passed=passed,returncode=r.returncode,stdout=r.stdout,stderr=r.stderr));print(tag,'PASS' if passed else 'FAIL',r.returncode,flush=True)
     (out/'results.json').write_text(json.dumps(results,ensure_ascii=False,indent=2)+'\n')
-# 即时存档恢复负控（阶段 4b-1）：把安卓 snap_commit 换回 snap_rw（改动前恢复端的做法，堆 / 物理页放成私有匿名），snap-load-backing 必须红在「堆首页不是 rw-s memfd」
+# 即时存档恢复负控（阶段 4b-1）：改回两种典型错误写法，snap-load-backing 必须红在指定断言
+#   neg-snap-commit：安卓 snap_commit 换回 snap_rw（改动前恢复端的做法，堆 / 物理页放成私有匿名）→ 红在「堆首页不是 rw-s memfd」
+#   neg-snap-whole：物理页相邻置位合并换成整宿主页一次 snap_commit(a, HPG)（没映射的子页也被放开）→ 红在「未映射的物理子页」
 if not a.svc_source and (not a.case or 'snap-load-backing' in a.case):
     svc=(root/'runtime/src/svc_mem.c').read_text()
-    old='static int snap_commit(uint64_t lo, uint64_t n) { replace_pages_locked(lo, n, 1); return 0; }'
-    if svc.count(old)!=1: raise SystemExit('neg-snap-commit FAIL: 负控锚点在 svc_mem.c 里不是恰好一处')
-    src=out/'neg-snap-commit-svc_mem.c'; src.write_text(svc.replace(old,'static int snap_commit(uint64_t lo, uint64_t n) { return snap_rw(lo, lo + n); }'))
+    loop_start=svc.find('            for (int b = 0, n; b < (int)(HPG >> 12); b += n) {'); loop_end=svc.find('nphys += (uint64_t)n;\n            }\n',loop_start)
+    if loop_start<0 or loop_end<0: raise SystemExit('neg-snap-whole FAIL: 负控锚点（相邻置位合并循环）在 svc_mem.c 里找不到')
+    loop_end+=len('nphys += (uint64_t)n;\n            }\n')
+    commit='static int snap_commit(uint64_t lo, uint64_t n) { replace_pages_locked(lo, n, 1); return 0; }'
+    if svc.count(commit)!=1: raise SystemExit('neg-snap-commit FAIL: 负控锚点在 svc_mem.c 里不是恰好一处')
     print('【负对照开始】',flush=True)
-    r=subprocess.run([str(build(str(src),'neg-snap-commit-')),'snap-load-backing'],capture_output=True,text=True,timeout=15)
-    passed=r.returncode==1 and '堆首页不是 rw-s memfd' in r.stderr
-    results.append(dict(case='neg-snap-commit',passed=passed,returncode=r.returncode,stdout=r.stdout,stderr=r.stderr));print('neg-snap-commit','PASS' if passed else 'FAIL',r.returncode,flush=True)
+    for tag,text,want in [('neg-snap-commit',svc.replace(commit,'static int snap_commit(uint64_t lo, uint64_t n) { return snap_rw(lo, lo + n); }'),'堆首页不是 rw-s memfd'),
+                          ('neg-snap-whole',svc[:loop_start]+'            e |= snap_commit(a, HPG); nphys += 4;\n'+svc[loop_end:],'未映射的物理子页')]:
+        src=out/(tag+'-svc_mem.c'); src.write_text(text)
+        r=subprocess.run([str(build(str(src),tag+'-')),'snap-load-backing'],capture_output=True,text=True,timeout=15)
+        passed=r.returncode==1 and want in r.stderr
+        results.append(dict(case=tag,passed=passed,returncode=r.returncode,stdout=r.stdout,stderr=r.stderr));print(tag,'PASS' if passed else 'FAIL',r.returncode,flush=True)
     print('【负对照结束】',flush=True)
     (out/'results.json').write_text(json.dumps(results,ensure_ascii=False,indent=2)+'\n')
-    if not passed: raise SystemExit(1)
+    if not all(x['passed'] for x in results): raise SystemExit(1)

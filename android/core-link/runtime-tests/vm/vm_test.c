@@ -136,8 +136,14 @@ int __wrap_mprotect(void *p,size_t n,int prot) {
     return __real_mprotect(p,n,prot);
 }
 int __wrap_munmap(void *p,size_t n) { if (count_copy_maps) copy_munmaps++; return __real_munmap(p,n); }
+// 背板映射记录（snap-load-backing*）：窗口 [lo,hi) 内 MAP_SHARED|MAP_FIXED 的 mmap 逐次记地址 / 长度
+static uint64_t mmap_log_lo, mmap_log_hi, mmap_log_addr[16], mmap_log_size[16]; static int mmap_log_n;
 void *__wrap_mmap(void *address,size_t size,int prot,int flags,int fd,off_t offset) {
     if (count_copy_maps) copy_maps++;
+    if (mmap_log_hi && (flags&MAP_SHARED) && (flags&MAP_FIXED) && (uintptr_t)address>=mmap_log_lo && (uintptr_t)address<mmap_log_hi) {
+        if (mmap_log_n<16) { mmap_log_addr[mmap_log_n]=(uintptr_t)address; mmap_log_size[mmap_log_n]=size; }
+        mmap_log_n++;
+    }
     // 只打掉镜像窗口的预留（plat_vm_reserve 用 MAP_NORESERVE），不要连背板 open 的自检页一起打掉。
     if (fail_mirror_reserve && (flags&MAP_NORESERVE) && !(flags&MAP_FIXED)) { errno=ENOMEM; return MAP_FAILED; }
     if (fail_allocate && address==target && prot==(PROT_READ|PROT_WRITE) && (flags&MAP_FIXED)) {
@@ -1062,53 +1068,70 @@ static int maps_line(void *address, char *out, size_t cap) {
     while (fgets(line,sizeof line,f)) if (sscanf(line,"%lx-%lx",&lo,&hi)==2 && lo<=(uintptr_t)address && (uintptr_t)address<hi) { fclose(f); snprintf(out,cap,"%s",line); return 1; }
     fclose(f); out[0]=0; return 0;
 }
-static int snap_backing_fixture(void *window,uint64_t total) {
+// 一个变体：mask = 物理页 16 KB 宿主页内要映射的 4 KB 子页位；page16 = 宿主页大小按 16 KB（fake_page16，plat_page_size 与背板映射都走它）；
+//   expect_n / exp_off / exp_size = 恢复时对这页发出的背板映射（手写：相邻置位合成一次）
+typedef struct { const char *name; unsigned mask; int page16; int expect_n; unsigned exp_off[4], exp_size[4]; } snap_variant;
+static const snap_variant g_snap_variants[]={
+    {"snap-load-backing",0x5,0,2,{0,0x2000},{0x1000,0x1000}},          // 子页 0、2：两次 4 KB
+    {"snap-load-backing-16k",0xF,1,1,{0},{0x4000}},                    // 16 KB 宿主页整页：一次 0x4000
+    {"snap-load-backing-sparse",0xA,0,2,{0x1000,0x3000},{0x1000,0x1000}},   // 子页 1、3：两次 4 KB，0、2 不放开
+};
+static int snap_backing_fixture(void *window,uint64_t total,const snap_variant *v) {
+    fake_page16=v->page16;
     arena_fixed_window=window; arena_prepare(2u<<20,2u<<20,0x40000);
     s2a_mem_test_tlr((uintptr_t)arena_map,(uintptr_t)arena_map+0x200);   // TLR 起点在窗口内，已用 0x200
     g_endpoint_win_base=(uintptr_t)window; g_endpoint_win_size=total;
     return 0;
 }
-static int snap_backing_save(void *window,uint64_t total,const char *path) {
-    snap_backing_fixture(window,total);
+static int snap_backing_save(void *window,uint64_t total,const char *path,const snap_variant *v) {
+    snap_backing_fixture(window,total,v);
     assert(!call(0x01,0,2u<<20,0,0,0));
     memset(arena_heap,0x5a,0x1000);
-    uint8_t *phys=arena_alias+0x10000;   // 16 KB 宿主页：只映射第 0、2 个 4 KB 子页
-    assert(!call(0x2C,(uintptr_t)phys,0x1000,0,0,0)); assert(!call(0x2C,(uintptr_t)phys+0x2000,0x1000,0,0,0));
-    phys[0]=0x6b; phys[0x2000]=0x6b;
+    uint8_t *phys=arena_alias+0x10000;   // 16 KB 宿主页
+    if (v->page16) { assert(!call(0x2C,(uintptr_t)phys,0x4000,0,0,0)); memset(phys,0x6b,0x4000); }
+    else for (int i=0;i<4;i++) if (v->mask>>i&1) { assert(!call(0x2C,(uintptr_t)phys+i*0x1000,0x1000,0,0,0)); phys[i*0x1000]=0x6b; }
     FILE *f=fopen(path,"wb"); assert(f); assert(!s2a_snap_svcmem_save(f)); assert(!fclose(f));
     return 0;
 }
-static int snap_backing_load(void *window,uint64_t total,const char *path) {
-    snap_backing_fixture(window,total);
+static int snap_backing_load(void *window,uint64_t total,const char *path,const snap_variant *v) {
+    snap_backing_fixture(window,total,v);
     FILE *f=fopen(path,"rb"); assert(f);
+    mmap_log_lo=(uintptr_t)arena_alias; mmap_log_hi=(uintptr_t)arena_alias+(2u<<20); mmap_log_n=0;   // 只记别名区（物理映射页）
     int rc=s2a_snap_svcmem_load(f); fclose(f);
+    mmap_log_hi=0;
     if (rc) FAIL_CASE("s2a_snap_svcmem_load rc=%d",rc);
     char line[512]; uint8_t *phys=arena_alias+0x10000;
     if (!maps_line(arena_heap,line,sizeof line) || !strstr(line," rw-s ") || !strstr(line,"memfd:")) FAIL_CASE("堆首页不是 rw-s memfd：%s",line);
-    for (int i=0;i<4;i+=2) {
-        if (!maps_line(phys+i*0x1000,line,sizeof line) || !strstr(line," rw-s ") || !strstr(line,"memfd:")) FAIL_CASE("物理子页 %d 不是 rw-s memfd：%s",i,line);
+    for (int i=0;i<4;i++) {
+        if (v->mask>>i&1) {
+            if (!maps_line(phys+i*0x1000,line,sizeof line) || !strstr(line," rw-s ") || !strstr(line,"memfd:")) FAIL_CASE("物理子页 %d 不是 rw-s memfd：%s",i,line);
+        } else if (maps_perm(phys+i*0x1000)!=0) FAIL_CASE("未映射的物理子页 %d 被放开了 perm=%d",i,maps_perm(phys+i*0x1000));
     }
-    for (int i=1;i<4;i+=2) if (maps_perm(phys+i*0x1000)!=0) FAIL_CASE("未映射的物理子页 %d 被放开了 perm=%d",i,maps_perm(phys+i*0x1000));
-    if (s2a_mem_backing_alias_ref((uintptr_t)arena_heap,0x1000)!=1) FAIL_CASE("堆首页背板别名引用取不到（私有匿名页没有背板）");
+    if (mmap_log_n!=v->expect_n) FAIL_CASE("物理页背板映射 %d 次，期望 %d 次",mmap_log_n,v->expect_n);
+    for (int i=0;i<v->expect_n;i++)
+        if (mmap_log_addr[i]!=(uintptr_t)phys+v->exp_off[i] || mmap_log_size[i]!=v->exp_size[i])
+            FAIL_CASE("第 %d 次背板映射 %#llx+%#llx，期望 %#llx+%#x",i,(unsigned long long)mmap_log_addr[i],(unsigned long long)mmap_log_size[i],(unsigned long long)((uintptr_t)phys+v->exp_off[i]),v->exp_size[i]);
+    size_t sz=v->page16 ? 0x4000 : 0x1000;
+    if (s2a_mem_backing_alias_ref((uintptr_t)arena_heap,sz)!=1) FAIL_CASE("堆首页背板别名引用取不到（私有匿名页没有背板）");
     uint8_t *dst=arena_map+0x20000;   // 夹具自己保留的一页
-    assert(!plat_vm_alias(dst,arena_heap,0x1000,PROT_READ|PROT_WRITE));
+    assert(!plat_vm_alias(dst,arena_heap,sz,PROT_READ|PROT_WRITE));
     dst[9]=0x77;
     if (arena_heap[9]!=0x77) FAIL_CASE("写别名后原页读不到：%02x",arena_heap[9]);
-    s2a_mem_backing_alias_unref((uintptr_t)arena_heap,0x1000);
+    s2a_mem_backing_alias_unref((uintptr_t)arena_heap,sz);
     if (!maps_line(arena_map,line,sizeof line) || !strstr(line," rw-p ")) FAIL_CASE("TLR 段应仍是 rw-p：%s",line);
-    printf("PASS snap-load-backing: 堆与物理子页 0/2 为 rw-s memfd，子页 1/3 未放开，NVN 别名认到源，TLR 仍 rw-p\n");
+    printf("PASS %s: 堆与物理子页（掩码 %#x）为 rw-s memfd，其余子页未放开，背板映射 %d 次，NVN 别名认到源，TLR 仍 rw-p\n",v->name,v->mask,mmap_log_n);
     return 0;
 }
-static int case_snap_load_backing(void) {
+static int case_snap_load_backing(const snap_variant *v) {
     const uint64_t total=(2u<<20)+(2u<<20)+0x40000;
     void *window=NULL; assert(!plat_vm_reserve(total,2u<<20,1ull<<39,&window));
     char path[]="/tmp/s2a-snap-load-backing-XXXXXX"; int fd=mkstemp(path); assert(fd>=0); close(fd);
     int result=1;
     for (int step=0;step<2;step++) {
         fflush(NULL); pid_t child=fork(); assert(child>=0);
-        if (!child) _exit(step ? snap_backing_load(window,total,path) : snap_backing_save(window,total,path));
+        if (!child) { int code=step ? snap_backing_load(window,total,path,v) : snap_backing_save(window,total,path,v); fflush(NULL); _exit(code); }
         int status; assert(waitpid(child,&status,0)==child);
-        if (!WIFEXITED(status) || WEXITSTATUS(status)) { fprintf(stderr,"FAIL snap-load-backing: 子进程 %d 状态 %d\n",step+1,status); goto done; }
+        if (!WIFEXITED(status) || WEXITSTATUS(status)) { fprintf(stderr,"FAIL %s: 子进程 %d 状态 %d\n",v->name,step+1,status); goto done; }
     }
     result=0;
 done:
@@ -1151,7 +1174,7 @@ int main(int argc,char **argv) {
     if (!strcmp(mode,"punch-stats")) return case_punch_stats();
     if (!strcmp(mode,"vma-far")) return case_vma_far();
     if (!strcmp(mode,"nvn-alias-16k")) return case_nvn_alias_16k();
-    if (!strcmp(mode,"snap-load-backing")) return case_snap_load_backing();
+    for (size_t i=0;i<sizeof g_snap_variants/sizeof *g_snap_variants;i++) if (!strcmp(mode,g_snap_variants[i].name)) return case_snap_load_backing(&g_snap_variants[i]);
     if (!strcmp(mode,"private-stack-mirror")) {
         void *window=NULL; assert(!plat_vm_reserve(0x100000,0x4000,1ull<<39,&window));
         target=(uint8_t *)window+0x4000; source=(uint8_t *)window+0x80000;
