@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/capability.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -382,36 +383,102 @@ static int smaps_locked(uint64_t a) {   // a 所在段的 VmFlags 含 lo 回 1�
     }
     fclose(f); return r;
 }
-static int alias_locked(size_t lim) {
+static int alias_locked(const char *tag, size_t lim) {
     const size_t P = (size_t)sysconf(_SC_PAGESIZE);
     struct __user_cap_header_struct ch = { _LINUX_CAPABILITY_VERSION_3, 0 }; struct __user_cap_data_struct cd[2];
-    if (syscall(SYS_capget, &ch, cd)) FAIL("alias-locked：capget 失败 errno=%d", errno);
+    if (syscall(SYS_capget, &ch, cd)) FAIL("%s：capget 失败 errno=%d", tag, errno);
     cd[0].effective &= ~(1u << CAP_IPC_LOCK); cd[0].permitted &= ~(1u << CAP_IPC_LOCK);
-    if (syscall(SYS_capset, &ch, cd)) FAIL("alias-locked：capset 去 CAP_IPC_LOCK 失败 errno=%d", errno);
+    if (syscall(SYS_capset, &ch, cd)) FAIL("%s：capset 去 CAP_IPC_LOCK 失败 errno=%d", tag, errno);
     struct rlimit rl = { lim * P, lim * P };
-    if (setrlimit(RLIMIT_MEMLOCK, &rl)) FAIL("alias-locked：setrlimit %zu 页失败 errno=%d", lim, errno);
+    if (setrlimit(RLIMIT_MEMLOCK, &rl)) FAIL("%s：setrlimit %zu 页失败 errno=%d", tag, lim, errno);
     int fd = memfd_create("s2a-guest", 0);
-    if (fd < 0 || ftruncate(fd, (off_t)(8 * P))) FAIL("alias-locked：memfd 失败 errno=%d", errno);
+    if (fd < 0 || ftruncate(fd, (off_t)(8 * P))) FAIL("%s：memfd 失败 errno=%d", tag, errno);
     uint8_t *m = mmap(NULL, 8 * P, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0), *t = mmap(NULL, P, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (m == MAP_FAILED || t == MAP_FAILED) FAIL("alias-locked：mmap 失败 errno=%d", errno);
+    if (m == MAP_FAILED || t == MAP_FAILED) FAIL("%s：mmap 失败 errno=%d", tag, errno);
     for (size_t i = 0; i < 8 * P; i++) m[i] = (uint8_t)(i * 13 + i / P);
-    if (mlock(m + 5 * P, 2 * P)) FAIL("alias-locked：mlock 2 页失败 errno=%d（上限 %zu 页）", errno, lim);
+    if (mlock(m + 5 * P, 2 * P)) FAIL("%s：mlock 2 页失败 errno=%d（上限 %zu 页）", tag, errno, lim);
     void *r = mremap(m + 5 * P, 0, P, MREMAP_MAYMOVE | MREMAP_FIXED, t); const int re = errno;
     if (lim < 3 ? r != MAP_FAILED || re != EAGAIN : r == MAP_FAILED)
-        FAIL("alias-locked：前提不成立：上限 %zu 页、已锁 2 页时直接 mremap 锁住段 1 页 期望 %s → 实 %s errno %d", lim, lim < 3 ? "EAGAIN" : "成功", r == MAP_FAILED ? "失败" : "成功", r == MAP_FAILED ? re : 0);
+        FAIL("%s：前提不成立：上限 %zu 页、已锁 2 页时直接 mremap 锁住段 1 页 期望 %s → 实 %s errno %d", tag, lim, lim < 3 ? "EAGAIN" : "成功", r == MAP_FAILED ? "失败" : "成功", r == MAP_FAILED ? re : 0);
     munmap(t, P);
     const uint64_t a = (uint64_t)(uintptr_t)m; snap_region sr;
     const uint8_t *v = snap_plat_alias_ro(a, 6 * P);
-    if (!v) FAIL("alias-locked：锁住段建别名失败 步骤「%s」errno %d 段「%s」（上限 %zu 页），期望建得出", snap_plat_alias_step(snap_alias_why.step), snap_alias_why.err, snap_alias_why.line, lim);
-    if (memcmp(v, m, 6 * P)) FAIL("alias-locked：别名与原页不等（上限 %zu 页）", lim);
-    if (snap_plat_region_next((uint64_t)(uintptr_t)v, &sr) != 0 || sr.prot != 1) FAIL("alias-locked：别名 prot=%u，期望 1（只读）", sr.prot);
-    { const int lk = smaps_locked(a + 5 * P); if (lk != 1) FAIL("alias-locked：建别名后原锁住段 VmFlags 没有 lo（%d），期望仍锁着", lk); }
-    if (snap_plat_region_next(a + 5 * P, &sr) != 0 || sr.prot != 3) FAIL("alias-locked：建别名后原锁住段 prot=%u，期望 3", sr.prot);
+    if (!v) FAIL("%s：锁住段建别名失败 步骤「%s」errno %d 段「%s」（上限 %zu 页），期望建得出", tag, snap_plat_alias_step(snap_alias_why.step), snap_alias_why.err, snap_alias_why.line, lim);
+    if (memcmp(v, m, 6 * P)) FAIL("%s：别名与原页不等（上限 %zu 页）", tag, lim);
+    if (snap_plat_region_next((uint64_t)(uintptr_t)v, &sr) != 0 || sr.prot != 1) FAIL("%s：别名 prot=%u，期望 1（只读）", tag, sr.prot);
+    { const int lk = smaps_locked(a + 5 * P); if (lk != 1) FAIL("%s：建别名后原锁住段 VmFlags 没有 lo（%d），期望仍锁着", tag, lk); }
+    if (snap_plat_region_next(a + 5 * P, &sr) != 0 || sr.prot != 3) FAIL("%s：建别名后原锁住段 prot=%u，期望 3", tag, sr.prot);
     snap_plat_alias_free(v, 6 * P);
     return 0;
 }
-static int t_alias_locked(void) { return alias_locked(2); }
-static int t_alias_locked_roomy(void) { return alias_locked(4); }   // 负对照 ①：上限放宽到 4 页，不靠回退也建得出（修前即绿）
+static int t_alias_locked(void) { return alias_locked("alias-locked", 2); }
+static int t_alias_locked_roomy(void) { return alias_locked("alias-locked-roomy", 4); }   // 负对照 ①：上限放宽到 4 页，不靠回退也建得出（修前即绿）
+// ---- 旧内核的 mremap 顺序（链接时 -Wl,--wrap=mremap，run_snap_plat.py）----
+// v6.16 及以前，带 MREMAP_FIXED 的 mremap 先 do_munmap 目标、再查 mlock_future_ok 等（v6.17 起先查后解）：失败返回时目标已是空洞。
+//   12-19 小米真机 D2（惊奇，5ed94ecac）：锁页段回 EAGAIN 时占位已被解掉，拷贝回退的 mprotect 在空洞上回 ENOMEM（errno 12），整次存档放弃。
+//   主机内核是新顺序，这里按开关模拟：g_mr_old = 1 时带 FIXED 的 mremap 失败就先解掉目标再回原 errno；
+//   g_mr_move = 1 / 2：第 g_mr_nth 次「旧长 = 新长、带 FIXED」（挪进占位）先解目标再回 ENOMEM，2 另模拟别的线程随即在空洞里 mmap 了自己的页；
+//   g_mr_d0 记第一次挪进的目标（占位起点）。其余透传
+static int g_mr_old, g_mr_move, g_mr_nth = 1, g_mr_moves;
+static void *g_mr_t, *g_mr_d, *g_mr_d0; static size_t g_mr_n;
+void *__real_mremap(void *old, size_t os, size_t ns, int fl, ...);
+void *__wrap_mremap(void *old, size_t os, size_t ns, int fl, ...) {
+    void *d = NULL;
+    if (fl & MREMAP_FIXED) { va_list ap; va_start(ap, fl); d = va_arg(ap, void *); va_end(ap); }
+    if (g_mr_move && (fl & MREMAP_FIXED) && os && os == ns && !g_mr_moves++) g_mr_d0 = d;
+    if (g_mr_move && (fl & MREMAP_FIXED) && os && os == ns && g_mr_moves == g_mr_nth) {
+        g_mr_t = old; g_mr_d = d; g_mr_n = ns; munmap(d, ns);
+        if (g_mr_move == 2) {   // 共享匿名：不与相邻段合并，VMA 数可数
+            void *f = mmap(d, ns, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+            if (f == d) memset(f, 0x77, ns); }
+        errno = ENOMEM; return MAP_FAILED;
+    }
+    void *r = (fl & MREMAP_FIXED) ? __real_mremap(old, os, ns, fl, d) : __real_mremap(old, os, ns, fl);
+    if (r == MAP_FAILED && g_mr_old && (fl & MREMAP_FIXED)) { int e = errno; munmap(d, ns); errno = e; }
+    return r;
+}
+static int is_mapped(const void *p) { return msync((void *)((uintptr_t)p & ~(uintptr_t)(sysconf(_SC_PAGESIZE) - 1)), 1, MS_ASYNC) == 0; }
+static long maps_lines(void) { long n = 0, mx; snap_plat_vma_count(&n, &mx); return n; }
+// 旧内核顺序 + 锁页超额：锁页段在别处建副本回 EAGAIN、不碰占位，拷贝回退照常；5ed94ecac（单次带 FIXED）红在 errno 12
+static int t_alias_locked_oldkernel(void) { g_mr_old = 1; return alias_locked("alias-locked-oldkernel", 2); }
+static int t_alias_locked_oldkernel_roomy(void) { g_mr_old = 1; return alias_locked("alias-locked-oldkernel-roomy", 4); }   // 负对照 ①：上限 4 页，不走回退，修前即绿
+// 挪进占位那一步失败（旧内核：目标已先被解掉）：回 NULL、步骤「挪进占位」、errno 原样；别处建的副本解掉；
+//   空洞补回占位后随整块一起解（take = 0：之后 d 处没有映射、VMA 数不变）；
+//   空洞已被别的线程占走（take = 1）：那段映射原样留着、内容不动，别的 VMA 数不变（多出来的只有它自己）。
+//   mid = 1：源切成三段（中段只读），第 2 段挪进失败、被占走：头段（已挪进的别名）和尾段（还没轮到的占位）都要解掉，只留中段
+static int alias_move_fail(const char *tag, int take, int mid) {
+    const size_t P = (size_t)sysconf(_SC_PAGESIZE), np = mid ? 3 : 4;
+    int fd = memfd_create("s2a-guest", 0);
+    if (fd < 0 || ftruncate(fd, (off_t)(np * P))) FAIL("%s：memfd 失败 errno=%d", tag, errno);
+    uint8_t *m = mmap(NULL, np * P, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) FAIL("%s：mmap 失败 errno=%d", tag, errno);
+    memset(m, 0x3C, np * P);
+    if (mid && mprotect(m + P, P, PROT_READ)) FAIL("%s：mprotect 失败 errno=%d", tag, errno);
+    const long v0 = maps_lines();
+    g_mr_move = take ? 2 : 1; g_mr_nth = mid ? 2 : 1;
+    const uint8_t *v = snap_plat_alias_ro((uint64_t)(uintptr_t)m, np * P); const int er = errno;
+    g_mr_move = 0;
+    if (v) FAIL("%s：挪进占位失败时建出了别名，期望 NULL", tag);
+    if (!g_mr_d) FAIL("%s：没走到挪进占位那一步", tag);
+    if (snap_alias_why.step != SNAP_ALIAS_MOVE || snap_alias_why.err != ENOMEM || er != ENOMEM)
+        FAIL("%s：失败原因 期望 步骤「%s」errno %d → 实 步骤「%s」errno %d / %d", tag, snap_plat_alias_step(SNAP_ALIAS_MOVE), ENOMEM, snap_plat_alias_step(snap_alias_why.step), snap_alias_why.err, er);
+    if (is_mapped(g_mr_t)) FAIL("%s：别处建的副本 %p 没解掉（泄漏）", tag, g_mr_t);
+    if (take) {
+        if (!is_mapped(g_mr_d)) FAIL("%s：别的线程占走空洞的映射 %p 被解掉了", tag, g_mr_d);
+        for (size_t i = 0; i < g_mr_n; i++) if (((volatile uint8_t *)g_mr_d)[i] != 0x77) FAIL("%s：别的线程的映射 +%zu 被改了", tag, i);
+        if (mid && is_mapped(g_mr_d0)) FAIL("%s：头段 %p（已挪进的别名）没解掉", tag, g_mr_d0);
+        if (mid && is_mapped((uint8_t *)g_mr_d + g_mr_n)) FAIL("%s：尾段 %p（还没轮到的占位）没解掉", tag, (void *)((uint8_t *)g_mr_d + g_mr_n));
+        if (maps_lines() != v0 + 1) FAIL("%s：VMA 数 %ld，期望 %ld（只多别的线程那一段）", tag, maps_lines(), v0 + 1);
+        munmap(g_mr_d, g_mr_n);
+    } else {
+        if (is_mapped(g_mr_d)) FAIL("%s：占位 %p 没随整块解掉", tag, g_mr_d);
+        if (maps_lines() != v0) FAIL("%s：VMA 数 %ld，期望 %ld（不留占位、不留副本）", tag, maps_lines(), v0);
+    }
+    return 0;
+}
+static int t_alias_move_fail(void) { return alias_move_fail("alias-move-fail", 0, 0); }
+static int t_alias_move_fail_taken(void) { return alias_move_fail("alias-move-fail-taken", 1, 0); }
+static int t_alias_move_fail_mid(void) { return alias_move_fail("alias-move-fail-mid", 1, 1); }
 
 // ---- 远端段（snap_far_none.c）与目录交换（snapdel.c）----
 int s2a_snap_busy(void) { return 0; }   // snapdel.c 的弱引用在 gcc 编译单元里按强引用处理，单测补一个
@@ -626,6 +693,8 @@ int main(int argc, char **argv) {
         {"res-unit", t_res_unit}, {"res-swap", t_res_swap}, {"region", t_region}, {"obj", t_obj}, {"alias", t_alias}, {"alias-span", t_alias_span}, {"probe", t_probe},
         {"region-16k", t_region_16k}, {"region-16k-code", t_region_16k_code}, {"region-16k-nodup", t_region_16k_nodup}, {"region-16k-tinycode", t_region_16k_tinycode}, {"alias-reserve-zero", t_alias_reserve_zero}, {"alias-private-data", t_alias_private_data},
         {"alias-locked", t_alias_locked}, {"alias-locked-roomy", t_alias_locked_roomy},
+        {"alias-locked-oldkernel", t_alias_locked_oldkernel}, {"alias-locked-oldkernel-roomy", t_alias_locked_oldkernel_roomy},
+        {"alias-move-fail", t_alias_move_fail}, {"alias-move-fail-taken", t_alias_move_fail_taken}, {"alias-move-fail-mid", t_alias_move_fail_mid},
         {"far-none-roundtrip", t_far_none_roundtrip}, {"far-none-reject", t_far_none_reject}, {"swap-in", t_swap_in},
         {"extent-memfd", t_extent_memfd}, {"extent-tail", t_extent_tail}, {"nocache", t_nocache}, {"clone", t_clone}, {"lz4", t_lz4},
     };

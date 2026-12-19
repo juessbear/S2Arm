@@ -317,14 +317,20 @@ static inline uint64_t snap_plat_fd_obj(int fd) {
 //   被 mlock 的共享段（VM_LOCKED：游戏音频内存池，GuestMemory.AudioPoolResident 挂着期间锁进物理内存）：mremap 旧长 0 从这种段复制时内核按
 //   RLIMIT_MEMLOCK 记账（mlock_future_ok），已锁 + 新长度超上限回 EAGAIN——按目前内核源码，mremap 回 EAGAIN 只有这一个来源。12-19 小米真机 D2（惊奇）
 //   块 [0x2084000000, 0x20847d8000) 尾 8 KB 落进 56 KB 的锁住段，回 EAGAIN、整次存档放弃。这种段同样按拷贝放进占位（锁住的页常驻，拷贝读得到；
-//   段里有被写跟踪设成不可访问的页时 process_vm_readv 回 EFAULT，照旧放弃）；拷不满时步骤记「mremap」、errno 记拷贝的。其余 errno 原样打红，不拷
+//   段里有被写跟踪设成不可访问的页时 process_vm_readv 回 EFAULT，照旧放弃）；拷不满时步骤记「锁页段改拷贝」、errno 记拷贝的。其余 errno 原样打红，不拷。
+//   共享段分两步：先不带 MREMAP_FIXED 在别处建副本，再「旧长 = 新长、带 FIXED」挪进占位。v6.16 及以前的内核带 FIXED 时先 do_munmap 目标、
+//   再查 mlock_future_ok 等（v6.17 起先查后解）：原先一步到位，回 EAGAIN 时占位里那段已是空洞，拷贝回退的 mprotect 在空洞上回 ENOMEM
+//   （12-19 小米真机 D2，5ed94ecac：同一锁页段、errno 12）。不带 FIXED 失败不碰任何映射；挪进时旧长 = 新长，内核在查锁页额度之前就放行。
+//   挪进失败（旧内核上目标已先被解掉）：解掉副本，按 MAP_FIXED_NOREPLACE 把空洞补回占位、随整块一起解；补不回（EEXIST：占位还在，
+//   或空洞已被别的线程 mmap 占走，两者分不清）就不碰这一段，整块收尾时绕开它——宁可漏 len 字节 PROT_NONE 地址空间（另占 1 个 VMA），也不解掉别人的映射
 // 最近一次建别名失败的原因（本线程；dump_mem 打红时读，定因用）：哪一步、errno、请求的 [addr, addr + n)、出事那一段的 maps 原样行（占位 / mprotect 失败时为空）
-enum { SNAP_ALIAS_OK = 0, SNAP_ALIAS_RESERVE, SNAP_ALIAS_MAPS, SNAP_ALIAS_PRIVATE, SNAP_ALIAS_MREMAP, SNAP_ALIAS_MPROTECT };
+enum { SNAP_ALIAS_OK = 0, SNAP_ALIAS_RESERVE, SNAP_ALIAS_MAPS, SNAP_ALIAS_PRIVATE, SNAP_ALIAS_MREMAP, SNAP_ALIAS_MPROTECT, SNAP_ALIAS_LOCKCOPY, SNAP_ALIAS_MOVE };
 typedef struct { int step, err; uint64_t addr, n; char line[256]; } snap_alias_fail;
 static _Thread_local snap_alias_fail snap_alias_why;
 static inline const char *snap_plat_alias_step(int step) {
-    static const char *const s[] = { "无", "占位 mmap", "读 /proc/self/maps", "私有段（只能别名共享段）", "mremap", "整块改只读 mprotect" };
-    return step >= 0 && step <= SNAP_ALIAS_MPROTECT ? s[step] : "?";
+    static const char *const s[] = { "无", "占位 mmap", "读 /proc/self/maps", "私有段（只能别名共享段）", "mremap", "整块改只读 mprotect",
+                                     "锁页段改拷贝（mremap 回 EAGAIN）", "副本挪进占位 mremap" };
+    return step >= 0 && step <= SNAP_ALIAS_MOVE ? s[step] : "?";
 }
 static inline const uint8_t *snap_plat_alias_fail_at(int step, int er, uint64_t addr, uint64_t n, const char *line) {
     snap_alias_why.step = step; snap_alias_why.err = er; snap_alias_why.addr = addr; snap_alias_why.n = n;
@@ -332,6 +338,9 @@ static inline const uint8_t *snap_plat_alias_fail_at(int step, int er, uint64_t 
     size_t k = strlen(snap_alias_why.line); if (k && snap_alias_why.line[k - 1] == '\n') snap_alias_why.line[k - 1] = 0;
     errno = er; return NULL;
 }
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000   // 内核 4.17 起；更老的内核当提示、不按原址给，按「补不回」处理
+#endif
 // [at, at + len) 按拷贝放进占位 d（先改读写，随整块一起改只读）：拷满回 0，否则回 errno（拷不满记 EFAULT）
 static inline int snap_plat_alias_copy(uint8_t *d, uint64_t at, size_t len) {
     struct iovec lv = { d, len }, rv = { (void *)(uintptr_t)at, len };
@@ -343,6 +352,7 @@ static inline const uint8_t *snap_plat_alias_ro(uint64_t addr, uint64_t n) {
     if (dst == MAP_FAILED) return snap_plat_alias_fail_at(SNAP_ALIAS_RESERVE, errno, addr, n, NULL);
     FILE *f = fopen("/proc/self/maps", "re");
     uint64_t at = addr, end = addr + n; int ok = f != NULL, er = f ? EINVAL : errno, step = f ? SNAP_ALIAS_OK : SNAP_ALIAS_MAPS; char *line = NULL; size_t cap = 0;
+    uint8_t *keep = NULL; size_t keep_n = 0;   // 挪进失败、空洞补不回的那一段：收尾不解（见上）
     while (ok && at < end && getline(&line, &cap, f) > 0) {
         unsigned long long l, h, ino; char perm[5];
         if (sscanf(line, "%llx-%llx %4s %*x %*x:%*x %llu", &l, &h, perm, &ino) != 4 || h <= at) continue;
@@ -355,17 +365,26 @@ static inline const uint8_t *snap_plat_alias_ro(uint64_t addr, uint64_t n) {
             }
             at = e; continue;   // 保留占位：留零
         }
-        if (mremap((void *)(uintptr_t)at, 0, (size_t)(e - at), MREMAP_MAYMOVE | MREMAP_FIXED, dst + (at - addr)) == MAP_FAILED) {
+        uint8_t *d = dst + (at - addr); size_t len = (size_t)(e - at);
+        void *t = mremap((void *)(uintptr_t)at, 0, len, MREMAP_MAYMOVE);   // 副本建在别处（见上：不带 FIXED，失败不碰占位）
+        if (t == MAP_FAILED) {
             er = errno;   // EAGAIN = 被 mlock 的段超 RLIMIT_MEMLOCK（见上）：按拷贝放进占位
-            if (er != EAGAIN || (er = snap_plat_alias_copy(dst + (at - addr), at, (size_t)(e - at)))) { ok = 0; step = SNAP_ALIAS_MREMAP; break; }
+            if (er != EAGAIN) { ok = 0; step = SNAP_ALIAS_MREMAP; break; }
+            if ((er = snap_plat_alias_copy(d, at, len))) { ok = 0; step = SNAP_ALIAS_LOCKCOPY; break; }
+        } else if (mremap(t, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, d) == MAP_FAILED) {
+            er = errno; munmap(t, len); ok = 0; step = SNAP_ALIAS_MOVE;
+            void *r = mmap(d, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+            if (r != d) { if (r != MAP_FAILED) munmap(r, len); keep = d; keep_n = len; }
+            break;
         }
         at = e;
     }
     if (f) fclose(f);
     if (ok && !mprotect(dst, (size_t)n, PROT_READ)) { free(line); return dst; }
     if (ok) { er = errno; step = SNAP_ALIAS_MPROTECT; }
-    munmap(dst, (size_t)n);
-    snap_plat_alias_fail_at(step, er, addr, n, step == SNAP_ALIAS_PRIVATE || step == SNAP_ALIAS_MREMAP ? line : NULL);
+    if (keep_n) { munmap(dst, (size_t)(keep - dst)); munmap(keep + keep_n, (size_t)(dst + n - (keep + keep_n))); }
+    else munmap(dst, (size_t)n);
+    snap_plat_alias_fail_at(step, er, addr, n, step != SNAP_ALIAS_MPROTECT ? line : NULL);
     free(line); errno = er;
     return NULL;
 }
