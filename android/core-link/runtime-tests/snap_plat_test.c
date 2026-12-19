@@ -8,12 +8,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/capability.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #define FAIL(...) do { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); return 1; } while (0)
@@ -365,6 +368,50 @@ static int t_alias_private_data(void) {
     }
     return 0;
 }
+// 被 mlock 的共享段（12-19 小米真机 D2，惊奇：游戏音频内存池由 GuestMemory.AudioPoolResident 锁进物理内存，VM_LOCKED 把同一 memfd 切成单独一段）：
+//   mremap 旧长 0 从 VM_LOCKED 段复制时内核按 RLIMIT_MEMLOCK 记账（mlock_future_ok），已锁 + 新长度超上限回 EAGAIN，别名建不出、整次存档放弃。
+//   造同样的形状：memfd 共享 8 页、锁第 5–6 页、上限 lim 页；别名 [0, 6 页)，块尾落进锁住段 1 页（已锁 2 + 新 1 = 3 页）。
+//   先核前提（直接 mremap 那一页：上限 2 页回 EAGAIN、上限 4 页成功），证明用例真由 memlock 触发；再要求别名建得出、逐字节相等、只读，原段仍锁着
+//   门禁以 root 跑时有 CAP_IPC_LOCK、不受上限，先从本进程的有效 / 允许集里去掉它
+static int smaps_locked(uint64_t a) {   // a 所在段的 VmFlags 含 lo 回 1，不含回 0，找不到回 -1
+    FILE *f = fopen("/proc/self/smaps", "re"); if (!f) return -1;
+    char ln[512]; int in = 0, r = -1; unsigned long long l, h;
+    while (fgets(ln, sizeof ln, f)) {
+        if (sscanf(ln, "%llx-%llx ", &l, &h) == 2) { in = a >= l && a < h; continue; }
+        if (in && !strncmp(ln, "VmFlags:", 8)) { r = strstr(ln, " lo") != NULL; break; }
+    }
+    fclose(f); return r;
+}
+static int alias_locked(size_t lim) {
+    const size_t P = (size_t)sysconf(_SC_PAGESIZE);
+    struct __user_cap_header_struct ch = { _LINUX_CAPABILITY_VERSION_3, 0 }; struct __user_cap_data_struct cd[2];
+    if (syscall(SYS_capget, &ch, cd)) FAIL("alias-locked：capget 失败 errno=%d", errno);
+    cd[0].effective &= ~(1u << CAP_IPC_LOCK); cd[0].permitted &= ~(1u << CAP_IPC_LOCK);
+    if (syscall(SYS_capset, &ch, cd)) FAIL("alias-locked：capset 去 CAP_IPC_LOCK 失败 errno=%d", errno);
+    struct rlimit rl = { lim * P, lim * P };
+    if (setrlimit(RLIMIT_MEMLOCK, &rl)) FAIL("alias-locked：setrlimit %zu 页失败 errno=%d", lim, errno);
+    int fd = memfd_create("s2a-guest", 0);
+    if (fd < 0 || ftruncate(fd, (off_t)(8 * P))) FAIL("alias-locked：memfd 失败 errno=%d", errno);
+    uint8_t *m = mmap(NULL, 8 * P, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0), *t = mmap(NULL, P, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED || t == MAP_FAILED) FAIL("alias-locked：mmap 失败 errno=%d", errno);
+    for (size_t i = 0; i < 8 * P; i++) m[i] = (uint8_t)(i * 13 + i / P);
+    if (mlock(m + 5 * P, 2 * P)) FAIL("alias-locked：mlock 2 页失败 errno=%d（上限 %zu 页）", errno, lim);
+    void *r = mremap(m + 5 * P, 0, P, MREMAP_MAYMOVE | MREMAP_FIXED, t); const int re = errno;
+    if (lim < 3 ? r != MAP_FAILED || re != EAGAIN : r == MAP_FAILED)
+        FAIL("alias-locked：前提不成立：上限 %zu 页、已锁 2 页时直接 mremap 锁住段 1 页 期望 %s → 实 %s errno %d", lim, lim < 3 ? "EAGAIN" : "成功", r == MAP_FAILED ? "失败" : "成功", r == MAP_FAILED ? re : 0);
+    munmap(t, P);
+    const uint64_t a = (uint64_t)(uintptr_t)m; snap_region sr;
+    const uint8_t *v = snap_plat_alias_ro(a, 6 * P);
+    if (!v) FAIL("alias-locked：锁住段建别名失败 步骤「%s」errno %d 段「%s」（上限 %zu 页），期望建得出", snap_plat_alias_step(snap_alias_why.step), snap_alias_why.err, snap_alias_why.line, lim);
+    if (memcmp(v, m, 6 * P)) FAIL("alias-locked：别名与原页不等（上限 %zu 页）", lim);
+    if (snap_plat_region_next((uint64_t)(uintptr_t)v, &sr) != 0 || sr.prot != 1) FAIL("alias-locked：别名 prot=%u，期望 1（只读）", sr.prot);
+    { const int lk = smaps_locked(a + 5 * P); if (lk != 1) FAIL("alias-locked：建别名后原锁住段 VmFlags 没有 lo（%d），期望仍锁着", lk); }
+    if (snap_plat_region_next(a + 5 * P, &sr) != 0 || sr.prot != 3) FAIL("alias-locked：建别名后原锁住段 prot=%u，期望 3", sr.prot);
+    snap_plat_alias_free(v, 6 * P);
+    return 0;
+}
+static int t_alias_locked(void) { return alias_locked(2); }
+static int t_alias_locked_roomy(void) { return alias_locked(4); }   // 负对照 ①：上限放宽到 4 页，不靠回退也建得出（修前即绿）
 
 // ---- 远端段（snap_far_none.c）与目录交换（snapdel.c）----
 int s2a_snap_busy(void) { return 0; }   // snapdel.c 的弱引用在 gcc 编译单元里按强引用处理，单测补一个
@@ -578,6 +625,7 @@ int main(int argc, char **argv) {
         {"exe", t_exe}, {"free", t_free}, {"footprint", t_footprint}, {"program-id", t_program_id}, {"mem-avail", t_mem_avail},
         {"res-unit", t_res_unit}, {"res-swap", t_res_swap}, {"region", t_region}, {"obj", t_obj}, {"alias", t_alias}, {"alias-span", t_alias_span}, {"probe", t_probe},
         {"region-16k", t_region_16k}, {"region-16k-code", t_region_16k_code}, {"region-16k-nodup", t_region_16k_nodup}, {"region-16k-tinycode", t_region_16k_tinycode}, {"alias-reserve-zero", t_alias_reserve_zero}, {"alias-private-data", t_alias_private_data},
+        {"alias-locked", t_alias_locked}, {"alias-locked-roomy", t_alias_locked_roomy},
         {"far-none-roundtrip", t_far_none_roundtrip}, {"far-none-reject", t_far_none_reject}, {"swap-in", t_swap_in},
         {"extent-memfd", t_extent_memfd}, {"extent-tail", t_extent_tail}, {"nocache", t_nocache}, {"clone", t_clone}, {"lz4", t_lz4},
     };

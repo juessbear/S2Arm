@@ -313,7 +313,11 @@ static inline uint64_t snap_plat_fd_obj(int fd) {
 //   最后随整块一起改只读。安卓窗口里 TLS/IO 区（TLR 页、TLS 块 / 线程对象）与栈区是私有匿名（svc_mem.c s2a_tlr_alloc / 主线程栈 / MapMemory 拷贝路径：
 //   安卓 GUEST_COMMIT 为空，直接 mprotect 窗口占位；栈区不迁 memfd 见 #1217 Q8），12-18 小米真机窗口起点的 TLR 页 rw-p 16 KB 建不出别名，每次存档都放弃。
 //   拷贝与别名读到的相同：私有页不受宿主写跟踪改权限（跟踪只管 memfd 背板页），游戏线程在 dump_mem 读完之前一直冻住。
-//   拷不满（段不可读等，process_vm_readv 回 EFAULT）：回 NULL，步骤记「私有段」、errno 原样，调用方放弃这次存档，不存成零
+//   拷不满（段不可读等，process_vm_readv 回 EFAULT）：回 NULL，步骤记「私有段」、errno 原样，调用方放弃这次存档，不存成零。
+//   被 mlock 的共享段（VM_LOCKED：游戏音频内存池，GuestMemory.AudioPoolResident 挂着期间锁进物理内存）：mremap 旧长 0 从这种段复制时内核按
+//   RLIMIT_MEMLOCK 记账（mlock_future_ok），已锁 + 新长度超上限回 EAGAIN——按目前内核源码，mremap 回 EAGAIN 只有这一个来源。12-19 小米真机 D2（惊奇）
+//   块 [0x2084000000, 0x20847d8000) 尾 8 KB 落进 56 KB 的锁住段，回 EAGAIN、整次存档放弃。这种段同样按拷贝放进占位（锁住的页常驻，拷贝读得到；
+//   段里有被写跟踪设成不可访问的页时 process_vm_readv 回 EFAULT，照旧放弃）；拷不满时步骤记「mremap」、errno 记拷贝的。其余 errno 原样打红，不拷
 // 最近一次建别名失败的原因（本线程；dump_mem 打红时读，定因用）：哪一步、errno、请求的 [addr, addr + n)、出事那一段的 maps 原样行（占位 / mprotect 失败时为空）
 enum { SNAP_ALIAS_OK = 0, SNAP_ALIAS_RESERVE, SNAP_ALIAS_MAPS, SNAP_ALIAS_PRIVATE, SNAP_ALIAS_MREMAP, SNAP_ALIAS_MPROTECT };
 typedef struct { int step, err; uint64_t addr, n; char line[256]; } snap_alias_fail;
@@ -328,6 +332,12 @@ static inline const uint8_t *snap_plat_alias_fail_at(int step, int er, uint64_t 
     size_t k = strlen(snap_alias_why.line); if (k && snap_alias_why.line[k - 1] == '\n') snap_alias_why.line[k - 1] = 0;
     errno = er; return NULL;
 }
+// [at, at + len) 按拷贝放进占位 d（先改读写，随整块一起改只读）：拷满回 0，否则回 errno（拷不满记 EFAULT）
+static inline int snap_plat_alias_copy(uint8_t *d, uint64_t at, size_t len) {
+    struct iovec lv = { d, len }, rv = { (void *)(uintptr_t)at, len };
+    ssize_t got = mprotect(d, len, PROT_READ | PROT_WRITE) ? -1 : process_vm_readv(getpid(), &lv, 1, &rv, 1, 0);
+    return got == (ssize_t)len ? 0 : got < 0 ? errno : EFAULT;
+}
 static inline const uint8_t *snap_plat_alias_ro(uint64_t addr, uint64_t n) {
     uint8_t *dst = mmap(NULL, (size_t)n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (dst == MAP_FAILED) return snap_plat_alias_fail_at(SNAP_ALIAS_RESERVE, errno, addr, n, NULL);
@@ -341,14 +351,14 @@ static inline const uint8_t *snap_plat_alias_ro(uint64_t addr, uint64_t n) {
         uint64_t e = h < end ? h : end;
         if (perm[3] != 's') {
             if (strcmp(perm, "---p") || ino) {   // 有数据的私有段：拷进占位
-                uint8_t *d = dst + (at - addr); size_t len = (size_t)(e - at);
-                struct iovec lv = { d, len }, rv = { (void *)(uintptr_t)at, len };
-                ssize_t got = mprotect(d, len, PROT_READ | PROT_WRITE) ? -1 : process_vm_readv(getpid(), &lv, 1, &rv, 1, 0);
-                if (got != (ssize_t)len) { er = got < 0 ? errno : EFAULT; ok = 0; step = SNAP_ALIAS_PRIVATE; break; }
+                if ((er = snap_plat_alias_copy(dst + (at - addr), at, (size_t)(e - at)))) { ok = 0; step = SNAP_ALIAS_PRIVATE; break; }
             }
             at = e; continue;   // 保留占位：留零
         }
-        if (mremap((void *)(uintptr_t)at, 0, (size_t)(e - at), MREMAP_MAYMOVE | MREMAP_FIXED, dst + (at - addr)) == MAP_FAILED) { er = errno; ok = 0; step = SNAP_ALIAS_MREMAP; break; }
+        if (mremap((void *)(uintptr_t)at, 0, (size_t)(e - at), MREMAP_MAYMOVE | MREMAP_FIXED, dst + (at - addr)) == MAP_FAILED) {
+            er = errno;   // EAGAIN = 被 mlock 的段超 RLIMIT_MEMLOCK（见上）：按拷贝放进占位
+            if (er != EAGAIN || (er = snap_plat_alias_copy(dst + (at - addr), at, (size_t)(e - at)))) { ok = 0; step = SNAP_ALIAS_MREMAP; break; }
+        }
         at = e;
     }
     if (f) fclose(f);
