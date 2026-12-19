@@ -1,14 +1,14 @@
 // 即时存档（安卓 / 鸿蒙回放核，阶段 4a）：rp_entry.c 末尾在 rp_frec.inc 之后包含，复用帧录的写法（frec_state_write / frec_shadow_write /
 //   frec_sources_write / frec_gputex_cb）。存档目录里的图形文件沿用苹果的 gfx_*.bin 名字，内容是安卓自己的格式；gfx_live.bin 魔数 "RSL1"
 //   与苹果（0x31534E4E）不同，拿苹果快照来恢复会被拒。调用方（android/native/nvn/nvn_snap_android.c）在冻结之后、不持提交锁时调。
-// 本局有活着的稀疏虚拟池时存不了（安卓虚拟池存取留给阶段 4b）：在排空、读回、写任何文件之前打红失败。
-int nvn_vpool_live_count(void) __attribute__((weak));   // hle_nvn.c 安卓段
+// 虚拟池（稀疏）：gfx_vpool.bin 由 hle_nvn.c 安卓段 s2a_hle_vpool_save 存，在写链第一个；存不了（池不在虚拟池区、物理池已收尾等）它在写任何字节前打红、回 -1，
+//   目录里只剩这一个 0 字节文件。恢复在池表（gfx_rp.bin）之后同址重建，再登记回放缓冲别名。
 uint64_t nvn_serial_now(void) __attribute__((weak));   // hle_nvn.c
 void s2a_snap_arena_get(uint64_t *base, uint64_t *used, uint64_t *vused) __attribute__((weak));   // runtime/src/cmd_arena_cut.inc
 int nvn2_snap_gs_save(FILE *f) __attribute__((weak));   // nvn2.c（Switch 2 图形系统启动记账）
 int rp_res_gpu_tex_each(void (*cb)(void *ctx, const tex_t *t), void *ctx);   // rp_res.c
 
-enum { RP_SNAP_LIVE_MAGIC = 0x314C5352u /* "RSL1" */, RP_SNAP_LIVE_VER = 1 };
+enum { RP_SNAP_LIVE_MAGIC = 0x314C5352u /* "RSL1" */, RP_SNAP_LIVE_VER = 2 /* 2：多了 gfx_vpool.bin，不兼容版本 1 */ };
 struct rp_snap_live { uint32_t magic, ver; uint64_t fence, ticket, frame, serial, ca_base, ca_used, va_used; };   // gfx_live.bin，64 字节
 
 // 解码器状态的存 / 读由 nvn2_codec.c 开局时登记过来（强定义，盖过它那边的弱空实现；不直接引用：回放核单测不链视频解码模块）
@@ -49,22 +49,22 @@ static int rs_w_gpu(FILE *f, void *ctx) {
     if (ne < 0) return rs_red("只在 GPU 上的贴图清单分配不了（rp_res_gpu_tex_each），GPU 贴图一份没存");
     return gt->e;
 }
+static int rs_w_vpool(FILE *f, void *ctx) { const int n = s2a_hle_vpool_save(f); *(int *)ctx = n; return n < 0 ? -1 : 0; }
 static int rs_w_gs(FILE *f, void *ctx) { (void)ctx; return nvn2_snap_gs_save(f) ? -1 : 0; }
 static int rs_w_codec(FILE *f, void *ctx) { const int n = g_snap_codec_save(f); *(int *)ctx = n; return n < 0 ? -1 : 0; }
 
 int rp_snap_save(const char *dir) {
     const uint64_t t0 = rs_now();
-    if (!nvn_vpool_live_count) return rs_red("没链进 nvn_vpool_live_count，查不了本局有没有稀疏虚拟池");
-    { const int nv = nvn_vpool_live_count(); if (nv > 0) return rs_red("本局有 %d 个稀疏虚拟池，安卓图形存档还存不了（阶段 4b）", nv); }
     if (rp_snap_drain(5000000000ull)) return -1;   // 已打红：卡在哪一类
     const uint64_t t_drain = rs_now();
-    if (!hle_snap_save || !s2a_hle_pk_save || !s2a_hle_cmdshadow_list || !s2a_source_export || !nvn_gva_snapshot || !nvn_serial_now || !s2a_snap_arena_get || !s2a_mem_mapped)
-        return rs_red("缺件：%s%s%s%s%s%s%s%s没链进来", hle_snap_save ? "" : "hle_snap_save ", s2a_hle_pk_save ? "" : "s2a_hle_pk_save ", s2a_hle_cmdshadow_list ? "" : "s2a_hle_cmdshadow_list ",
+    if (!hle_snap_save || !s2a_hle_pk_save || !s2a_hle_cmdshadow_list || !s2a_source_export || !nvn_gva_snapshot || !nvn_serial_now || !s2a_snap_arena_get || !s2a_mem_mapped || !s2a_hle_vpool_save)
+        return rs_red("缺件：%s%s%s%s%s%s%s%s%s没链进来", hle_snap_save ? "" : "hle_snap_save ", s2a_hle_pk_save ? "" : "s2a_hle_pk_save ", s2a_hle_cmdshadow_list ? "" : "s2a_hle_cmdshadow_list ",
                       s2a_source_export ? "" : "s2a_source_export ", nvn_gva_snapshot ? "" : "nvn_gva_snapshot ", nvn_serial_now ? "" : "nvn_serial_now ", s2a_snap_arena_get ? "" : "s2a_snap_arena_get ",
-                      s2a_mem_mapped ? "" : "s2a_mem_mapped ");
+                      s2a_mem_mapped ? "" : "s2a_mem_mapped ", s2a_hle_vpool_save ? "" : "s2a_hle_vpool_save ");
     struct rp_snap_live lv = {RP_SNAP_LIVE_MAGIC, RP_SNAP_LIVE_VER, nvn_be_last_fence(), rp_present_ticket_now(), __atomic_load_n(&g_frame, __ATOMIC_RELAXED), nvn_serial_now(), 0, 0, 0};
     s2a_snap_arena_get(&lv.ca_base, &lv.ca_used, &lv.va_used);
-    if (rs_file(dir, "gfx_live.bin", rs_w_live, &lv) || rs_file(dir, "gfx_rp.bin", rs_w_rp, NULL) || rs_file(dir, "gfx_hle.bin", rs_w_hle, NULL) ||
+    int nvp = 0;
+    if (rs_file(dir, "gfx_vpool.bin", rs_w_vpool, &nvp) || rs_file(dir, "gfx_live.bin", rs_w_live, &lv) || rs_file(dir, "gfx_rp.bin", rs_w_rp, NULL) || rs_file(dir, "gfx_hle.bin", rs_w_hle, NULL) ||
         rs_file(dir, "gfx_progkeys.bin", rs_w_pk, NULL) || rs_file(dir, "gfx_shadow.bin", rs_w_shadow, NULL) || rs_file(dir, "gfx_sources.bin", rs_w_sources, NULL) ||
         rs_file(dir, "gfx_texaddr.bin", rs_w_texaddr, NULL))
         return -1;
@@ -76,8 +76,8 @@ int rp_snap_save(const char *dir) {
     if (nvn2_snap_gs_save && rs_file(dir, "gfx_gs.bin", rs_w_gs, NULL)) return -1;
     if (g_snap_codec_save && rs_file(dir, "gfx_codec.bin", rs_w_codec, &nc)) return -1;
     const uint64_t t1 = rs_now();
-    char m[600]; snprintf(m, sizeof m, "%s即时存档：安卓图形层 排空 %.1f 毫秒、GPU 贴图 %u 份 %llu MB（读不回 %u 份）、读回 %.1f 毫秒、总 %.1f 毫秒%s", gt.bad ? "【红】" : "",
-                          (double)(t_drain - t0) / 1e6, gt.n, (unsigned long long)(gt.bytes >> 20), gt.bad, (double)(t_rb1 - t_rb0) / 1e6, (double)(t1 - t0) / 1e6,
+    char m[600]; snprintf(m, sizeof m, "%s即时存档：安卓图形层 排空 %.1f 毫秒、GPU 贴图 %u 份 %llu MB（读不回 %u 份）、读回 %.1f 毫秒、总 %.1f 毫秒、虚拟池 %d 个（虚拟池区已切 %llu MB）%s", gt.bad ? "【红】" : "",
+                          (double)(t_drain - t0) / 1e6, gt.n, (unsigned long long)(gt.bytes >> 20), gt.bad, (double)(t_rb1 - t_rb0) / 1e6, (double)(t1 - t0) / 1e6, nvp, (unsigned long long)(lv.va_used >> 20),
                           gt.bad ? "（读不回的恢复后从空白开始，前 8 张逐张见上面的红行）" : "");
     nvn_plat_log(gt.bad ? NVN_PLAT_LOG_RED : NVN_PLAT_LOG_INFO, "snap", m);
     if (nc > 0) { char b[80]; snprintf(b, sizeof b, "即时存档：视频解码器 %d 个", nc); nvn_plat_log(NVN_PLAT_LOG_INFO, "snap", b); }
@@ -100,15 +100,19 @@ static FILE *rs_open(const char *dir, const char *name, uint32_t magic, int step
     return f;
 }
 static int rs_has(const char *dir, const char *name) { char p[1200]; snprintf(p, sizeof p, "%s/%s", dir, name); return access(p, F_OK) == 0; }
+// 池表载回时每个池的写跟踪登记：虚拟池区里的池（虚拟池的物理段存储）不加——虚拟池映射（页表段 / 别名段）由 hle_nvn.c 重建，运行时 vrun_set 同样不对它们加写跟踪
+static void rs_pool_track(const void *mem, uint64_t size) { if (s2a_vp_arena_has(mem, size)) return; play_pool_track(mem, size); }
 static const void *rs_tex_lookup(uint64_t ser) { return rp_tex_live_addr(ser); }   // hle_snap_ft_restore 要的签名
 
 int rp_snap_restore(const char *dir) {
     if (!s2a_window_get || !s2a_snap_arena_get || !nvn_serial_floor || !s2a_snap_arena_set || !s2a_cmd_arena_has || !hle_snap_restore || !s2a_hle_pk_load ||
-        !nvn_dirty_add_range || !nvn_gva_restore || !s2a_source_keep || !s2a_source_pin_key || !hle_snap_ft_restore || !s2a_mem_mapped || !nvn_hle_submit_lock || !nvn_hle_submit_unlock)
-        return rs_red("恢复缺件：%s%s%s%s%s%s%s%s%s%s%s%s%s%s没链进来", s2a_window_get ? "" : "s2a_window_get ", s2a_snap_arena_get ? "" : "s2a_snap_arena_get ", nvn_serial_floor ? "" : "nvn_serial_floor ",
+        !nvn_dirty_add_range || !nvn_gva_restore || !s2a_source_keep || !s2a_source_pin_key || !hle_snap_ft_restore || !s2a_mem_mapped || !nvn_hle_submit_lock || !nvn_hle_submit_unlock ||
+        !s2a_hle_vpool_load || !s2a_hle_vpool_alias_replay || !s2a_vp_arena_has)
+        return rs_red("恢复缺件：%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s没链进来", s2a_window_get ? "" : "s2a_window_get ", s2a_snap_arena_get ? "" : "s2a_snap_arena_get ", nvn_serial_floor ? "" : "nvn_serial_floor ",
                       s2a_snap_arena_set ? "" : "s2a_snap_arena_set ", s2a_cmd_arena_has ? "" : "s2a_cmd_arena_has ", hle_snap_restore ? "" : "hle_snap_restore ", s2a_hle_pk_load ? "" : "s2a_hle_pk_load ",
                       nvn_dirty_add_range ? "" : "nvn_dirty_add_range ", nvn_gva_restore ? "" : "nvn_gva_restore ", s2a_source_keep ? "" : "s2a_source_keep ", s2a_source_pin_key ? "" : "s2a_source_pin_key ",
-                      hle_snap_ft_restore ? "" : "hle_snap_ft_restore ", s2a_mem_mapped ? "" : "s2a_mem_mapped ", nvn_hle_submit_lock && nvn_hle_submit_unlock ? "" : "nvn_hle_submit_lock/unlock ");
+                      hle_snap_ft_restore ? "" : "hle_snap_ft_restore ", s2a_mem_mapped ? "" : "s2a_mem_mapped ", nvn_hle_submit_lock && nvn_hle_submit_unlock ? "" : "nvn_hle_submit_lock/unlock ",
+                      s2a_hle_vpool_load ? "" : "s2a_hle_vpool_load ", s2a_hle_vpool_alias_replay ? "" : "s2a_hle_vpool_alias_replay ", s2a_vp_arena_has ? "" : "s2a_vp_arena_has ");
     uint64_t wb = 0, ws = 0; s2a_window_get(&wb, &ws);   // 后面各步都用这一份窗口
     // ① 计数器：魔数 / 版本、命令记录区基址（影子块要按原址放回）、序号下限
     struct rp_snap_live lv;
@@ -142,9 +146,14 @@ int rp_snap_restore(const char *dir) {
       const int r = hle_snap_restore(f); fclose(f); if (r) return rs_red("恢复第 3 步：gfx_hle.bin 载不回（hle_snap_restore %d）", r); }
     { FILE *f = rs_open(dir, "gfx_progkeys.bin", 0, 3); if (!f) return -1;
       const int r = s2a_hle_pk_load(f); fclose(f); if (r < 0) return rs_red("恢复第 3 步：gfx_progkeys.bin 载不回（s2a_hle_pk_load %d）", r); }
-    // ④ 回放核状态（池表 + 写跟踪、全局开关、登记表、rp_S / rp_R：大小不同拒收），再从同一个文件取 GPU 地址表段
+    // ④ 回放核状态（池表 + 写跟踪、全局开关、登记表、rp_S / rp_R：大小不同拒收），再从同一个文件取 GPU 地址表段。
+    //   4b 同址重建虚拟池（载回自己不登记池表，池表已由上一步载回）、4c 登记回放缓冲别名（rp_buf_alias_set 要在池表里找得到物理池，所以在池表之后）；两步都在地址表段之前
+    int nvp = 0;
     { char p[1200], why[240] = ""; snprintf(p, sizeof p, "%s/gfx_rp.bin", dir);
-      if (rp_frec_load_state(p, play_pool_track, why, sizeof why)) return rs_red("恢复第 4 步：gfx_rp.bin：%s", why); }
+      if (rp_frec_load_state(p, rs_pool_track, why, sizeof why)) return rs_red("恢复第 4 步：gfx_rp.bin：%s", why); }
+    { FILE *f = rs_open(dir, "gfx_vpool.bin", 0, 4); if (!f) return -1;
+      nvp = s2a_hle_vpool_load(f); fclose(f); if (nvp < 0) return rs_red("恢复第 4 步：gfx_vpool.bin 载不回（见上一行）"); }
+    { const int nb = s2a_hle_vpool_alias_replay(); if (nb) return rs_red("恢复第 4 步：虚拟池 %d 段登记不成回放缓冲别名（见上面的红行）", nb); }
     { FILE *f = rs_open(dir, "gfx_rp.bin", FREC_MAGIC, 4); if (!f) return -1;
       const int e = frec_gva_load(f); fclose(f); if (e) return rs_red("恢复第 4 步：gfx_rp.bin 没有 GPU 地址表段"); }
     // ⑤ 源快照逐条存进并 pin 住
@@ -176,8 +185,8 @@ int rp_snap_restore(const char *dir) {
     }
     // ⑨ 出图票号、帧号回拨到存档时（游戏内存里的窗口票据记的是存档时的数；栅栏在第 1 步之后已回拨）
     rp_present_snap_set(lv.ticket); nvn_be_set_frame(lv.frame);
-    char m[400]; snprintf(m, sizeof m, "即时存档恢复：安卓图形层 影子块 %llu 块、贴图地址 %d 条、GPU 贴图 %u 份（载回核对 核了 %u、不同 %u、读不回 %u）、源快照 %u 条、栅栏 %llu、票号 %llu",
-                          (unsigned long long)nsh, nta, ngt, vc[0], vc[1], vc[2], nsrc, (unsigned long long)lv.fence, (unsigned long long)lv.ticket);
+    char m[400]; snprintf(m, sizeof m, "即时存档恢复：安卓图形层 影子块 %llu 块、贴图地址 %d 条、GPU 贴图 %u 份（载回核对 核了 %u、不同 %u、读不回 %u）、源快照 %u 条、虚拟池 %d 个、栅栏 %llu、票号 %llu",
+                          (unsigned long long)nsh, nta, ngt, vc[0], vc[1], vc[2], nsrc, nvp, (unsigned long long)lv.fence, (unsigned long long)lv.ticket);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "snap", m);
     return 0;
 }

@@ -623,7 +623,6 @@ int nvn_be_fps_target(void) { return dm_fps_setting && dm_fps_setting() == 30 ? 
 // 弱链接[replay]：s2a_maps_overlap
 #include "rp_frec.inc"   // 帧录：要读本文件的池表与全局开关
 // 即时存档（rp_snap.inc）另用的前端 / 运行时件，弱引用（宿主单测不链它们；缺了打红、存档失败）：
-// 弱链接[replay]：nvn_vpool_live_count
 // 弱链接[replay]：nvn_serial_now
 // 弱链接[replay]：s2a_snap_arena_get
 // 弱链接[replay]：nvn2_snap_gs_save

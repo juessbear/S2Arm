@@ -887,7 +887,7 @@ static int frec_play(void) {
     { FILE *f = play_open_raw("front.bin"); if (!f) return play_red("front.bin 打不开（errno %d）", errno);
       const int r = hle_snap_restore(f); fclose(f); if (r) return play_red("front.bin 恢复失败（hle_snap_restore %d）", r); }
     { char kp[1300]; snprintf(kp, sizeof kp, "%s/progkeys.bin", g_play_dir); FILE *f = fopen(kp, "rb"); int r = f ? s2a_hle_pk_load(f) : -1; if (f) fclose(f); if (r < 0) return play_red("progkeys.bin 恢复失败"); }
-    // 虚拟池在登记池之前同址重建（同苹果端回放）：虚拟池的段由这里登记，state.bin 的池表里没有它们
+    // 虚拟池在登记池之前同址重建（同苹果端回放）：虚拟池的段由这里登记。苹果：池表里没有它们；安卓 / 鸿蒙：池表里有（vrun_set 登记），载回虚拟池时不再登记
     { if (!s2a_hle_vpool_load) return play_red("这个构建没链 s2a_hle_vpool_load");
       char vp[1300]; snprintf(vp, sizeof vp, "%s/vpool.bin", g_play_dir); FILE *vf = fopen(vp, "rb"); const int nv = vf ? s2a_hle_vpool_load(vf) : -1; if (vf) fclose(vf);
       if (nv < 0) return play_red("vpool.bin 读不了（录像早于虚拟池存档，重录）");

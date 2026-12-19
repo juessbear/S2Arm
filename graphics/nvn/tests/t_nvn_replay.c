@@ -3027,8 +3027,15 @@ int rp_snap_save(const char *dir);
 void nvn_snap_codec_register(int (*save)(FILE *), int (*restore)(FILE *));
 static void rt_gpu_tex(tex_t *t); static uint64_t un_cnt(const char *name);   // 定义在本文件后面
 int rp_frec_sources_load(FILE *f, uint32_t *ok, uint32_t *nopin, uint32_t *refused);   // rp_frec.inc：帧回放载回源快照（play_sources 的读法）
-static int g_vpool_live;
-int nvn_vpool_live_count(void) { return g_vpool_live; }
+// 虚拟池存取替身（hle_nvn.c 安卓段 s2a_hle_vpool_*）：save 写 8 字节回 g_vp_save_rc（<0 时一个字节不写，同真函数的写前检查）、load 读 8 字节回 2、alias_replay 回 g_vp_replay_rc
+static int g_vp_save_rc = 2, g_vp_replay_rc;
+static int g_seq, g_ord_hle, g_ord_dirty1, g_ord_vload, g_ord_vreplay, g_ord_gva, g_ord_ft;   // 恢复调用顺序：每个替身第一次被调时记一个递增序号
+static const void *g_dirty_mem[8]; static int g_dirty_n;
+static uint64_t g_vp_lo, g_vp_hi;   // s2a_vp_arena_has 只认这一段；缺省空段
+int s2a_vp_arena_has(const void *p, uint64_t n) { const uint64_t a = (uint64_t)(uintptr_t)p; return g_vp_hi > g_vp_lo && a >= g_vp_lo && a + n <= g_vp_hi; }
+int s2a_hle_vpool_save(FILE *f) { if (g_vp_save_rc < 0) return g_vp_save_rc; return fwrite("VPOOL001", 1, 8, f) == 8 ? g_vp_save_rc : -1; }
+int s2a_hle_vpool_load(FILE *f) { char b[8]; if (!g_ord_vload) g_ord_vload = ++g_seq; return fread(b, 1, 8, f) == 8 && !memcmp(b, "VPOOL001", 8) ? 2 : -1; }
+int s2a_hle_vpool_alias_replay(void) { if (!g_ord_vreplay) g_ord_vreplay = ++g_seq; return g_vp_replay_rc; }
 uint64_t nvn_serial_now(void) { return 4242; }
 static uint64_t g_arena_base = 0x7100000000ull;   // 恢复用例改它：本进程命令记录区基址与快照不同
 void s2a_snap_arena_get(uint64_t *base, uint64_t *used, uint64_t *vused) { *base = g_arena_base; *used = 0x5000; *vused = 0x600; }
@@ -3098,7 +3105,7 @@ static void t_snap_save(void) {
         if (f) { CHECK(fread(hd, 4, 2, f) == 2 && fread(v, 8, 7, f) == 7 && fgetc(f) == EOF); fclose(f); }
         printf("snap-save-files：gfx_live 魔数 %#x 版本 %u 栅栏 %llu（设 %llu）票号 %llu 序号 %llu 记录区 %#llx/%#llx/%#llx\n", hd[0], hd[1], (unsigned long long)v[0], (unsigned long long)fz,
                (unsigned long long)v[1], (unsigned long long)v[3], (unsigned long long)v[4], (unsigned long long)v[5], (unsigned long long)v[6]);
-        CHECK(hd[0] == 0x314C5352u && hd[1] == 1 && v[0] == fz && v[1] == 321 && v[3] == 4242 && v[4] == 0x7100000000ull && v[5] == 0x5000 && v[6] == 0x600);
+        CHECK(hd[0] == 0x314C5352u && hd[1] == 2 && v[0] == fz && v[1] == 321 && v[3] == 4242 && v[4] == 0x7100000000ull && v[5] == 0x5000 && v[6] == 0x600);
         const int nr = snap_gpu_records(d, &t0, px, sizeof px, &n0);
         printf("snap-save-files：gfx_gpu 记录 %d 条，序号 %llu、%llu 字节，内容%s\n", nr, (unsigned long long)(nr > 0 ? t0.serial : 0), (unsigned long long)n0, nr > 0 && snap_px_gpu(px, 32, 4) ? "对" : "不对");
         CHECK(nr == 1 && t0.serial == 9701 && n0 == 128 && snap_px_gpu(px, 32, 4));
@@ -3109,12 +3116,20 @@ static void t_snap_save(void) {
         for (int k = 0; same && k < 2; k++) same = !memcmp(g_kept[k].key, g_src_key[k], 8) && g_kept[k].ai == g_src_ai[k] && g_kept[k].cb == 24 && g_kept[k].clb == 16 && !memcmp(g_kept[k].code, g_src_code[k], 24) && !memcmp(g_kept[k].ctl, g_src_ctl[k], 16);
         CHECK(same);
         snap_rmdir(d); nvn_be_tex_release(&a); nvn_be_alias_drop_pool(&g_tp); nvn_be_pool_del(g_tmem); }
-    // snap-save-vpool：本局有 2 个虚拟池：打红点名阶段 4b、回 -1，目录里一份 gfx_ 也没有（在排空、读回、写任何文件之前）
-    {   g_vpool_live = 2; snap_dir(d); const int red0 = g_red_lines;
-        CHECK(rp_snap_save(d) == -1 && g_red_lines == red0 + 1 && strstr(g_last_red, "【红】") && strstr(g_last_red, "2 个稀疏虚拟池") && strstr(g_last_red, "阶段 4b"));
-        printf("snap-save-vpool：%s；gfx_ 文件 %d 份\n", g_last_red, snap_gfx_files(d));
-        CHECK(snap_gfx_files(d) == 0);
-        g_vpool_live = 0; snap_rmdir(d); }
+    // snap-save-vpool：虚拟池存取替身回 2 个池：存档回 0，gfx_vpool.bin 是替身写的 8 字节，读数行带「虚拟池 2 个（虚拟池区已切 N MB）」，N = va_used >> 20（替身 s2a_snap_arena_get 给 0x600 → 0）
+    {   g_vp_save_rc = 2; snap_dir(d); const int red0 = g_red_lines; g_snap_info[0] = 0;
+        CHECK(rp_snap_save(d) == 0 && g_red_lines == red0);
+        printf("snap-save-vpool：%s\n", g_snap_info);
+        FILE *vf = snap_open(d, "gfx_vpool.bin"); char vb[16] = ""; CHECK(vf != NULL);
+        if (vf) { CHECK(fread(vb, 1, 16, vf) == 8 && !memcmp(vb, "VPOOL001", 8)); fclose(vf); }
+        CHECK(strstr(g_snap_info, "虚拟池 2 个") && strstr(g_snap_info, "虚拟池区已切 0 MB"));
+        snap_rmdir(d); }
+    // snap-save-vpool-fail：虚拟池存不下（替身回 -1，一个字节不写、同真函数写前检查失败）：存档回 -1、有红行点名 gfx_vpool.bin，目录里 gfx_ 只有 gfx_vpool.bin 一份（它在写链第一个），gfx_live.bin 等一份都没写
+    {   g_vp_save_rc = -1; snap_dir(d); const int red0 = g_red_lines;
+        CHECK(rp_snap_save(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "【红】") && strstr(g_last_red, "gfx_vpool.bin"));
+        printf("snap-save-vpool-fail：%s；gfx_ 文件 %d 份\n", g_last_red, snap_gfx_files(d));
+        CHECK(snap_gfx_files(d) == 1 && snap_has(d, "gfx_vpool.bin") && !snap_has(d, "gfx_live.bin"));
+        g_vp_save_rc = 2; snap_rmdir(d); }
     // snap-save-unreadable：再加一张多重采样的 GPU 贴图：它读不回，逐张打红、计数进读数行（带【红】），存档照样回 0，gfx_gpu.bin 只有可读的那 1 条；登记过解码器就写 gfx_codec.bin
     {   res_fresh(); nvn_unimpl_reset(); nvn_be_pool_add(g_tmem, sizeof g_tmem);
         tex_t a = mk_tex(9702, 0, NVN_FORMAT_RGBA8, 8, 4, 1, 0); rt_gpu_tex(&a);
@@ -3218,14 +3233,15 @@ static uint64_t g_win_b, g_win_s;
 void s2a_window_get(uint64_t *base, uint64_t *size) { *base = g_win_b; *size = g_win_s; }
 static int g_hle_restores, g_pk_loads, g_floor_calls, g_arena_sets, g_ft_restores, g_gva_restores, g_snap_dirty_adds, g_codec_restores;
 static uint64_t g_floor_v, g_arena_set_v[2]; static const void *g_ft_got;
-int hle_snap_restore(FILE *f) { char b[4]; g_hle_restores++; return fread(b, 1, 4, f) == 4 && !memcmp(b, "HLS1", 4) ? 0 : -1; }
+int hle_snap_restore(FILE *f) { char b[4]; g_hle_restores++; if (!g_ord_hle) g_ord_hle = ++g_seq; return fread(b, 1, 4, f) == 4 && !memcmp(b, "HLS1", 4) ? 0 : -1; }
 int s2a_hle_pk_load(FILE *f) { char b[3]; g_pk_loads++; return fread(b, 1, 3, f) == 3 && !memcmp(b, "PKT", 3) ? 3 : -1; }
 void nvn_serial_floor(uint64_t floor) { g_floor_calls++; g_floor_v = floor; }
 void s2a_snap_arena_set(uint64_t used, uint64_t vused) { g_arena_sets++; g_arena_set_v[0] = used; g_arena_set_v[1] = vused; }
-int hle_snap_ft_restore(const void *(*lookup)(uint64_t ser)) { g_ft_restores++; g_ft_got = lookup(9711); return 0; }
-void nvn_gva_restore(const uint64_t *t, int n) { (void)t; (void)n; g_gva_restores++; }
-void nvn_dirty_add_range(const void *mem, size_t size) { (void)mem; (void)size; g_snap_dirty_adds++; }
+int hle_snap_ft_restore(const void *(*lookup)(uint64_t ser)) { g_ft_restores++; if (!g_ord_ft) g_ord_ft = ++g_seq; g_ft_got = lookup(9711); return 0; }
+void nvn_gva_restore(const uint64_t *t, int n) { (void)t; (void)n; g_gva_restores++; if (!g_ord_gva) g_ord_gva = ++g_seq; }
+void nvn_dirty_add_range(const void *mem, size_t size) { (void)size; g_snap_dirty_adds++; if (!g_ord_dirty1) g_ord_dirty1 = ++g_seq; if (g_dirty_n < 8) g_dirty_mem[g_dirty_n++] = mem; }
 static int snap_codec_restore(FILE *f) { char c; g_codec_restores++; return fread(&c, 1, 1, f) == 1 && c == 'C' ? 1 : -1; }
+static uint8_t g_vmem[1 << 16] __attribute__((aligned(4096)));   // 假装在虚拟池区里的池存储（snap-restore-vp-nodirty）
 static tex_t g_snap_obj;   // 恢复用例的贴图对象放静态区：测试用「游戏窗口」罩住它和 g_tmem
 static struct rp_state g_snap_S0; static struct rp_target g_snap_R0;
 // 存一份现场：一个池、一张 GPU 写过的 8x4 RGBA8（序号 9711，替身读回给 gpu_byte）、影子块按下标填、rp_S / rp_R 里设几个可辨认的值、栅栏 / 票号设定值
@@ -3252,6 +3268,7 @@ static void snap_rt_clear(void) {
     memset(&rp_S, 0, sizeof rp_S); memset(&rp_R, 0, sizeof rp_R); memset(shadow_blk(), 0xEE, SHADOW_N);
     g_tb_fill = 0; g_nup = 0; g_nkept = 0;
     g_hle_restores = g_pk_loads = g_floor_calls = g_arena_sets = g_ft_restores = g_gva_restores = g_snap_dirty_adds = g_codec_restores = 0; g_floor_v = 0; g_ft_got = NULL;
+    g_seq = g_ord_hle = g_ord_dirty1 = g_ord_vload = g_ord_vreplay = g_ord_gva = g_ord_ft = 0; g_dirty_n = 0; g_vp_replay_rc = 0; g_vp_save_rc = 2; g_vp_lo = g_vp_hi = 0;
 }
 static int snap_patch(const char *d, const char *name, long at, const void *p, size_t n) { char q[300]; snprintf(q, sizeof q, "%s/%s", d, name); FILE *f = fopen(q, "r+b"); if (!f) return -1; int e = fseek(f, at, SEEK_SET) || fwrite(p, 1, n, f) != n; return fclose(f) || e ? -1 : 0; }
 // gfx_rp.bin 里 FREC_RPS（4）段内容的偏移（段内先是 rp_S、rp_R 两个大小）：魔数之后 {标签 4, 长 8, 内容}*
@@ -3309,6 +3326,36 @@ static void t_snap_restore(void) {
     {   snap_rt_save(d, sh0, 0); char q[300]; snprintf(q, sizeof q, "%s/gfx_gpu.bin", d); CHECK(unlink(q) == 0); snap_rt_clear(); const int red0 = g_red_lines;
         CHECK(rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "gfx_gpu.bin"));
         printf("snap-restore-missing：%s\n", g_last_red); snap_rmdir(d); }
+    // snap-restore-vpool-order：同 snap-roundtrip 的存 / 清 / 恢复。期望顺序（调用关系手算）：第 3 步 hle_snap_restore → 第 4 步池表载回（代理：第一次 nvn_dirty_add_range）→ 4b s2a_hle_vpool_load
+    //   → 4c s2a_hle_vpool_alias_replay → 地址表段（代理：nvn_gva_restore）→ 第 6 步（代理：hle_snap_ft_restore）。回放缓冲别名要在池表之后（rp_pool_find 要找得到物理池）
+    {   snap_rt_save(d, sh0, 0); snap_rt_clear(); const int red0 = g_red_lines;
+        CHECK(rp_snap_restore(d) == 0 && g_red_lines == red0);
+        printf("snap-restore-vpool-order：序号 hle %d / 池表（首次 dirty）%d / vpool_load %d / alias_replay %d / gva %d / ft %d\n", g_ord_hle, g_ord_dirty1, g_ord_vload, g_ord_vreplay, g_ord_gva, g_ord_ft);
+        CHECK(g_ord_hle > 0 && g_ord_hle < g_ord_dirty1 && g_ord_dirty1 < g_ord_vload && g_ord_vload < g_ord_vreplay && g_ord_vreplay < g_ord_gva && g_ord_gva < g_ord_ft);
+        CHECK(strstr(g_snap_info, "虚拟池 2 个"));   // 汇总行带载回的池数（替身 load 回 2）
+        snap_rmdir(d); }
+    // snap-restore-vp-nodirty：池表里一个在虚拟池区里的池（g_vmem，替身 s2a_vp_arena_has 认）、一个普通池（g_tmem）：写跟踪只对普通池登记（虚拟池段不加写跟踪）
+    {   for (int k = 0; k < 32 && rp_pool_count(); k++) { nvn_be_pool_del(g_tmem); nvn_be_pool_del(g_vmem); }   // 前面用例留下的池项先清掉，池表里只剩这里加的两项
+        CHECK(rp_pool_count() == 0);
+        snap_rt_save(d, sh0, 0); nvn_be_pool_add(g_vmem, sizeof g_vmem); CHECK(rp_snap_save(d) == 0);   // 池表里有两项再存一次
+        snap_rt_clear(); for (int k = 0; k < 32 && rp_pool_count(); k++) { nvn_be_pool_del(g_tmem); nvn_be_pool_del(g_vmem); } g_vp_lo = (uint64_t)(uintptr_t)g_vmem; g_vp_hi = g_vp_lo + sizeof g_vmem; const int red0 = g_red_lines;
+        const int rc = rp_snap_restore(d);
+        printf("snap-restore-vp-nodirty：rc=%d 池 %d dirty 登记 %d 次（第一次 %s）\n", rc, rp_pool_count(), g_snap_dirty_adds, g_dirty_n && g_dirty_mem[0] == g_tmem ? "g_tmem" : "不是 g_tmem");
+        CHECK(rc == 0 && g_red_lines == red0 && rp_pool_count() == 2);
+        CHECK(g_snap_dirty_adds == 1 && g_dirty_n == 1 && g_dirty_mem[0] == g_tmem);
+        for (int k = 0; k < 32 && rp_pool_count(); k++) { nvn_be_pool_del(g_tmem); nvn_be_pool_del(g_vmem); } g_vp_lo = g_vp_hi = 0; snap_rmdir(d); }
+    // snap-restore-vpool-missing：删掉 gfx_vpool.bin：打红点名这个文件、回 -1（旧快照没有这份 = 恢复不了，不按 0 个池兜底）
+    {   snap_rt_save(d, sh0, 0); char q[300]; snprintf(q, sizeof q, "%s/gfx_vpool.bin", d); CHECK(unlink(q) == 0); snap_rt_clear(); const int red0 = g_red_lines;
+        CHECK(rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "gfx_vpool.bin") && g_ord_vreplay == 0);
+        printf("snap-restore-vpool-missing：%s\n", g_last_red); snap_rmdir(d); }
+    // snap-restore-vpool-replay-fail：回放缓冲别名 3 段登记不成：打红「3 段」、回 -1
+    {   snap_rt_save(d, sh0, 0); snap_rt_clear(); g_vp_replay_rc = 3; const int red0 = g_red_lines;
+        CHECK(rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "3 段") && strstr(g_last_red, "恢复第 4 步") && g_ord_gva == 0);
+        printf("snap-restore-vpool-replay-fail：%s\n", g_last_red); snap_rmdir(d); }
+    // snap-restore-old-ver：gfx_live.bin 版本写 1（版本 1 没有 gfx_vpool.bin，不兼容）：打红回 -1，前端一样没动
+    {   snap_rt_save(d, sh0, 0); const uint32_t v1 = 1; CHECK(snap_patch(d, "gfx_live.bin", 4, &v1, 4) == 0); snap_rt_clear(); const int red0 = g_red_lines;
+        CHECK(rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "版本") && g_hle_restores == 0);
+        printf("snap-restore-old-ver：%s\n", g_last_red); snap_rmdir(d); }
     // snap-restore-small-fence：存档那一局只交过 1 段（fz = 64），回拨后空段 1 段、第 7 步交 2 段（192）。期望：恢复后游戏的第一次提交 signal 仍严格大于后端收过的所有值
     //   （fz + 3 * 64 之后再 + 64 = 320），读回直接拿到存前内容，替身后端没收到不递增的 signal
     {   const uint64_t fz = snap_rt_save(d, sh0, 64); snap_rt_clear(); const int red0 = g_red_lines;
