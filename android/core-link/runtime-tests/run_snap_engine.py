@@ -233,6 +233,22 @@ if r.returncode == 0:
         r = subprocess.run([str(nvn_exe), case], capture_output=True, text=True, timeout=30, env=clean_env)
         record(case, r, r.returncode == 0)
 
+# vpool：安卓即时存档的虚拟池存取（hle_nvn.c s2a_hle_vpool_save / load / alias_replay）。编法同 nvn-handout，另链别名区间表 s2a_vp_alias.c；
+#   回放核、背板、虚拟池区由 snap_vpool_test.c 给替身。值：(环境变量, stderr 里必须有的字样)
+vp_cmd = [a.cc, '-std=gnu11', '-D_GNU_SOURCE', '-D__ANDROID__', '-D__builtin_dump_struct(a,b)=', '-pthread', '-w', '-no-pie', '-O0'] + nvn_inc + \
+         [str(test.with_name('snap_vpool_test.c')), '@SRC', str(root / 'android/native/nvn/s2a_vp_alias.c'), str(nvn_names), '-o', '@OUT', '-Wl,--unresolved-symbols=ignore-all']
+vp_exe = out / 'snap-vpool'
+r = subprocess.run([x.replace('@SRC', str(nvn_dir / 'hle_nvn.c')).replace('@OUT', str(vp_exe)) for x in vp_cmd], capture_output=True, text=True)
+record('vpool-build', r, r.returncode == 0)
+VP_CASES = {'vpool-roundtrip': ({}, ''), 'vpool-roundtrip-adjacent-pools': ({}, ''), 'vpool-roundtrip-unbacked': ({}, ''),
+            'vpool-roundtrip-16k': ({'T_PAGE16': '1'}, ''), 'vpool-finalize-after-load': ({}, '收尾载回的虚拟池'),
+            'vpool-save-phys-gone': ({}, '已不在任何池里'), 'vpool-save-outside-arena': ({'T_NO_ARENA': '1'}, '不在虚拟池区'),
+            'vpool-load-pool-mismatch': ({}, '【红】'), 'vpool-load-dup': ({}, '【红】'), 'vpool-load-truncated': ({}, '【红】'), 'vpool-load-bad-ver': ({}, '版本')}
+if r.returncode == 0:
+    for case, (env, need) in VP_CASES.items():
+        r = subprocess.run([str(vp_exe), case], capture_output=True, text=True, timeout=30, env=clean_env | env)
+        record(case, r, r.returncode == 0 and need in r.stderr)
+
 # snap-thread-admit / snap-thread-apple：恢复的线程（snap_thread_main）在安卓上走与新线程（thread_main）同一套准入，苹果不走。
 #   宿主跑不了 thread.c 的安卓线程（fault/tests/run_thread.py 缺 NDK 头），按预处理后的函数体核结构。苹果缺 mach 等头文件：去掉 #include 后按 __APPLE__=1 解 #if
 thread_c = root / 'runtime/src/thread.c'
@@ -498,6 +514,11 @@ try:
     hle = nvn_dir / 'hle_nvn.c'
     mut('nvn-no-register', hle, '"nvn:%s:f", name); s2a_snap_handout_id(', '"nvn:%s:f", name); (void)(', nvn_cmd, [(['nvn-roundtrip'], {})])
     mut('nvn-proc-no-xwrap-gate', hle, 'if (!g_nvn_xwrapped) return 0;', '', nvn_cmd, [(['nvn-before-xwrap'], {})])
+    # vpool：载回不 vm_remap / 重放不登记回放缓冲别名 / 载回多登记一次池表 → vpool-roundtrip 必须红；别名段并段不看 gen → vpool-roundtrip-adjacent-pools 必须红
+    mut('vpool-load-no-remap', hle, 'vm_remap(mach_task_self(), &to, n, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)phys, FALSE, &cur, &max, VM_INHERIT_NONE)', 'KERN_SUCCESS', vp_cmd, [(['vpool-roundtrip'], {})])
+    mut('vpool-replay-no-alias', hle, 'if (!rp_buf_alias_set((uintptr_t)v->base + lo, n, phys))', 'if (0)', vp_cmd, [(['vpool-roundtrip'], {})])
+    mut('vpool-load-pool-add', hle, 'mprotect(v->base + lo, n, PROT_READ | PROT_WRITE);', 'mprotect(v->base + lo, n, PROT_READ | PROT_WRITE); nvn_be_pool_add(v->base + lo, n);', vp_cmd, [(['vpool-roundtrip'], {})])
+    mut('vpool-alias-no-gen', hle, '(uintptr_t)ph == sph + sn && g == sg', '(uintptr_t)ph == sph + sn', vp_cmd, [(['vpool-roundtrip-adjacent-pools'], {})])
     # uctx：装回时也写 x18 → uctx-x18-kept 必须红
     mut('uctx-put-x18', uctx_h, 'if (i != 18) ', '', uctx_cmd, [(['uctx-x18-kept'], {})])
     # uctx：pstate 整个换成快照里的 cpsr → uctx-pstate-nzcv 必须红

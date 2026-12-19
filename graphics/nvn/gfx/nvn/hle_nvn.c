@@ -5348,6 +5348,8 @@ struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top; int n
     _Atomic uint64_t gen; uint64_t id;   // gen：本池最近一次映射请求的全局代号（vpt_set）；id：建池序号（全局递增，池对象地址复用时区分新旧池）。GPU 写的稀疏贴图按它们跟映射（nvn_mtl.m gstex_*）
 #if defined(__ANDROID__) || defined(__OHOS__)
     s2a_vp_alias_table alias;   // dst -> 背板源；vpool_map / vpool_release 维护（#1217 §2.8）
+    uint64_t *shp; int nshp;   // 即时存档载回的副本页偏移，由 s2a_hle_vpool_alias_replay 逐个 vsh_make 后清空（vsh_make 见到 v->sh 里已有的偏移直接回 1，所以不先放进 v->sh）
+    int restored;   // s2a_hle_vpool_load 建的池：vpool_release 打一行
 #endif
 };   // len: reserved; size: the pool's; top: highest mapped end so far (logged per 128 MB)
 // Where the virtual pools are found: by pool pointer in a hash table (texture lookups ask per texture whether its pool is one: nvn_sparse_pool), by address in an array sorted by base
@@ -5374,7 +5376,6 @@ static void vp_lock(void) {
     pthread_mutex_lock(&g_vp_mu);
 }
 static void vp_unlock(void) { pthread_mutex_unlock(&g_vp_mu); }
-int nvn_vpool_live_count(void) { vp_lock(); const int n = (int)g_nvpa; vp_unlock(); return n; }   // 即时存档（回放核 rp_snap.inc）：本局活着的虚拟池个数，安卓图形存档还存不了它们（阶段 4b）
 static _Atomic uint64_t g_vp_gen;   // bumped per mapping request
 static struct vpool *vpool_of(const pool_t *o) { return nvn_hm_get(&g_vph, &o); }   // caller holds g_vp_mu (or g_vph_lk for reading)
 static size_t vpa_find(uint64_t a) {   // caller holds g_vp_mu; → index of the last pool whose base ≤ a, or g_nvpa when none
@@ -5457,8 +5458,10 @@ static void vpool_release(const pool_t *o) {
         for (int k = 0; k < v->nrun; k++) nvn_be_pool_del(v->base + v->run[k].lo); vpool_unmap_range(v->base, v->len);
         if (v->lv) { int me; const s2a_lowva_api *lv = vpool_lv(&me); if (lv && me > 0) lv->note(me, -(int64_t)v->len); }
 #if defined(__ANDROID__) || defined(__OHOS__)
+        if (v->restored) { static _Atomic int said; if (atomic_fetch_add(&said, 1) < 8) LOG("即时存档恢复后收尾载回的虚拟池 %p（别名表 %d 段 unref）", (const void *)o, v->alias.n); }
         // 拆池必须早于 s2a_mem_session_reset：祖先先是 vpool_release 再 reset，否则 unref 会下溢。
         s2a_vp_alias_clear(&v->alias);
+        free(v->shp);
 #endif
         for (uint64_t l = 0; l < (v->size + (2u << 20) - 1) >> 21; l++) free(v->pt[l]);
         atomic_fetch_sub(&g_vsh_pages, (uint64_t)v->nsh);
@@ -6581,6 +6584,150 @@ int s2a_hle_vpool_load(FILE *f) {   // → 重建了几个，-1 读失败
         vp_unlock(); free(sg); n++;
     }
     return n;
+}
+#else   // 安卓 / 鸿蒙：即时存档（gfx_vpool.bin）与帧录（vpool.bin）同一格式。虚拟池是宿主地址段，物理页按请求整页别名进去（vpool_map），恢复要同址重建
+// 文件（小端）：头 {u32 魔数 "VPA1", u32 版本 1, u64 池数}；每个池 {pool, base, len, size, nseg, nrun, nsh} 后接
+//   段 {voff, size, phys} × nseg：页表里虚拟连续、物理连续、gen 相同的 4 KB 页并成一段。gen 每个映射请求一个，一个请求的物理页落在一个物理池里（vpool_map 核过），
+//     所以两个物理池在内存里相邻、又映射在相邻位置时不会并成跨池的一段。文件里不存 gen：载回每段调一次 vpt_set，拿新 gen，段界不变；
+//   run {lo, hi} × nrun：v->run 原样（载回整表拷回，不调 vrun_set：它会 nvn_be_pool_add，池表已由 gfx_rp.bin 载回，pool_add 不去重）；
+//   副本页偏移 × nsh：v->sh[i].off（载回先放 v->shp，池表载回后由 s2a_hle_vpool_alias_replay 逐个 vsh_make）
+enum { VPA_MAGIC = 0x31415056u, VPA_VER = 1 };
+typedef struct { uint32_t magic, ver; uint64_t n; } vpa_fh;
+typedef struct { uint64_t pool, base, len, size, nseg, nrun, nsh; } vpa_hd;
+typedef struct { uint64_t voff, size, phys; } vpa_seg;
+int rp_pool_find(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size);   // 回放核 rp_entry.c
+static int vp_sh_has(const struct vpool *v, uint64_t off) {   // off 是副本页（已建的 v->sh 或待建的 v->shp）
+    for (int i = 0; i < v->nsh; i++) if (v->sh[i].off == off) return 1;
+    for (int i = 0; i < v->nshp; i++) if (v->shp[i] == off) return 1;
+    return 0;
+}
+// run 里副本页以外的宿主页按「物理接续、gen 相同」切段，每段调一次 cb（phys 是段首的物理地址）；cb 回非 0 就停、回 -1，成功回段数。调用方持 g_vp_mu。
+//   运行时只有按宿主页对齐的请求才别名（vpool_map），所以这些宿主页的每个 4 KB 都有物理页、同一个 gen、物理连续、首页按宿主页对齐；
+//   不是就打红回 -1，不让它走到 s2a_vp_alias_add 的对齐断言（s2a_vp_alias.c 会 die）
+// ponytail: 每个宿主页线性查副本页表，O(宿主页数 × 副本页数)（副本页上限 VSH_CAP_PAGES）；只在存档 / 恢复时走，慢了再给副本页表排序二分
+static int vp_alias_each(struct vpool *v, int (*cb)(struct vpool *v, uint64_t lo, uint64_t n, uintptr_t phys, void *ctx), void *ctx) {
+    const uint64_t pg = (uint64_t)getpagesize(); int ns = 0;
+    for (int k = 0; k < v->nrun; k++) {
+        uint64_t slo = 0, sn = 0, sg = 0; uintptr_t sph = 0;   // 正在攒的段
+        for (uint64_t p = v->run[k].lo; ; p += pg) {
+            const int end = p >= v->run[k].hi, skip = !end && vp_sh_has(v, p);
+            const uint8_t *ph = NULL; uint64_t g = 0;
+            if (!end && !skip) for (uint64_t q = p; q < p + pg; q += 0x1000) {
+                const vpte *e = q < v->size ? vpt_get(v, q) : NULL;
+                if (q == p && e && e->phys && !((uintptr_t)e->phys & (pg - 1))) { ph = e->phys; g = e->gen; continue; }
+                if (q != p && ph && e && e->phys == ph + (q - p) && e->gen == g) continue;
+                LOG("【红】 虚拟池 %p 偏移 %#llx：映射段里的宿主页不是一个请求的整页别名", (const void *)v->pool, (unsigned long long)p); return -1;
+            }
+            if (!end && !skip && sn && (uintptr_t)ph == sph + sn && g == sg) { sn += pg; continue; }
+            if (sn) { ns++; if (cb(v, slo, sn, sph, ctx)) return -1; sn = 0; }
+            if (end) break;
+            if (!skip) { slo = p; sn = pg; sph = (uintptr_t)ph; sg = g; }
+        }
+    }
+    return ns;
+}
+// 物理池先收尾、虚拟池还映射着：运行时别名照常可用，恢复时 rp_buf_alias_set 却找不到池（rp_pool_find）。存档时就拒，不存一份恢复不了的快照。
+//   锁方向同运行时 vpool_map → rp_buf_alias_set：g_vp_mu → 回放核 g_mu
+static int vp_save_cb(struct vpool *v, uint64_t lo, uint64_t n, uintptr_t phys, void *ctx) {
+    (void)ctx; if (rp_pool_find((uint64_t)phys, n, NULL, NULL)) return 0;
+    LOG("【红】 即时存档：虚拟池 %p 偏移 %#llx 映射的物理内存 %#lx+%#llx 已不在任何池里（物理池先收尾了），恢复登记不了", (const void *)v->pool, (unsigned long long)lo, (unsigned long)phys, (unsigned long long)n);
+    return 1;
+}
+int s2a_hle_vpool_save(FILE *f) {   // → 存了几个，-1 失败。写任何字节之前先核完所有池：核不过时文件是空的
+    vp_lock();
+    for (size_t i = 0; i < g_nvpa; i++) { struct vpool *v = g_vpa[i];
+        if (!s2a_vp_arena_has || !s2a_vp_arena_has(v->base, v->len)) {
+            LOG("【红】 即时存档：虚拟池 %p 地址 %p+%#llx 不在虚拟池区（区满或本局没开快照地址），恢复放不回原址", (const void *)v->pool, (void *)v->base, (unsigned long long)v->len);
+            vp_unlock(); return -1; }
+        if (vp_alias_each(v, vp_save_cb, NULL) < 0) { vp_unlock(); return -1; }
+    }
+    const vpa_fh fh = {VPA_MAGIC, VPA_VER, g_nvpa}; int ok = fwrite(&fh, sizeof fh, 1, f) == 1, n = 0;
+    for (size_t i = 0; ok && i < g_nvpa; i++) {
+        struct vpool *v = g_vpa[i]; size_t ns = 0, cs = 0; vpa_seg *sg = NULL; uint64_t lg = 0;
+        for (uint64_t l = 0; l < (v->size + (2u << 20) - 1) >> 21; l++) { const vpte *lf = v->pt[l]; if (!lf) continue;
+            for (int k = 0; k < VPT_LEAF; k++) { if (!lf[k].phys) continue; uint64_t vo = (l << 21) + ((uint64_t)k << 12), ph = (uint64_t)(uintptr_t)lf[k].phys;
+                if (ns && sg[ns - 1].voff + sg[ns - 1].size == vo && sg[ns - 1].phys + sg[ns - 1].size == ph && lf[k].gen == lg) { sg[ns - 1].size += 0x1000; continue; }
+                if (ns == cs) { cs = cs ? cs * 2 : 64; vpa_seg *t = realloc(sg, cs * sizeof *sg); if (!t) die("instant save: virtual pool segment table"); sg = t; }
+                sg[ns++] = (vpa_seg){vo, 0x1000, ph}; lg = lf[k].gen; } }
+        const vpa_hd hd = {(uint64_t)(uintptr_t)v->pool, (uint64_t)(uintptr_t)v->base, v->len, v->size, ns, (uint64_t)v->nrun, (uint64_t)v->nsh};
+        ok = fwrite(&hd, sizeof hd, 1, f) == 1 && (!ns || fwrite(sg, sizeof *sg, ns, f) == ns) && (!v->nrun || fwrite(v->run, sizeof *v->run, (size_t)v->nrun, f) == (size_t)v->nrun);
+        for (int k = 0; ok && k < v->nsh; k++) ok = fwrite(&v->sh[k].off, 8, 1, f) == 1;
+        free(sg); n++;
+    }
+    vp_unlock(); return ok ? n : -1;
+}
+struct vp_load_st { int nseg, nref; };
+// 载回一段：照 vpool_map 补背板 ref、vm_remap、进别名表；不调 rp_buf_alias_set（池表还没载回，见 s2a_hle_vpool_alias_replay）
+static int vp_load_cb(struct vpool *v, uint64_t lo, uint64_t n, uintptr_t phys, void *ctx) {
+    struct vp_load_st *st = ctx;
+    const int ref = s2a_mem_backing_alias_ref((uint64_t)phys, n);
+    if (ref < 0) { LOG("【红】 即时存档恢复：虚拟池 %p 偏移 %#llx 的映射源 %#lx+%#llx %s（errno %d）", (const void *)v->pool, (unsigned long long)lo, (unsigned long)phys, (unsigned long long)n, ref == -EFAULT ? "页已死" : "背板 ref 失败", -ref); return 1; }
+    vm_address_t to = (vm_address_t)(v->base + lo); vm_prot_t cur, max;
+    kern_return_t kr = vm_remap(mach_task_self(), &to, n, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)phys, FALSE, &cur, &max, VM_INHERIT_NONE);
+    if (kr != KERN_SUCCESS || to != (vm_address_t)(v->base + lo)) {
+        if (ref == 1) s2a_mem_backing_alias_unref((uint64_t)phys, n);
+        LOG("【红】 即时存档恢复：虚拟池 %p 偏移 %#llx：%#lx+%#llx 别名不进去（%d）", (const void *)v->pool, (unsigned long long)lo, (unsigned long)phys, (unsigned long long)n, kr); return 1; }
+    if (ref == 1 && s2a_vp_alias_add(&v->alias, lo, lo + n, (uint64_t)phys)) {
+        s2a_mem_backing_alias_unref((uint64_t)phys, n);
+        LOG("【红】 即时存档恢复：虚拟池 %p 偏移 %#llx：别名表登记失败", (const void *)v->pool, (unsigned long long)lo); return 1; }
+    mprotect(v->base + lo, n, PROT_READ | PROT_WRITE);   // 源此刻可能被脏页跟踪写保护着，别名本身是普通内存（同 vpool_map）
+    st->nseg++; st->nref += ref == 1; return 0;
+}
+int s2a_hle_vpool_load(FILE *f) {   // → 重建了几个，-1 失败（每处失败都打红）
+    const uint64_t pg = (uint64_t)getpagesize();
+    vpa_fh fh;
+    if (fread(&fh, sizeof fh, 1, f) != 1) { LOG("【红】 即时存档恢复：虚拟池文件头读不全"); return -1; }
+    if (fh.magic != VPA_MAGIC || fh.ver != VPA_VER) { LOG("【红】 即时存档恢复：虚拟池文件魔数 %#x / 版本 %u 不对（要 %#x / %u）", fh.magic, fh.ver, (unsigned)VPA_MAGIC, (unsigned)VPA_VER); return -1; }
+    int n = 0, nal = 0, nref = 0, nshp = 0; unsigned long long nseg = 0;
+    for (uint64_t i = 0; i < fh.n; i++) {
+        vpa_hd hd; vpa_seg *sg = NULL; struct vrun *run = NULL; uint64_t *sh = NULL; const char *bad = NULL; uint64_t at = ~0ull;
+        if (fread(&hd, sizeof hd, 1, f) != 1) { LOG("【红】 即时存档恢复：第 %llu 个虚拟池的池头读不全", (unsigned long long)i); return -1; }
+        const pool_t *o = (const pool_t *)(uintptr_t)hd.pool; uint8_t *base = (uint8_t *)(uintptr_t)hd.base;
+        if (hd.nseg > hd.size / 0x1000 || hd.nrun > hd.len / 0x1000 || hd.nsh > hd.len / pg) bad = "段 / run / 副本页个数超过池的页数（文件坏了）";
+        else if ((hd.nseg && !(sg = malloc(hd.nseg * sizeof *sg))) || (hd.nrun && !(run = malloc(hd.nrun * sizeof *run))) || (hd.nsh && !(sh = malloc(hd.nsh * sizeof *sh)))) bad = "段表分配失败";
+        else if ((hd.nseg && fread(sg, sizeof *sg, hd.nseg, f) != hd.nseg) || (hd.nrun && fread(run, sizeof *run, hd.nrun, f) != hd.nrun) || (hd.nsh && fread(sh, sizeof *sh, hd.nsh, f) != hd.nsh)) bad = "段 / run / 副本页读不全";
+        else if (!s2a_vp_arena_has || !s2a_vp_arena_has(base, hd.len)) bad = "不在虚拟池区";
+        else if (o->magic != MAGIC('P', 'O', 'O', 'L') || !(o->flags & 0x200) || o->mem != base || o->size != hd.size) bad = "池对象对不上（魔数 / 虚拟标志 / 基址 / 大小）";
+        else { vp_lock(); if (vpool_of(o)) bad = "已有同一个池对象的虚拟池"; vp_unlock(); }
+        for (uint64_t k = 0; !bad && k < hd.nseg; k++)
+            if (!sg[k].size || !sg[k].phys || ((sg[k].voff | sg[k].size | sg[k].phys) & 0xFFF) || sg[k].voff >= hd.size || sg[k].size > hd.size - sg[k].voff) { bad = "页表段越界或不按 4 KB 对齐"; at = sg[k].voff; }
+        // 对齐不对：快照来自宿主页大小不同的机器，或文件坏了
+        for (uint64_t k = 0; !bad && k < hd.nrun; k++)
+            if (run[k].lo >= run[k].hi || run[k].hi > hd.len || (k && run[k].lo < run[k - 1].hi) || (run[k].lo & (pg - 1)) || ((run[k].hi & (pg - 1)) && run[k].hi != hd.len)) { bad = "run 越界、乱序、重叠或不按宿主页对齐"; at = run[k].lo; }
+        for (uint64_t k = 0; !bad && k < hd.nsh; k++) { int in = 0; for (uint64_t r = 0; r < hd.nrun && !in; r++) in = sh[k] >= run[r].lo && sh[k] < run[r].hi;
+            if ((sh[k] & (pg - 1)) || !in) { bad = "副本页不按宿主页对齐或不在任何 run 里"; at = sh[k]; } }
+        if (bad) {
+            if (at != ~0ull) LOG("【红】 即时存档恢复：虚拟池 %p（%p+%#llx）偏移 %#llx：%s", (const void *)o, (void *)base, (unsigned long long)hd.len, (unsigned long long)at, bad);
+            else LOG("【红】 即时存档恢复：虚拟池 %p（%p+%#llx）：%s", (const void *)o, (void *)base, (unsigned long long)hd.len, bad);
+            free(sg); free(run); free(sh); return -1; }
+        struct vpool *v = vpool_new(o, base, hd.len);   // 自己取 vp_lock：不能持锁调
+        vp_lock();
+        for (uint64_t k = 0; k < hd.nseg; k++) vpt_set(v, sg[k].voff, sg[k].size, (const uint8_t *)(uintptr_t)sg[k].phys);
+        v->run = run; v->nrun = (int)hd.nrun; for (uint64_t k = 0; k < hd.nrun; k++) if (run[k].hi > v->top) v->top = run[k].hi;
+        v->shp = sh; v->nshp = (int)hd.nsh; v->restored = 1;
+        struct vp_load_st st = {0, 0}; const int r = vp_alias_each(v, vp_load_cb, &st);   // 失败处已打红（点名池和偏移）
+        vp_unlock(); free(sg);
+        if (r < 0) return -1;
+        n++; nseg += hd.nseg; nal += st.nseg; nref += st.nref; nshp += (int)hd.nsh;
+    }
+    LOG("即时存档恢复：虚拟池 %d 个（页表段 %llu、别名段 %d、背板 ref %d、副本页 %d 待建）", n, nseg, nal, nref, nshp);
+    return n;
+}
+static int vp_replay_cb(struct vpool *v, uint64_t lo, uint64_t n, uintptr_t phys, void *ctx) {
+    if (!rp_buf_alias_set((uintptr_t)v->base + lo, n, phys)) {
+        LOG("【红】 即时存档恢复：虚拟池 %p 偏移 %#llx（物理 %#lx+%#llx）登记不成回放缓冲别名", (const void *)v->pool, (unsigned long long)lo, (unsigned long)phys, (unsigned long long)n);
+        (*(int *)ctx)++; }
+    return 0;
+}
+int s2a_hle_vpool_alias_replay(void) {   // 回放核池表载回之后调：别名段登记回放缓冲别名，待建的副本页逐个 vsh_make → 失败的段数，0 全成
+    const uint64_t pg = (uint64_t)getpagesize(); int bad = 0;
+    vp_lock();
+    for (size_t i = 0; i < g_nvpa; i++) { struct vpool *v = g_vpa[i];
+        if (vp_alias_each(v, vp_replay_cb, &bad) < 0) bad++;
+        for (int k = 0; k < v->nshp; k++) if (!vsh_make(v, v->shp[k], pg)) bad++;
+        free(v->shp); v->shp = NULL; v->nshp = 0;
+    }
+    vp_unlock(); return bad;
 }
 #endif
 int nvn_sparse_pool(const void *pool) {   // called per texture lookup: the hash table's read lock only (see g_vph)
