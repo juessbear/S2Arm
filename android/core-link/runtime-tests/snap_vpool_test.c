@@ -16,6 +16,7 @@ int s2a_hle_vpool_load(FILE *f) __attribute__((weak));
 int s2a_hle_vpool_alias_replay(void) __attribute__((weak));
 void *h_nvnBootstrapLoader(const char *name);
 int nvn_host_readable(uint64_t a, uint64_t n);
+int nvn_sparse_shadow(uint64_t a, uint64_t n, uint64_t want);
 
 #define FAIL(...) do { fprintf(stderr, "FAIL " __VA_ARGS__); fputc('\n', stderr); exit(1); } while (0)
 #define CHECK(c, ...) do { if (!(c)) FAIL(__VA_ARGS__); } while (0)
@@ -156,9 +157,16 @@ static void sim_load(void) {   // 模拟 load_mem：池对象字节存档时什�
     g_ncall = 0; g_pool_adds = 0;
 }
 
-enum { C_RT, C_ADJ, C_UNB, C_16K };
+// 游戏内存映射表替身：只认测试放池对象的静态缓冲（g_vp / g_p1 / g_p2），其余回 0
+int s2a_mem_mapped(uint64_t addr, uint64_t size) {
+    const void *b[] = {g_vp, g_p1, g_p2};
+    for (unsigned i = 0; i < 3; i++) { uint64_t lo = (uint64_t)(uintptr_t)b[i]; if (addr >= lo && size <= 256 && addr - lo <= 256 - size) return 1; }
+    return 0;
+}
+
+enum { C_RT, C_ADJ, C_UNB, C_16K, C_SHOUT };
 static void setup(int c) {
-    pool_init(g_vp, NULL, VSIZE, 0x200);
+    pool_init(g_vp, NULL, c == C_SHOUT ? 0x12000 : VSIZE, 0x200);   // C_SHOUT：池大小 4 KB 对齐、16 KB 不对齐
     CHECK(vbase(), "虚拟池没有地址段");
     uint8_t *m = shared(c == C_ADJ ? 2 * PSIZE : 4 * PSIZE);
     P1 = m; P2 = c == C_ADJ ? m + PSIZE : m + 2 * PSIZE;   // 相邻用例：同一段 mmap 相邻切出；其余：中间隔 64 KB
@@ -168,6 +176,10 @@ static void setup(int c) {
     if (c == C_RT) { req(P1, 0, 0, 0x10000); req(P2, 0x4000, 0x20000, 0x8000); req(P1, 0x8000, 0x4000, 0x4000); }   // 第三个请求盖在第一个中间
     if (c == C_ADJ) { req(P1, 0, 0, PSIZE); req(P2, 0, PSIZE, PSIZE); }
     if (c == C_UNB) req(P2, 0, 0, 0x8000);
+    if (c == C_SHOUT) {
+        req(P1, 0x1000, 0xC000, 0x5000);     // 4 KB 对齐、16 KB 不对齐：只进页表，宿主页 0xC000 / 0x10000 都没有别名
+        CHECK(nvn_sparse_shadow((uint64_t)(uintptr_t)vbase() + 0xC000, 8, 0x8000), "nvn_sparse_shadow 没把宿主页 0xC000 做成副本");   // vsh_cover 的 hi 夹到池长 0x12000，循环越过 hi 没收口 run
+    }
     if (c == C_16K) {
         req(P1, 0, 0, 0x10000);              // 整页别名 [0, 64 KB)
         req(P2, 0x1000, 0x9000, 0x2000);     // 4 KB 对齐、16 KB 不对齐，落在别名段里：宿主页 0x8000 当即成副本
@@ -240,6 +252,26 @@ int main(int argc, char **argv) {
     if (!strcmp(c, "vpool-save-phys-gone")) {
         setup(C_RT); f_fin(g_p1);
         FILE *f = save(-1); CHECK(flen(f) == 0, "存档失败却写了 %ld 字节", flen(f));
+        return 0;
+    }
+    if (!strcmp(c, "vpool-save-sh-outside-run")) {
+        CHECK(getpagesize() == 16384, "没设 T_PAGE16=1");
+        setup(C_SHOUT); FILE *f = save(-1); CHECK(flen(f) == 0, "存档失败却写了 %ld 字节", flen(f));
+        return 0;
+    }
+    if (!strcmp(c, "vpool-save-pool-mismatch")) {
+        setup(C_RT); struct pool_hd *o = (struct pool_hd *)g_vp; uint64_t sz = o->size;
+        o->size = sz + 0x1000; FILE *f = save(-1); CHECK(flen(f) == 0, "存档失败却写了 %ld 字节", flen(f)); o->size = sz;   // 改回
+        o->magic = 0; f = save(-1); CHECK(flen(f) == 0, "存档失败却写了 %ld 字节", flen(f));
+        return 0;
+    }
+    if (!strcmp(c, "vpool-load-pool-unmapped")) {
+        setup(C_RT); FILE *f = save(1);
+        uint8_t *m = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); CHECK(m != MAP_FAILED, "mmap");
+        munmap(m, 0x4000); uint64_t bad = (uint64_t)(uintptr_t)m;   // 映射过又撤了的一页：读它会 SIGSEGV
+        CHECK(pwrite(fileno(f), &bad, 8, sizeof(uint32_t) * 2 + 8) == 8, "pwrite");   // 文件头 {u32, u32, u64} 之后第一个池头的 pool 字段
+        rewind(f);
+        int n = s2a_hle_vpool_load(f); CHECK(n == -1, "s2a_hle_vpool_load 回 %d，期望 -1", n);
         return 0;
     }
     if (!strcmp(c, "vpool-save-outside-arena")) {

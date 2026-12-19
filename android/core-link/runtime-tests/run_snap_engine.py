@@ -243,7 +243,8 @@ record('vpool-build', r, r.returncode == 0)
 VP_CASES = {'vpool-roundtrip': ({}, ''), 'vpool-roundtrip-adjacent-pools': ({}, ''), 'vpool-roundtrip-unbacked': ({}, ''),
             'vpool-roundtrip-16k': ({'T_PAGE16': '1'}, ''), 'vpool-finalize-after-load': ({}, '收尾载回的虚拟池'),
             'vpool-save-phys-gone': ({}, '已不在任何池里'), 'vpool-save-outside-arena': ({'T_NO_ARENA': '1'}, '不在虚拟池区'),
-            'vpool-load-pool-mismatch': ({}, '【红】'), 'vpool-load-dup': ({}, '【红】'), 'vpool-load-truncated': ({}, '【红】'), 'vpool-load-bad-ver': ({}, '版本')}
+            'vpool-load-pool-mismatch': ({}, '【红】'), 'vpool-load-dup': ({}, '【红】'), 'vpool-load-truncated': ({}, '【红】'), 'vpool-load-bad-ver': ({}, '版本'),
+            'vpool-load-pool-unmapped': ({}, '池对象地址不可读'), 'vpool-save-pool-mismatch': ({}, '池对象对不上'), 'vpool-save-sh-outside-run': ({'T_PAGE16': '1'}, '副本页不按宿主页对齐或不在任何 run 里')}
 if r.returncode == 0:
     for case, (env, need) in VP_CASES.items():
         r = subprocess.run([str(vp_exe), case], capture_output=True, text=True, timeout=30, env=clean_env | env)

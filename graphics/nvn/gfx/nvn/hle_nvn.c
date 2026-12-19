@@ -6549,7 +6549,7 @@ static struct vpool *vpool_at(const void *pool, uint64_t a) {
 // 帧录 / 帧回放（nvn_frame_rec.inc vpool.bin）：虚拟池的地址段与页表。贴图 / 缓冲地址 = 池基址 + 偏移，写在游戏内存里，回放要同址重建。
 //   录：活着的每个虚拟池 {池对象, 基址, 窗口长, 大小, 段数} + 段 {虚拟偏移, 长, 物理地址}（页表里虚拟、物理都连续的页合成一段）；
 //   放：同址建池（地址只是一个数、不占宿主内存；早先版本录的池地址是宿主预留，照样当数用），页表照段写回，各段照录时那样登记成回放层的别名
-#if !defined(__ANDROID__) && !defined(__OHOS__)   // 帧录放只在苹果宿主
+#if !defined(__ANDROID__) && !defined(__OHOS__)   // 苹果一支：帧录放（vpool.bin）；#else 一支（安卓 / 鸿蒙）：即时存档与帧录共用，格式 VPA1
 typedef struct { uint64_t pool, base, len, size, nseg; } vp_rec_hd;
 typedef struct { uint64_t voff, size, phys; } vp_rec_seg;
 int s2a_hle_vpool_save(FILE *f) {   // → 存了几个，-1 写失败
@@ -6633,11 +6633,27 @@ static int vp_save_cb(struct vpool *v, uint64_t lo, uint64_t n, uintptr_t phys, 
     LOG("【红】 即时存档：虚拟池 %p 偏移 %#llx 映射的物理内存 %#lx+%#llx 已不在任何池里（物理池先收尾了），恢复登记不了", (const void *)v->pool, (unsigned long long)lo, (unsigned long)phys, (unsigned long long)n);
     return 1;
 }
+// 载回端拒收的两条，存档端同一个式子先核（能存的都能恢复）：池对象对得上；副本页按宿主页对齐且落在某个 run 里
+static int vp_pool_obj_ok(const pool_t *o, const uint8_t *base, uint64_t size) {
+    return o->magic == MAGIC('P', 'O', 'O', 'L') && (o->flags & 0x200) && o->mem == base && o->size == size;
+}
+static int vp_sh_ok(const struct vrun *run, uint64_t nrun, uint64_t off, uint64_t pg) {
+    if (off & (pg - 1)) return 0;
+    for (uint64_t r = 0; r < nrun; r++) if (off >= run[r].lo && off < run[r].hi) return 1;
+    return 0;
+}
 int s2a_hle_vpool_save(FILE *f) {   // → 存了几个，-1 失败。写任何字节之前先核完所有池：核不过时文件是空的
+    const uint64_t pg = (uint64_t)getpagesize();
     vp_lock();
     for (size_t i = 0; i < g_nvpa; i++) { struct vpool *v = g_vpa[i];
         if (!s2a_vp_arena_has || !s2a_vp_arena_has(v->base, v->len)) {
             LOG("【红】 即时存档：虚拟池 %p 地址 %p+%#llx 不在虚拟池区（区满或本局没开快照地址），恢复放不回原址", (const void *)v->pool, (void *)v->base, (unsigned long long)v->len);
+            vp_unlock(); return -1; }
+        if (!vp_pool_obj_ok(v->pool, v->base, v->size)) {
+            LOG("【红】 即时存档：虚拟池 %p（%p+%#llx）池对象对不上（魔数 / 虚拟标志 / 基址 / 大小），恢复会拒收", (const void *)v->pool, (void *)v->base, (unsigned long long)v->len);
+            vp_unlock(); return -1; }
+        for (int k = 0; k < v->nsh; k++) if (!vp_sh_ok(v->run, (uint64_t)v->nrun, v->sh[k].off, pg)) {
+            LOG("【红】 即时存档：虚拟池 %p 偏移 %#llx：副本页不按宿主页对齐或不在任何 run 里，恢复会拒收", (const void *)v->pool, (unsigned long long)v->sh[k].off);
             vp_unlock(); return -1; }
         if (vp_alias_each(v, vp_save_cb, NULL) < 0) { vp_unlock(); return -1; }
     }
@@ -6687,15 +6703,15 @@ int s2a_hle_vpool_load(FILE *f) {   // → 重建了几个，-1 失败（每处�
         else if ((hd.nseg && !(sg = malloc(hd.nseg * sizeof *sg))) || (hd.nrun && !(run = malloc(hd.nrun * sizeof *run))) || (hd.nsh && !(sh = malloc(hd.nsh * sizeof *sh)))) bad = "段表分配失败";
         else if ((hd.nseg && fread(sg, sizeof *sg, hd.nseg, f) != hd.nseg) || (hd.nrun && fread(run, sizeof *run, hd.nrun, f) != hd.nrun) || (hd.nsh && fread(sh, sizeof *sh, hd.nsh, f) != hd.nsh)) bad = "段 / run / 副本页读不全";
         else if (!s2a_vp_arena_has || !s2a_vp_arena_has(base, hd.len)) bad = "不在虚拟池区";
-        else if (o->magic != MAGIC('P', 'O', 'O', 'L') || !(o->flags & 0x200) || o->mem != base || o->size != hd.size) bad = "池对象对不上（魔数 / 虚拟标志 / 基址 / 大小）";
+        else if (!s2a_mem_mapped || !s2a_mem_mapped(hd.pool, sizeof(pool_t))) bad = "池对象地址不可读（没映射，或没链进 s2a_mem_mapped 查不了）";
+        else if (!vp_pool_obj_ok(o, base, hd.size)) bad = "池对象对不上（魔数 / 虚拟标志 / 基址 / 大小）";
         else { vp_lock(); if (vpool_of(o)) bad = "已有同一个池对象的虚拟池"; vp_unlock(); }
         for (uint64_t k = 0; !bad && k < hd.nseg; k++)
             if (!sg[k].size || !sg[k].phys || ((sg[k].voff | sg[k].size | sg[k].phys) & 0xFFF) || sg[k].voff >= hd.size || sg[k].size > hd.size - sg[k].voff) { bad = "页表段越界或不按 4 KB 对齐"; at = sg[k].voff; }
         // 对齐不对：快照来自宿主页大小不同的机器，或文件坏了
         for (uint64_t k = 0; !bad && k < hd.nrun; k++)
             if (run[k].lo >= run[k].hi || run[k].hi > hd.len || (k && run[k].lo < run[k - 1].hi) || (run[k].lo & (pg - 1)) || ((run[k].hi & (pg - 1)) && run[k].hi != hd.len)) { bad = "run 越界、乱序、重叠或不按宿主页对齐"; at = run[k].lo; }
-        for (uint64_t k = 0; !bad && k < hd.nsh; k++) { int in = 0; for (uint64_t r = 0; r < hd.nrun && !in; r++) in = sh[k] >= run[r].lo && sh[k] < run[r].hi;
-            if ((sh[k] & (pg - 1)) || !in) { bad = "副本页不按宿主页对齐或不在任何 run 里"; at = sh[k]; } }
+        for (uint64_t k = 0; !bad && k < hd.nsh; k++) if (!vp_sh_ok(run, hd.nrun, sh[k], pg)) { bad = "副本页不按宿主页对齐或不在任何 run 里"; at = sh[k]; }
         if (bad) {
             if (at != ~0ull) LOG("【红】 即时存档恢复：虚拟池 %p（%p+%#llx）偏移 %#llx：%s", (const void *)o, (void *)base, (unsigned long long)hd.len, (unsigned long long)at, bad);
             else LOG("【红】 即时存档恢复：虚拟池 %p（%p+%#llx）：%s", (const void *)o, (void *)base, (unsigned long long)hd.len, bad);
