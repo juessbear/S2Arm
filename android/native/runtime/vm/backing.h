@@ -30,6 +30,8 @@ uint64_t plat_backing_sequence(void);
 int plat_backing_reset(void);
 // Allocated backing blocks, counted once across all aliases; -1 if unavailable.
 int64_t plat_backing_allocated_bytes(void);
+// 即时存档挑页用（runtime/src/snapshot.c 弱引用）：背板描述符写进 fds（至多 max 个），回个数；未 open 回 0
+int s2a_snap_backing_fds(int *fds, int max);
 uint64_t plat_backing_limit(void);      // 0 = 尚未 open
 uint64_t plat_backing_deferred(void);   // 推迟打洞的累计次数
 

@@ -71,3 +71,53 @@ static inline int s2a_snap_extent_selftest(const char *dir, int broken, char *ms
              nres, old_nz, new_nz, miss, marked, bad_nz, bad_mark, (unsigned long long)st.next, st.fallback, st.err);
     return miss || bad_nz || (!st.fallback && bad_mark) ? 1 : 0;   // 走了兜底（整段按有数据）时被标集合必然多，只要求不漏
 }
+
+#if !defined(__APPLE__)
+// ---- 安卓背板（memfd / 磁盘无名文件，android/native/runtime/vm/backing.c）里「不在页表」的页 ----
+//   窗口是背板的 MAP_SHARED 映射。共享页被换出到交换区（zram）或文件页写回后被收走，页表项是空的：pagemap 的「在内存」「在交换区」两位都是 0，
+//   mincore 也报 0，可页里的数据还在（换出位置记在背板自己的页缓存树里，不进页表；主机 Linux 7.0 实测，真机 6.6 同一路径）。
+//   原先 dump_mem 只看页表，把这些单元当成「没碰过」不存，恢复后是全零（12-20 真机惊奇：存档时客体 memfd 换出 224 MB，恢复局崩在全零对象上、音效全无）。
+//   做法：对背板的每个映射段按文件问数据区（SEEK_DATA / SEEK_HOLE：shmem 把换出的页算数据，从没写过 / 打过洞的是空洞），
+//   有数据、页表又不报的单元补 PAGED_OUT（= 要读、要存；读经只读别名，内核把页换回来）。空洞照旧不存，存档不变大。
+//   段的文件偏移按 /proc/self/maps 取，不假设等于地址（别名区的物理映射、MapMemory 别名映射的是别处的偏移）
+#define SNAP_FILE_MARK_VA 1
+#define SNAP_RES_BACKING 4   // vec 里额外记「这一单元是按背板补标的」（只计数用；Linux 驻留只写 1 / 2 两位）
+typedef struct { uint64_t lo, hi, off; int fd; } snap_bseg;
+// 读一遍 /proc/self/maps：对象号是 fds[k] 的共享段记成 {lo, hi, 文件偏移, fds[k]}，按地址升序（*out 由调用方 free）。
+//   *nmiss：名字含 memfd:s2a-guest、却不是 fds 里任何一个的共享段数（背板 fd 没取到 / 对不上，这些段挑不出换出页）。
+//   读不了 maps、段表扩不了容回 -1（*out 置空）：不回半张表——后面的段会悄悄漏标，调用方按 -1 打红
+static inline int snap_bseg_list(const int *fds, int nfd, snap_bseg **out, int *nmiss) {
+    uint64_t obj[4]; int nf = nfd < 4 ? nfd : 4; *out = NULL; *nmiss = 0;
+    for (int k = 0; k < nf; k++) obj[k] = snap_plat_fd_obj(fds[k]);
+    FILE *f = fopen("/proc/self/maps", "re"); if (!f) return -1;
+    char *line = NULL, perm[5]; size_t lcap = 0; int n = 0, cap = 0;
+    while (getline(&line, &lcap, f) > 0) {
+        unsigned long long l, h, o, ino; unsigned maj, mn; int at = 0;
+        if (sscanf(line, "%llx-%llx %4s %llx %x:%x %llu %n", &l, &h, perm, &o, &maj, &mn, &ino, &at) != 7 || perm[3] != 's' || !ino) continue;
+        uint64_t oc = snap_plat_obj_code(maj, mn, ino); int k = 0; while (k < nf && obj[k] != oc) k++;
+        if (k == nf) { if (strstr(line + at, "memfd:s2a-guest")) ++*nmiss; continue; }
+        if (n == cap) { snap_bseg *t = realloc(*out, sizeof **out * (size_t)(cap = cap ? cap * 2 : 1024)); if (!t) { free(*out); *out = NULL; n = -1; break; } *out = t; }
+        (*out)[n++] = (snap_bseg){l, h, o, fds[k]};
+    }
+    free(line); fclose(f); return n;
+}
+// 区 [lo, lo + np * pg)（vec 第 i 项 = 第 i 个单元，lo 按 pg 对齐）：与它相交的背板段里文件有数据、vec 里既不驻留也不换出的单元补 PAGED_OUT | BACKING。
+//   单元可跨几个 4 KB 段、段的文件偏移不必按 pg 对齐，逐段按自己的偏移换回地址。st：nfile = 补标单元数，next / bext = 数据区段数 / 字节，err = 首个 errno。
+//   按块查回错的段回 -1，不兜底「整段按有数据」：shmem 空洞经映射读会分配实页，整段读会把整个堆分配出来；已标的保留，其余段照查
+static inline int snap_bseg_mark(const snap_bseg *s, int ns, uint64_t lo, size_t np, uint64_t pg, char *vec, snap_file_stat *st) {
+    const uint64_t hi = lo + np * pg; int lo_i = 0, hi_i = ns, rc = 0;
+    while (lo_i < hi_i) { int m = (lo_i + hi_i) / 2; if (s[m].hi <= lo) lo_i = m + 1; else hi_i = m; }   // 第一个 hi > lo 的段
+    for (int j = lo_i; j < ns && s[j].lo < hi; j++) {
+        uint64_t a = s[j].lo > lo ? s[j].lo : lo, b = s[j].hi < hi ? s[j].hi : hi;
+        for (uint64_t v = a; v < b; ) {
+            off_t len; int data = snap_file_extent(s[j].fd, (off_t)(s[j].off + (v - s[j].lo)), (off_t)(b - v), &len);
+            if (data < 0) { if (!st->fallback++) st->err = errno; rc = -1; break; }
+            if (data) { st->next++; st->bext += (uint64_t)len;
+                for (uint64_t u = (v - lo) / pg, ue = (v + (uint64_t)len - 1 - lo) / pg; u <= ue && u < np; u++)
+                    if (!(vec[u] & (SNAP_RES_INCORE | SNAP_RES_PAGED_OUT))) { vec[u] |= SNAP_RES_PAGED_OUT | SNAP_RES_BACKING; st->nfile++; } }
+            v += (uint64_t)len;
+        }
+    }
+    return rc;
+}
+#endif

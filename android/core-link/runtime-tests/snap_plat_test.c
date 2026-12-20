@@ -143,6 +143,100 @@ static int t_res_swap(void) {
     return 0;
 }
 
+// res-shmem-swap（12-20 真机惊奇：恢复局崩在全零对象上）：窗口是背板 memfd 的 MAP_SHARED 映射。共享页换出到交换区后页表项是空的，
+//   pagemap「在内存」「在交换区」两位都是 0（res-swap 测的匿名私有页才报换出），原先 dump_mem 只看页表，这些单元不存、恢复后是零。
+//   6 个单元：0、1 写满非零，2 从没写（空洞），3 写零（文件里有页、内容全零），4 只写第 3 个宿主页，5 空洞；全部 MADV_PAGEOUT 到页表不报，
+//   再走 dump_mem 同一套挑页（snap_plat_residency + 按背板补标 snap_bseg_list / snap_bseg_mark）：0、1、3、4 要标成要存，2、5 不标（空洞不进快照）。
+//   主机没有交换区 / 换不出：回 77（未测）。末尾打一行读数：换出的 64 MB 经映射读回的耗时（存档时多读回这些页的代价）
+static int pm_present(const uint8_t *p, size_t n) {   // [p, p + n) 里页表报「在内存」或「在交换区」的宿主页数
+    int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC), c = 0; long hp = sysconf(_SC_PAGESIZE); if (fd < 0) return -1;
+    for (size_t o = 0; o < n; o += (size_t)hp) { uint64_t e = 0; if (pread(fd, &e, 8, (off_t)((uintptr_t)(p + o) / (uintptr_t)hp * 8)) == 8 && (e >> 62)) c++; }
+    close(fd); return c;
+}
+static int pageout_all(uint8_t *p, size_t n) {   // 换出到页表一页不报；2 秒换不出回 -1
+    for (uint64_t t0 = snap_plat_now_ns(); ; usleep(10000)) {
+        if (madvise(p, n, MADV_PAGEOUT) && errno == EINVAL) return -1;
+        if (!pm_present(p, n)) return 0;
+        if (snap_plat_now_ns() - t0 > 2000000000ull) return -1;
+    }
+}
+static int t_res_shmem_swap(void) {
+    FILE *f = fopen("/proc/swaps", "r"); char line[256]; int lines = 0;
+    if (f) { while (fgets(line, sizeof line, f)) lines++; fclose(f); }
+    if (lines <= 1) { fprintf(stderr, "未测：主机无交换区\n"); return 77; }
+    long hp = sysconf(_SC_PAGESIZE);
+    int fd = memfd_create("s2a-guest", MFD_CLOEXEC); if (fd < 0 || ftruncate(fd, (off_t)(6 * U))) FAIL("res-shmem-swap：memfd 建不出 errno=%d", errno);
+    uint8_t *p = map16(6, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); if (!p) FAIL("res-shmem-swap：映射失败 errno=%d", errno);
+    memset(p, 0x11, U); memset(p + U, 0x22, U); memset(p + 3 * U, 0, U); memset(p + 4 * U + 2 * (size_t)hp, 0x44, (size_t)hp);
+    if (pageout_all(p, 6 * U)) { fprintf(stderr, "未测：主机换不出 memfd 共享页（MADV_PAGEOUT）\n"); return 77; }
+    char vec[6]; if (snap_plat_residency((uint64_t)(uintptr_t)p, 6 * U, vec)) FAIL("res-shmem-swap：snap_plat_residency 失败 errno=%d", errno);
+#ifdef SNAP_FILE_MARK_VA
+    { int fds[1] = {fd}, miss = 0; snap_bseg *sg = NULL; int ns = snap_bseg_list(fds, 1, &sg, &miss); snap_file_stat st = {0};
+      if (ns < 1) FAIL("res-shmem-swap：背板映射段表 %d 段，期望 ≥ 1", ns);
+      if (snap_bseg_mark(sg, ns, (uint64_t)(uintptr_t)p, 6, U, vec, &st)) FAIL("res-shmem-swap：按背板补标回错 errno=%d", st.err);
+      free(sg); }
+#endif
+    static const int want[6] = {1, 1, 0, 1, 1, 0};
+    static const char *what[6] = {"写满、已换出", "写满、已换出", "空洞", "写零、已换出", "只写第 3 个宿主页、已换出", "空洞"};
+    for (int i = 0; i < 6; i++) if (!!(vec[i] & (SNAP_RES_INCORE | SNAP_RES_PAGED_OUT)) != want[i])
+        FAIL("res-shmem-swap：单元 %d（%s）要存=%d，期望 %d（vec=%#x；页表此刻报的宿主页 %d 个）", i, what[i], !want[i], want[i], (unsigned)(uint8_t)vec[i], pm_present(p + i * U, U));
+    if (p[0] != 0x11 || p[U] != 0x22 || p[4 * U + 2 * (size_t)hp] != 0x44) FAIL("res-shmem-swap：换出的页读回内容不对");
+    munmap(p, 6 * U); close(fd);
+    // 读数：64 MB 写满（每 8 字节不同，压缩比接近真实数据）换出后单线程读回
+    const size_t big = 64u << 20; int bf = memfd_create("s2a-guest-rate", MFD_CLOEXEC); uint8_t *b = bf >= 0 && !ftruncate(bf, (off_t)big) ? map16(big / U, PROT_READ | PROT_WRITE, MAP_SHARED, bf, 0) : NULL;
+    if (b) { uint64_t x = 0x9E3779B97F4A7C15ull; for (size_t o = 0; o < big; o += 8) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; memcpy(b + o, &x, 8); }
+        if (!pageout_all(b, big)) { uint64_t t0 = snap_plat_now_ns(); volatile uint8_t sink = 0; for (size_t o = 0; o < big; o += (size_t)hp) sink ^= b[o]; (void)sink;
+            double ms = (snap_plat_now_ns() - t0) / 1e6; printf("res-shmem-swap 读数：换出的 64 MB memfd 共享页单线程读回 %.0f ms（%.0f MB/s）\n", ms, 64.0 / (ms / 1000.0)); }
+        munmap(b, big); }
+    if (bf >= 0) close(bf);
+    return 0;
+}
+
+// bseg-subunit：背板段不按 16 KB 单元对齐（宿主 4 KB 页；别名区 / MapMemory 别名按 4 KB 映射）。占位 5 个单元 ---p 匿名，其中：
+//   段 A [1U+4K, 1U+8K) 文件偏移 20U：空洞；段 B [1U+12K, 3U) 文件偏移 30U：文件 30U（= 1U+12K，单元 1）、30U+12K（= 2U+8K，单元 2 的第 3 个宿主页）有数据；
+//   段 C [3U+8K, 4U) 文件偏移 40U：空洞，文件 40U+8K（段尾之外、不在任何映射里）有数据；单元 0、4 及其余缝隙是 ---p 匿名。
+//   期望只标 1、2（单元 1 跨 A、B 两段）：3 不能因段 C 之外的文件数据被标、相邻匿名单元 4 不能被标；补标只问文件不读页，背板已分配块数前后不变
+static int t_bseg_subunit(void) {
+#ifdef SNAP_FILE_MARK_VA
+    const size_t K = 4096; if (getpagesize() != 4096) { fprintf(stderr, "未测：宿主页不是 4 KB\n"); return 77; }
+    int fd = memfd_create("bseg-sub", MFD_CLOEXEC); if (fd < 0 || ftruncate(fd, (off_t)(48 * U))) FAIL("bseg-subunit：memfd 建不出 errno=%d", errno);
+    static uint8_t pg_[4096]; memset(pg_, 0x5A, K);
+    if (pwrite(fd, pg_, K, (off_t)(30 * U)) != (ssize_t)K || pwrite(fd, pg_, K, (off_t)(30 * U + 3 * K)) != (ssize_t)K || pwrite(fd, pg_, K, (off_t)(40 * U + 2 * K)) != (ssize_t)K)
+        FAIL("bseg-subunit：写背板失败 errno=%d", errno);
+    uint8_t *p = anon16(5, PROT_NONE); if (!p) FAIL("bseg-subunit：占位失败 errno=%d", errno);
+    if (mmap(p + U + K, K, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, (off_t)(20 * U)) != p + U + K
+        || mmap(p + U + 3 * K, 2 * U - 3 * K, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, (off_t)(30 * U)) != p + U + 3 * K
+        || mmap(p + 3 * U + 2 * K, U - 2 * K, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, (off_t)(40 * U)) != p + 3 * U + 2 * K) FAIL("bseg-subunit：映射失败 errno=%d", errno);
+    struct stat s0, s1; fstat(fd, &s0);
+    int fds[1] = {fd}, miss = 0; snap_bseg *sg = NULL; int ns = snap_bseg_list(fds, 1, &sg, &miss); snap_file_stat st = {0}; char vec[5] = {0};
+    if (ns != 3) FAIL("bseg-subunit：背板映射段表 %d 段，期望 3", ns);
+    if (snap_bseg_mark(sg, ns, (uint64_t)(uintptr_t)p, 5, U, vec, &st)) FAIL("bseg-subunit：按背板补标回错 errno=%d", st.err);
+    free(sg); fstat(fd, &s1);
+    static const int want[5] = {0, 1, 1, 0, 0};
+    static const char *what[5] = {"---p 匿名", "跨段 A（空洞）、B（有数据）", "段 B 中间有数据", "段 C 空洞、段尾之外的文件有数据", "相邻 ---p 匿名"};
+    for (int i = 0; i < 5; i++) if (!!(vec[i] & SNAP_RES_PAGED_OUT) != want[i]) FAIL("bseg-subunit：单元 %d（%s）补标=%d，期望 %d", i, what[i], !want[i], want[i]);
+    if (st.nfile != 2) FAIL("bseg-subunit：补标计数 %llu，期望 2", (unsigned long long)st.nfile);
+    if (s1.st_blocks != s0.st_blocks) FAIL("bseg-subunit：补标让背板分配了块（%lld → %lld）", (long long)s0.st_blocks, (long long)s1.st_blocks);
+    munmap(p, 5 * U); close(fd);
+#endif
+    return 0;
+}
+// bseg-oom：段表扩容（realloc）失败回 -1、*out 置空（不回半张表，dump_mem 按 -1 打红）。链接时 --wrap=realloc，开关开着时回 NULL
+static int g_realloc_fail;
+void *__real_realloc(void *q, size_t n);
+void *__wrap_realloc(void *q, size_t n) { if (g_realloc_fail) { errno = ENOMEM; return NULL; } return __real_realloc(q, n); }
+static int t_bseg_oom(void) {
+#ifdef SNAP_FILE_MARK_VA
+    int fd = memfd_create("bseg-oom", MFD_CLOEXEC); if (fd < 0 || ftruncate(fd, (off_t)U)) FAIL("bseg-oom：memfd 建不出 errno=%d", errno);
+    uint8_t *p = map16(1, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); if (!p) FAIL("bseg-oom：映射失败 errno=%d", errno);
+    int fds[1] = {fd}, miss = 0; snap_bseg *sg = (snap_bseg *)1;
+    g_realloc_fail = 1; int ns = snap_bseg_list(fds, 1, &sg, &miss); g_realloc_fail = 0;
+    if (ns != -1 || sg) FAIL("bseg-oom：段表扩容失败时回 %d、表 %s，期望 -1、空（回半张表会让后面的段悄悄漏标）", ns, sg ? "非空" : "空");
+    munmap(p, U); close(fd);
+#endif
+    return 0;
+}
+
 static int t_region(void) {
     uint8_t *p = anon16(3, PROT_READ | PROT_WRITE); snap_region r; uint64_t a = (uint64_t)(uintptr_t)p;
     if (!p) FAIL("region：mmap 失败 errno=%d", errno);
@@ -690,7 +784,7 @@ int main(int argc, char **argv) {
     static const struct { const char *name; int (*fn)(void); } cases[] = {
         {"apply", t_apply}, {"apply-nothread", t_apply_nothread}, {"cond", t_cond},
         {"exe", t_exe}, {"free", t_free}, {"footprint", t_footprint}, {"program-id", t_program_id}, {"mem-avail", t_mem_avail},
-        {"res-unit", t_res_unit}, {"res-swap", t_res_swap}, {"region", t_region}, {"obj", t_obj}, {"alias", t_alias}, {"alias-span", t_alias_span}, {"probe", t_probe},
+        {"res-unit", t_res_unit}, {"res-swap", t_res_swap}, {"res-shmem-swap", t_res_shmem_swap}, {"bseg-subunit", t_bseg_subunit}, {"bseg-oom", t_bseg_oom}, {"region", t_region}, {"obj", t_obj}, {"alias", t_alias}, {"alias-span", t_alias_span}, {"probe", t_probe},
         {"region-16k", t_region_16k}, {"region-16k-code", t_region_16k_code}, {"region-16k-nodup", t_region_16k_nodup}, {"region-16k-tinycode", t_region_16k_tinycode}, {"alias-reserve-zero", t_alias_reserve_zero}, {"alias-private-data", t_alias_private_data},
         {"alias-locked", t_alias_locked}, {"alias-locked-roomy", t_alias_locked_roomy},
         {"alias-locked-oldkernel", t_alias_locked_oldkernel}, {"alias-locked-oldkernel-roomy", t_alias_locked_oldkernel_roomy},

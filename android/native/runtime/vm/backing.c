@@ -526,6 +526,17 @@ int plat_backing_reset(void) {
     return error;
 }
 
+// 即时存档（runtime/src/snapshot.c dump_mem，弱引用）：背板的描述符（单文件 / 磁盘时另有堆头的 memfd），回个数。存档按它们问文件数据区，
+//   挑出换出到交换区、页表里看不见的共享页。fd 开局装好后不再换（plat_backing_reset 只打洞），调用方用完不关
+int s2a_snap_backing_fds(int *fds, int max) {
+    int n = 0;
+    pthread_mutex_lock(&g_bk_mu);
+    if (g_bk_fd >= 0 && n < max) fds[n++] = g_bk_fd;
+    if (g_ram_fd >= 0 && n < max) fds[n++] = g_ram_fd;
+    pthread_mutex_unlock(&g_bk_mu);
+    return n;
+}
+
 int64_t plat_backing_allocated_bytes(void) {
     // Pin the file while open/selfcheck owns its descriptor. Do the filesystem
     // query outside the VM lock so other threads can map, punch or reset it.

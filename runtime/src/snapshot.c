@@ -324,6 +324,8 @@ int s2a_snap_page_released(uint64_t hp) __attribute__((weak));   // svc_mem.c：
 #if !defined(__APPLE__)
 // 弱链接[android]：s2a_snap_mod_range（android/native/runtime/platform/vawin_android.inc 提供：模块区 [g_mod_base, 已切字节)；没有模块区回 0；鸿蒙 / 不链安卓平台层的单测没有，没有就只扫窗口）
 int s2a_snap_mod_range(uint64_t *lo, uint64_t *n) __attribute__((weak));
+// 弱链接[android]：s2a_snap_backing_fds（android/native/runtime/vm/backing.c：客体内存背板的描述符；不链背板的单测 / 鸿蒙没有，没有时进程里的 s2a-guest memfd 段打红）
+int s2a_snap_backing_fds(int *fds, int max) __attribute__((weak));
 #endif
 static _Atomic int g_snap_abandoned;   // 看门狗放弃了这次存档（定义在看门狗一节）：游戏已解冻、内存权限已还原，存档线程不能再读游戏内存
 #include "snapalias.h"   // 读游戏内存走只读别名（D-KNAN：原页权限不动，宿主线程冻结期间改原页权限也不影响读）
@@ -376,6 +378,14 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
     size_t hcap = 1 << 16, hn = 0; uint64_t *hk = calloc(hcap, 8), *hv = calloc(hcap, 8); double t_hash = 0;   // 去重表：页哈希 → 首次出现的页地址
     static char pre_wv[SNAP_PRE_WIN]; size_t pre_pages = 0; double pre_s = 0, t_scan0 = now_s();   // 多核先取回：当前窗口要看的页（snap_win_want）、取回页数、用时
     static uint8_t ps_cls[SNAP_PRE_WIN]; static uint64_t ps_h[SNAP_PRE_WIN]; size_t ps_i0 = 0, ps_n = 0, ps_pages = 0; double ps_s = 0;   // 多核先判零：当前窗口第 ps_i0 + k 页的判零 / 哈希（ps_n = 0：这个窗口没先算）
+#if !defined(__APPLE__)
+    // 背板里「不在页表」的页（换出到交换区等，见 snapfile.h snap_bseg_mark）：背板映射段表整份读一次 maps，逐区按文件数据区补标。
+    //   段表在存档开头取一次，此时游戏线程已冻结、不再换映射；宿主线程若在存档途中重映射背板，地址会配上过期的文件偏移（冻结期间不该发生）
+    int bfd[2], nbfd = s2a_snap_backing_fds ? s2a_snap_backing_fds(bfd, 2) : 0, bmiss = 0; snap_bseg *bseg = NULL;
+    int nbseg = snap_bseg_list(bfd, nbfd > 0 ? nbfd : 0, &bseg, &bmiss); snap_file_stat bst = {0}; uint64_t bk_saved = 0, bk_zero = 0, bk_skip = 0; int bk_bad = 0;
+    if (nbseg < 0) LOG("【红】即时存档：背板映射段表取不到（读不了 /proc/self/maps 或段表内存不够），换出到交换区的共享页挑不出来（恢复后这些页是零）");
+    if (bmiss) LOG("【红】即时存档：进程里有 %d 段客体内存 memfd 映射对不上背板描述符（%s），这些段换出到交换区的页挑不出来（恢复后是零）", bmiss, s2a_snap_backing_fds ? "背板访问器报的描述符里没有它" : "没链背板访问器");
+#endif
     // 1) 收集要存的连续页段：当前可读、非代码、不在服务层共享内存里、驻留（含换出）、非全零
     for (int ri = 0; ri < nrg && !afail && !atomic_load(&g_snap_abandoned); ri++) {
     base = rb[ri]; size = rn[ri]; int nreg0 = *nreg;
@@ -401,6 +411,11 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
         //   文件还有可写共享映射时 APFS 把整个文件都报成数据（Mac / iPhone 实测：只写两页的 1 GB 文件 SEEK_HOLE(0) = 文件末尾，解映射后才准），
         //   原先整个窗口（几十 GB）逐页读回判零：一款大游戏 iPhone 存档「内存」段 12～15 秒、Mac 强制文件后备 17 秒。
         //   还没写回的脏页没有块（报空洞），但它们驻留、mincore 照样报
+#if !defined(__APPLE__)
+        // 内存代价：补标的单元由多核先取回与经别名读从交换区换回内存，存完仍驻留（D2 那次约 +224 MB），直到系统再次换出；不另行处理
+        if (nbseg > 0 && snap_bseg_mark(bseg, nbseg, lo, np, pg, vec, &bst) && !bk_bad++)
+            LOG("【红】即时存档：背板按块查数据区失败（errno %d），出错的段只按页表挑页（换出到交换区的共享页会漏存）", bst.err);
+#endif
         char *ck = NULL;   // 对照诊断（S2A_SNAP_EXTENT_CHECK=1）：按块查之前，记下哪些页不驻留、不换出——旧方法（SEEK_DATA 把整段报成数据）会逐页读回判零的那些
         if (gfd >= 0 && g_ext_check && (ck = malloc(np))) for (size_t i = 0; i < np; i++) ck[i] = !(vec[i] & (SNAP_RES_INCORE | SNAP_RES_PAGED_OUT));
         if (gfd >= 0) {   // 看门狗：文件数据区逐段报时刻（snap_progress_tick）
@@ -440,6 +455,9 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
             if (!(vec[i] & (SNAP_RES_INCORE | SNAP_RES_PAGED_OUT))) continue;
             // 游戏已释放、宿主还没清零的页（文件后备懒清零：设成不可访问、内容是作废的旧数据，再放出来时才清零）：语义上是零页，不存——
             //   原先它们按「不可读但有用」临时加读整段存进快照（iPhone 缺省开文件后备，小游戏释放过的堆全进了快照）
+#if !defined(__APPLE__)
+            if ((vec[i] & SNAP_RES_BACKING) && ((noread && s2a_snap_page_released && s2a_snap_page_released(pa)) || in_ranges(pa, sb, sn, ns))) bk_skip++;
+#endif
             if (noread && s2a_snap_page_released && s2a_snap_page_released(pa)) { g_dump_released++; continue; }
             if (in_ranges(pa, sb, sn, ns)) continue;
             const uint8_t *pp = snap_alias_at(&blk, pa, pg, lo, hi, CH); if (!pp) {
@@ -447,6 +465,9 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
                 af_pa = pa; af_lo = lo; af_hi = hi; af_prot = (uint32_t)vr.prot;
 #endif
                 afail = 1; break; }   // 经别名读（见 snapalias.h）
+#if !defined(__APPLE__)
+            if (vec[i] & SNAP_RES_BACKING) { if (pc == 1 || (!pc && page_zero(pp))) bk_zero++; else bk_saved++; }
+#endif
             if (pc == 1 || (!pc && page_zero(pp))) continue;
             if (hk && hv) {   // 按内容去重（见 page_hash）
                 double th = now_s(); uint64_t h = pc == 2 ? ps_h[i - ps_i0] : page_hash(pp); size_t j = (size_t)(h * 0x9E3779B97F4A7C15ull >> 20) & (hcap - 1); int dup = 0;
@@ -542,6 +563,12 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
     if (nnr) LOG("即时存档：不可读的内存段 %d 段 %.1f MB 经只读别名存进快照（原页权限不动；游戏设的权限，恢复时照权限账收回）", nnr, g_dump_noread_b / 1048576.0);
     free(hk); free(hv);
     if (g_ndup) LOG("即时存档：游戏内存按内容去重 %zu 页（%.1f MB）只记引用不存数据（判重 %.2f s）", g_ndup, g_ndup * (double)pg / 1048576.0, t_hash);
+#if !defined(__APPLE__)
+    if (nbfd > 0) LOG("即时存档：共享内存里不在页表的页（换出 / 只在背板里）按背板补标 %llu 个单元（%.1f MB），读回非零存下 %llu 个（%.1f MB，含去重）、全零 %llu 个、跳过 %llu 个（已释放 / 服务层共享内存）；背板映射 %d 段、数据区 %llu 段 %.1f MB、查失败 %d 段",
+                      (unsigned long long)bst.nfile, bst.nfile * (double)pg / 1048576.0, (unsigned long long)bk_saved, bk_saved * (double)pg / 1048576.0, (unsigned long long)bk_zero, (unsigned long long)bk_skip,
+                      nbseg, (unsigned long long)bst.next, bst.bext / 1048576.0, bst.fallback);
+    free(bseg);
+#endif
     if (g_dump_released) LOG("即时存档：游戏已释放、待清零的页 %llu 个（%.1f MB）不存（语义上是零页）", (unsigned long long)g_dump_released, g_dump_released * (double)pg / 1048576.0);
     free(sp); *raw_out = raw; *comp_out = comp; return e ? -1 : 0;
 }
