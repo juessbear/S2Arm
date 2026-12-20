@@ -66,6 +66,7 @@ typedef struct {
 #if !defined(__APPLE__)
     _Atomic uint64_t generation[LEAF_N];                     // Android：GPU重新脏化不能被旧skip/无进展判据吞掉
 #endif
+    _Atomic uint8_t mpseq[LEAF_N];                           // 每页改保护序号（mp / 批量改保护各加 1，回绕无妨）：READFLUSH 竞争分支判「两次缺页之间有没有人改过保护」
     _Atomic uint8_t reject[LEAF_N];                          // 过期缺页计数（0 = 首次按竞争/重执行；lastp 非 RW / 外部改过时 1 = 再缺页交回）；苹果自 10-28 审计 #806 起也用
     _Atomic uint64_t *_Atomic mmask;                          // LEAF_N × 8，开关开时分配（leaf_es_alloc，持 g_mu）；信号里原子读，NULL = 不模拟
     _Atomic uint16_t *_Atomic eslot;                          // LEAF_N × 8
@@ -200,7 +201,7 @@ uint64_t s2a_track_protected_pages(void) { return atomic_load(&g_prot_pages); }
 // 改一页保护：0 成功；-1 失败（只在苹果上返回：记账保护已改回调用前的值，调用方不得发布这次改动——审计 #836 F-apple-mp-lastp）
 static int mp(uintptr_t pn, int prot) {
     leaf_t *l = leaf_of(pn); uint8_t old = l ? atomic_load(&l->lastp[LI(pn)]) : 0;
-    if (l) atomic_store(&l->lastp[LI(pn)], (uint8_t)prot);
+    if (l) { atomic_fetch_add(&l->mpseq[LI(pn)], 1); atomic_store(&l->lastp[LI(pn)], (uint8_t)prot); }   // 序号先于记账保护变：读到新记账的一定读到新序号
     if (mprotect((void *)(pn << g_shift), g_pg, prot)) { int e = errno; if (atomic_fetch_add(&g_mp_fail, 1) < 8) { sigsafe_hex("[track] 【红】mprotect 失败 addr=", (uint64_t)(pn << g_shift)); sigsafe_hex("prot=", (uint64_t)prot); sigsafe_hex("errno=", (uint64_t)e); write(2, "\n", 1); }
 #if !defined(__APPLE__)
         // Android 不把未落地的保护发布为成功；本函数也用于信号上下文。
@@ -507,6 +508,48 @@ static void rfq_put(uintptr_t pn) {
             atomic_store(&g_rfq[h % RFQ], pn + 1); return; }
     }
 }
+// ---- 缺页重执行的第二道保险（同 graphics/nvn/gfx/nvn/nvn_dirty.c 同名一节；12-20 真机 D5 T5 一次读缺页原地转了几十秒）----
+// READFLUSH 竞争分支不改保护、只回 1。同一线程对同一页、两次之间这页没被改过保护（mpseq 不变）、相隔不到 RX_GAP_NS 又进来 = 重执行没让它前进：
+//   第 2 次占页、复核记账后按记账保护重设内核保护并打「缺页重执行」红行；第 3 次起回 0（交回崩溃报告），不空转。
+// 信号上下文：原子量、clock_gettime、pthread_self、write；不分配、不加锁、不碰线程局部变量。
+// 红行写宿主日志 fd（g_s2a_logfd）：安卓上是会话日志文件的直写 fd（os.c s2a_android_session_log_start）；fd 2 会被 C# StdErrAdapter 接成管道、
+//   异步转写，紧接着崩溃时这行可能丢。crash.c 的原始现场同样直写这个 fd
+extern int g_s2a_logfd __attribute__((weak));   // 只弱声明、不定义：定义在 runtime/src/native.h（os.c 构造函数改成 dup 出的 fd）；同一编译单元先引本文件再引 native.h 的夹具（readback-registration-tests/native_fixture.c）不能有第二份定义。没链进时取 2
+// ponytail: 64 格固定散列表，两条线程相撞同一格只会让计数重来（晚一次自愈）
+enum { RX_N = 64, RX_LOGS = 32 };
+#define RX_GAP_NS 10000000ull
+static struct { _Atomic uintptr_t id, th; _Atomic uint64_t key, t; _Atomic unsigned n; } g_rx[RX_N];
+static _Atomic unsigned g_rx_logs;
+// 取 64 位乘积的高 6 位：(x*K) % 64 只看 x 的低 6 位，页号 / 页地址会落进同一格
+static unsigned rx_slot(uintptr_t id, uintptr_t th) { return (unsigned)(((uint64_t)(id ^ (th * 31)) * 0x9E3779B97F4A7C15ull) >> 58); }
+static unsigned rx_note(uintptr_t id, uint64_t key) {
+    const uintptr_t th = (uintptr_t)pthread_self(); struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    const uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    __typeof__(&g_rx[0]) e = &g_rx[rx_slot(id, th)];
+    unsigned n = 1;
+    if (atomic_load(&e->id) == id && atomic_load(&e->th) == th && atomic_load(&e->key) == key && now - atomic_load(&e->t) < RX_GAP_NS) n = atomic_load(&e->n) + 1;
+    else { atomic_store(&e->id, id); atomic_store(&e->th, th); atomic_store(&e->key, key); }
+    atomic_store(&e->n, n); atomic_store(&e->t, now);
+    return n;
+}
+static void rx_rekey(uintptr_t id, uint64_t key) {   // 自愈自己的 mp 推了序号：同一格跟着换，下一次再缺页仍算连续
+    const uintptr_t th = (uintptr_t)pthread_self(); __typeof__(&g_rx[0]) e = &g_rx[rx_slot(id, th)];
+    if (atomic_load(&e->id) == id && atomic_load(&e->th) == th) atomic_store(&e->key, key);
+}
+static void rx_put(char *b, int *k, const char *s) { while (*s && *k < 240) b[(*k)++] = *s++; }
+static void rx_num(char *b, int *k, uint64_t v, int hex) {
+    char d[20]; int m = 0; do { d[m++] = "0123456789abcdef"[v % (hex ? 16 : 10)]; v /= hex ? 16 : 10; } while (v && m < 20);
+    if (hex) rx_put(b, k, "0x");
+    while (m && *k < 240) b[(*k)++] = d[--m];
+}
+static void rx_red(void *addr, unsigned st, unsigned lp, unsigned seq, unsigned n, const char *what) {   // 一行，格式同 nvn_dirty.c rx_red
+    if (atomic_fetch_add(&g_rx_logs, 1) >= RX_LOGS) return;
+    char b[256]; int k = 0;
+    rx_put(b, &k, "缺页重执行【红】H2b track READFLUSH：地址 "); rx_num(b, &k, (uintptr_t)addr, 1);
+    rx_put(b, &k, " 读 账面 state="); rx_num(b, &k, st, 1); rx_put(b, &k, " lastp="); rx_num(b, &k, lp, 1); rx_put(b, &k, " 序号="); rx_num(b, &k, seq, 1);
+    rx_put(b, &k, " 连续 "); rx_num(b, &k, n, 0); rx_put(b, &k, " 次，"); rx_put(b, &k, what); b[k++] = '\n';
+    ssize_t w = write(&g_s2a_logfd ? g_s2a_logfd : 2, b, (size_t)k); (void)w;
+}
 int s2a_track_fault(void *addr, int is_write) {
     if (!g_pg) return 0;
     uintptr_t pn = (uintptr_t)addr >> g_shift; leaf_t *l = leaf_of(pn);
@@ -522,8 +565,32 @@ int s2a_track_fault(void *addr, int is_write) {
 #else
 #define LP_AT(k) lp
 #endif
-    if ((g_rf || atomic_load(&g_rfm_any)) && !is_write && l && lp != PROT_NONE && (lp & PROT_READ)) {
-        atomic_fetch_add(&g_races, 1); return 1; }   // READFLUSH 并发：缺页时还不可读、处理时已被别的线程降为可读——重执行
+    // 外部改过保护（0xfe：客人 SetMemoryPermission / 原生层改可访问性）不是本模块的保护。同写分支：首次给过期信号一次重执行，再缺页交回
+    if ((g_rf || atomic_load(&g_rfm_any)) && !is_write && l && lp == 0xfe) return atomic_fetch_add(&l->reject[LI(pn)], 1) == 0;
+    // READFLUSH 并发：缺页时还不可读、处理时已被别的线程降为可读——重执行。只认本模块设过的可读保护：0xff（叶子里从没跟踪过的页）不认，
+    //   原先 0xff & PROT_READ 也成立，同一片叶子里没跟踪过的页的读缺页会被当成竞争、永远重执行
+    if ((g_rf || atomic_load(&g_rfm_any)) && !is_write && l && (lp == PROT_READ || lp == (PROT_READ | PROT_WRITE))) {
+        atomic_fetch_add(&g_races, 1);
+        // 别的线程占着页（mp 先写记账保护、再 mprotect；批量改保护落地前也是 BUSY）：保护正在变，重执行，不计数
+        if (atomic_load(&l->state[LI(pn)]) == PG_BUSY) return 1;
+        const uint8_t seq = atomic_load(&l->mpseq[LI(pn)]);
+        const unsigned n = rx_note(pn, seq);
+        if (n == 1) return 1;
+#ifdef S2A_TRACK_TEST
+        if (s2a_track_test_heal_claim) s2a_track_test_heal_claim(pn);
+#endif
+        // 同一线程连续第 2 次起：占页（状态与记账保护对得上才占）后复核记账保护没变（同写分支）。占不到 / 变了（排空刚设了不可读陷阱，
+        //   state 仍 PG_RO、记账 NONE）= 别的线程改过，放回、重执行按新状态走，不按旧快照设回
+        const uint8_t want = lp == PROT_READ ? PG_RO : PG_RW; uint8_t cur = want;
+        if (!atomic_compare_exchange_strong(&l->state[LI(pn)], &cur, PG_BUSY)) return 1;
+        if (atomic_load(&l->lastp[LI(pn)]) != lp || atomic_load(&l->mpseq[LI(pn)]) != seq) { atomic_store(&l->state[LI(pn)], want); return 1; }   // 计数后、占页前有人完整改过一圈保护（记账值回到原样、序号变了）：也算前进
+        if (n > 2) { atomic_store(&l->state[LI(pn)], want); rx_red(addr, want, lp, seq, n, "自愈后仍缺页，交回崩溃报告"); return 0; }
+        const int ok = mp(pn, lp) == 0;   // 安卓上 mp 失败直接 _exit(125)（不发布未落地的保护）
+        rx_rekey(pn, atomic_load(&l->mpseq[LI(pn)]));
+        atomic_store(&l->state[LI(pn)], want);
+        rx_red(addr, want, lp, seq, n, ok ? "账上可读、内核不可读：按记账保护设回" : "按记账保护设回失败，交回崩溃报告");
+        return ok;
+    }
 #ifdef S2A_TRACK_TEST
     if (s2a_track_test_hook2) s2a_track_test_hook2(pn);
 #endif
@@ -1123,7 +1190,7 @@ void s2a_track_reprotect(uint64_t addr, uint64_t size, int perm) {
             }
             atomic_fetch_add(&g_mprotects, 1);
             if (run_prot != (PROT_READ | PROT_WRITE)) atomic_fetch_add(&g_prot_pages, pn - run0);
-            for (uintptr_t j = run0; j < pn; j++) { atomic_store(&leaf_of(j)->lastp[LI(j)], (uint8_t)run_prot); atomic_store(&leaf_of(j)->state[LI(j)], run_prot == PROT_READ ? PG_RO : PG_RW);
+            for (uintptr_t j = run0; j < pn; j++) { atomic_fetch_add(&leaf_of(j)->mpseq[LI(j)], 1); atomic_store(&leaf_of(j)->lastp[LI(j)], (uint8_t)run_prot); atomic_store(&leaf_of(j)->state[LI(j)], run_prot == PROT_READ ? PG_RO : PG_RW);
 #if !defined(__APPLE__)
                 atomic_store(&leaf_of(j)->reject[LI(j)], 0);
 #endif

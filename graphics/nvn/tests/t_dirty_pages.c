@@ -6,6 +6,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <stdlib.h>
 // nvn_dirty.c 的缺页路径问「这个 pc 是不是游戏代码」：宿主单测没有原生层，这里一律当宿主代码（这些用例不走回写读时等）
 struct module; struct module *module_of(const void *p) { (void)p; return 0; }
 
@@ -29,6 +31,15 @@ static int check_rw(void *addr, size_t len, int prot) {
     return 0;
 }
 static int fails;
+// 页能不能写（不经被测实现）：内核替用户态往这一字节写 0，不可写回 EFAULT、不触发信号
+static int can_write(void *p) { int fd = open("/dev/zero", O_RDONLY); ssize_t n = read(fd, p, 1); close(fd); return n == 1; }
+// 缺页处理打的「缺页重执行」红行走宿主日志 fd（g_s2a_logfd，runtime/src/native.h 的弱定义；安卓上是会话日志文件的直写 fd，不经 fd 2 的异步转写）：
+//   临时换成一个文件，事后读回（同时原样印出来留档）。fd 2 不截：红行落到 fd 2 就读不到，算不符
+extern int g_s2a_logfd;
+static char g_err[8192];
+static int g_cap_fd;
+static int cap_begin(void) { char path[] = "/tmp/t_dirty_rx_XXXXXX"; g_cap_fd = mkstemp(path); unlink(path); int save = g_s2a_logfd; g_s2a_logfd = g_cap_fd; return save; }
+static void cap_end(int save) { g_s2a_logfd = save; lseek(g_cap_fd, 0, SEEK_SET); ssize_t n = read(g_cap_fd, g_err, sizeof g_err - 1); g_err[n > 0 ? n : 0] = 0; close(g_cap_fd); if (g_err[0]) printf("  [日志 fd] %s", g_err); }
 #define CK(c, ...) do { if (!(c)) { fails++; printf("✗ "); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 int main(void) {
@@ -81,7 +92,32 @@ int main(void) {
         CK(g_rw_n == 1 && g_rw_seen == 1, "解保护那一刻：调 mprotect(可写) %d 次（期望 1）、查询判写过 %d（期望 1）", g_rw_n, g_rw_seen);
         CK(nvn_dirty_since((const void *)w, 1, g_rw_stamp) == 1 && w[1] == 2, "解保护之后：判写过、写入落地");
     }
+    {   // 第 9 组（12-20 真机 D5）：账上可写（NONE、保护过）、内核却只读（保护不是本模块设的 / 账和内核脱节）。原先每次写缺页都回 1
+        //   「别的线程刚解开」，同一线程原地重执行转圈。期望手写：第 1 次按竞争回 1；同一线程连续第 2 次按账设回可写、记脏、回 1、打
+        //   「缺页重执行」红行；设回之后仍只读（这里背后再设一次）第 3 次回 0，交给崩溃报告
+        uint8_t *h = m + 4 * pg;
+        nvn_dirty_protect(h, pg); h[0] = 1;                 // 真缺页：解保护，状态 NONE、代号 ≠ 0
+        mprotect(h, pg, PROT_READ);                         // 背后改只读
+        const uint64_t s9 = nvn_dirty_now();
+        const int sv = cap_begin();
+        const int c1 = g_hook(h + 8, 1, NULL), c2 = g_hook(h + 8, 1, NULL), w = can_write(h), since = nvn_dirty_since(h, 1, s9);
+        mprotect(h, pg, PROT_READ);
+        const int c3 = g_hook(h + 8, 1, NULL);
+        cap_end(sv); mprotect(h, pg, PROT_READ | PROT_WRITE);
+        char want[64]; snprintf(want, sizeof want, "地址 %#lx 写", (unsigned long)(uintptr_t)(h + 8));
+        CK(c1 == 1 && c2 == 1 && w && since == 1 && c3 == 0, "第 9 组 账上可写、内核只读：期望 回 1 / 回 1 且可写、记脏 / 回 0 → 实得 %d / %d 可写 %d 记脏 %d / %d", c1, c2, w, since, c3);
+        CK(strstr(g_err, "缺页重执行【红】H1 nvn_dirty release_page") && strstr(g_err, want) && strstr(g_err, "账面 gen=") && strstr(g_err, "连续 2 次") && strstr(g_err, "连续 3 次"),
+           "第 9 组 红行：以「缺页重执行」开头，带分支 H1 nvn_dirty release_page、%s、账面代号、连续 2 / 3 次", want);
+    }
+    {   // 第 10 组 负对照：真竞争（页确实已可写，别的线程刚解开）第一次照旧回 1、不打红、不多记脏
+        uint8_t *h = m + 5 * pg;
+        nvn_dirty_protect(h, pg); h[0] = 1;
+        const uint64_t s10 = nvn_dirty_now();
+        const int sv = cap_begin(); const int c = g_hook(h + 8, 1, NULL); cap_end(sv);
+        CK(c == 1 && !strstr(g_err, "缺页重执行") && nvn_dirty_since(h, 1, s10) == 0, "第 10 组 合法竞争：期望回 1、不打红、不记脏 → 实得 %d、红行 %s、记脏 %d", c,
+           strstr(g_err, "缺页重执行") ? "有" : "无", nvn_dirty_since(h, 1, s10));
+    }
     if (fails) { printf("✗ t_dirty_pages：%d 处不符\n", fails); return 1; }   // 原先有不符也照打 ✓、退出 0
-    printf("✓ t_dirty_pages：8 组用例全符（真写保护缺页；同页别的数据写过也标脏；远端池不登记不加保护；解保护前已推写代号）\n");
+    printf("✓ t_dirty_pages：10 组用例全符（真写保护缺页；同页别的数据写过也标脏；远端池不登记不加保护；解保护前已推写代号；账上可写内核只读按账设回、同页连续重执行有上限）\n");
     return 0;
 }

@@ -537,6 +537,8 @@ s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/tex1_fast_mutation_test.py"
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/dirty_fast_clear_mutation_test.py"
 # Step 2D8-C2：冷池加保护自适应前瞻窗（nvk_dirty_rearm_win）+ MP_FAULT/PROACTIVE 瞬时退避 + 三类 mp 分账（含 ASan/UBSan + 5 变异负控）
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/dirty_rearm_win_mutation_test.py"
+# 缺页只认领自己的范围 + 同页连续重执行上限（12-20 真机 D5 T5 地址 0xe38）：0 哨兵 / 范围与准入 / 上限 / 按账设回 / 计数散列 / 红行 fd / track 记账口径、占页复核、改保护序号，18 项点变异各撤一处必红（track 8 项只在 Linux）
+s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/dirty_rx_mutation_test.py"
 # 绑定热路径 UBO 异步填充槽扩容、C1 预热与长帧分账：5 组点变异各撤一处必红（纯宿主 C + ASan/UBSan）
 s2a_gate_step "$PY" "$repo_dir/graphics/nvn/tests/bind_dq_headroom_mutation_test.py"
 # C1 零表落位：重复重拷 / 建不出来不回退 / 硬帽失效 / 会话收尾不换代 / 永久回退还分配 / 签名不判内容 / 签名不含指针，7 处撤改各必红（纯宿主 C）
