@@ -318,7 +318,9 @@ def freeze_bad(text):
     bad += [x for x in ['取现场在阶段 3c'] if x in b]
     bad += [f'没到齐的原因缺「{x}」' for x in ['在系统调用里', 'pmach=0', '信号帧缺 FPSIMD', '处在宿主调用里', '信号没送到', '被游戏暂停停在门里'] if x not in b]
     # 不在自己客体栈上的（宿主函数入口的线程、宿主调用里回调的游戏函数）不记 RUN：判据在取现场之前；只链 thread.c 的单测弱缺省回 0（不当成功兜底）
-    bad += order(b, 'if (!thr_on_guest_stack(t)) continue;', 'if (snap_uc_get(', 'snap_run = 1')
+    #   判据读 SIGURG 那一刻（改道之前）记下的 pgstk，不读停放时的槽（改道已把 cur 下移，G3 / 12-20 真机 T1）
+    bad += order(b, 'if (!t->pgstk) continue;', 'if (snap_uc_get(', 'snap_run = 1')
+    if 'thr_on_guest_stack(' in b: bad.append('s2a_snap_freeze 又读停放时的切栈槽（thr_on_guest_stack）：改道后 cur ≠ top，永远判宿主调用里')
     w = fn_body(r.stdout, 'int sw_xstack_slot_on_guest(uint64_t slotp)')
     if w is None or 'return 0;' not in w: bad.append('thread.c 缺 sw_xstack_slot_on_guest 的弱缺省（回 0）')
     bad += ['s2a_gate_stop: ' + x for x in order(g, 'pmach = 0', 'pause_park(')]   # 门里停放不在游戏代码上：上一次抢占留下的 pmach 不能让冻结把旧信号帧当现场
@@ -381,7 +383,15 @@ def apple_sha4(text):
     r = pp(text, '__APPLE__'); bs = [fn_body(r.stdout, s) for s in (MAINF, STARTF, UNFRZ, PREEMPT)] if r.returncode == 0 else [None]
     return None if None in bs else hashlib.sha256('\x00'.join(re.findall(r'"(?:\\.|[^"\\])*"|\w+|\S', ''.join(bs))).encode()).hexdigest()
 APPLE_RUN_BASE_SHA = 'c746bc85f69c3d35a8ad626ad2c3c95680f8a6fa44b04a8f3fc69615e6431668'   # b8f682747 上 snap_thread_main + s2a_snap_threads_start + s2a_snap_unfreeze + on_preempt 的苹果 token 序列
-for case, bad in [('snap-run-pc-check', run_pc_bad(tc)), ('snap-run-load', run_load_bad(tc)), ('snap-preempt-load', preempt_load_bad(tc))]:
+# snap-preempt-gstack（G3）：on_preempt 在改道（s2a_android_fault_redirect_call 把切栈槽 cur 下移 256）之前按本线程的槽判「在不在客体栈上」，记进 pgstk
+SELFGS = 'static int self_on_guest_stack(void) {'   # 带花括号：跳过 on_preempt 前的前置声明
+def preempt_gstack_bad(text):
+    bs = droid(text, PREEMPT, SELFGS)
+    if bs is None: return ['预处理失败或找不到 on_preempt / self_on_guest_stack']
+    bad = order(bs[0], 'me->pmach = pc_in_guest_text(pc)', 'me->pgstk = self_on_guest_stack()', 's2a_android_fault_redirect_call(')
+    bad += [f'self_on_guest_stack 缺 {x}' for x in ['sw_xstack_slot_on_guest(', 'pthread_getspecific(', 'sw_xstack_pause_key()'] if x not in bs[1]]
+    return bad
+for case, bad in [('snap-run-pc-check', run_pc_bad(tc)), ('snap-run-load', run_load_bad(tc)), ('snap-preempt-load', preempt_load_bad(tc)), ('snap-preempt-gstack', preempt_gstack_bad(tc))]:
     r = fake(not bad, ''.join(x + '\n' for x in bad)); record(case, r, not bad)
 # snap-xstack-on-guest：冻结判「在自己客体栈上」的 xstack.c 判据 = 有客体栈（gtop）且没有切过栈的宿主调用（cur == top），只在非苹果编
 xs_c = root / 'runtime/src/xstack.c'
@@ -419,12 +429,13 @@ def freeze_build(name, tsrc=None):
         if not (d / 'android').exists(): (d / 'android').symlink_to(root / 'android')
         pre = ['-I', str(d / 'runtime/src')]
     r = subprocess.run([a.cc, '-std=gnu11', '-D_GNU_SOURCE', '-D__ANDROID__', '-DS2A_UNIT_TEST', '-pthread', '-Wall', '-Wextra', '-Werror', '-Wno-misleading-indentation', '-Wno-format-truncation']
-                       + pre + inc + ['-I', str(root), str(test.with_name('snap_freeze_test.c')), '-o', str(exe)], capture_output=True, text=True)
+                       + pre + inc + ['-I', str(root), str(test.with_name('snap_freeze_test.c')), str(test.with_name('snap_freeze_xs.c')), '-o', str(exe)], capture_output=True, text=True)
     return r, exe
 r, freeze_exe = freeze_build('snap-freeze'); record('snap-freeze-build', r, r.returncode == 0)
 if r.returncode == 0:
-    for case in ['mem-entry', 'nested', 'nested-life']:
-        r = subprocess.run([str(freeze_exe), case], capture_output=True, text=True, timeout=30, env=clean_env)
+    # sigurg-*（G3，12-20 真机 T1）：SIGURG 停住、在客体栈上的记 RUN；SIGURG 之前就在宿主回调里 / 没有客体栈的照旧拒（时限 1500 毫秒，拒的用例等满时限）
+    for case, lim in [('mem-entry', []), ('nested', []), ('nested-life', []), ('sigurg-guest', []), ('sigurg-host-cb', ['1500']), ('sigurg-no-gstack', ['1500'])]:
+        r = subprocess.run([str(freeze_exe), case] + lim, capture_output=True, text=True, timeout=30, env=clean_env)
         record(f'snap-freeze-{case}', r, r.returncode == 0 and f'PASS {case}' in r.stdout)
 
 # dump-mod-range（阶段 4b-1）：dump_mem 在窗口之外再扫模块区（s2a_snap_mod_range 回的 [g_mod_base, 已切字节)）。主机上没有跑真 dump_mem 的夹具（需要冻结的游戏线程 + 真映射），
@@ -546,7 +557,12 @@ try:
     ACQ = '    atomic_store(&t->off_guest, 1); core_acquire(t); atomic_store(&t->off_guest, 0);   // 同 android_preempt_resume\n'
     neg.append(('run-clear-after-acquire', bool(run_load_bad(tmut(CLR, CLR[len('    t->snap_run = 0;\n'):]).replace(ACQ, ACQ + '    t->snap_run = 0;\n')))))
     # 冻结：去掉「不在客体栈上不记 RUN」→ snap-freeze-android 必须拒；xstack.c 判据去掉 gtop / 改成不看 cur → snap-xstack-on-guest 必须拒
-    neg.append(('freeze-no-guest-stack', bool(freeze_bad(tmut('                    if (!thr_on_guest_stack(t)) continue;\n', '')))))
+    neg.append(('freeze-no-guest-stack', bool(freeze_bad(tmut('                    if (!t->pgstk) continue;\n', '')))))
+    # G3：冻结方退回读停放时的槽 → snap-freeze-android 必须拒；on_preempt 的 pgstk 挪到改道之后 → snap-preempt-gstack 必须拒
+    neg.append(('freeze-read-slot-after-redirect', bool(freeze_bad(tmut('                    if (!t->pgstk) continue;\n',
+        '                    if (!thr_on_guest_stack(t)) continue;\n')))))
+    PGS = ' me->pgstk = self_on_guest_stack(); }'; RDR = '    if (s2a_android_fault_redirect_call(ctx, android_preempt_resume, me) != 1) _exit(126);\n'
+    neg.append(('preempt-gstk-after-redirect', bool(preempt_gstack_bad(tmut(PGS, ' }').replace(RDR, RDR + '    me->pgstk = self_on_guest_stack();\n')))))
     XSB = 'return s && s->gtop && s->cur == s->top; }'
     assert xtext.count(XSB) == 1, f'{XSB!r} 出现 {xtext.count(XSB)} 次'
     neg.append(('xstack-on-guest-no-gtop', bool(xs_on_guest_bad(xtext.replace(XSB, 'return s && s->cur == s->top; }')))))
@@ -566,6 +582,12 @@ try:
         x = subprocess.run([str(exe), case, '1000'], capture_output=True, text=True, timeout=30, env=clean_env)
         neg.append((name, x.returncode != 0 and f'PASS {case}' not in x.stdout))
     freeze_mut('freeze-mem-entry-park0', 't->park_at = top ? 1 : 0;', 't->park_at = 0;', 'mem-entry')
+    # G3 行为变异：pgstk 挪到改道之后取（读到下移后的槽）→ sigurg-guest 必须红；冻结不看 pgstk → sigurg-host-cb / sigurg-no-gstack 必须红（记了 RUN）
+    freeze_mut('freeze-gstk-after-redirect', ' me->pgstk = self_on_guest_stack(); }   // 判客体栈必须在改道之前：改道把切栈槽下移\n'
+               '    if (s2a_android_fault_redirect_call(ctx, android_preempt_resume, me) != 1) _exit(126);\n',
+               ' }\n    if (s2a_android_fault_redirect_call(ctx, android_preempt_resume, me) != 1) _exit(126);\n    me->pgstk = self_on_guest_stack();\n', 'sigurg-guest')
+    freeze_mut('freeze-gstk-ignored-host-cb', '                    if (!t->pgstk) continue;\n', '', 'sigurg-host-cb')
+    freeze_mut('freeze-gstk-ignored-no-gstack', '                    if (!t->pgstk) continue;\n', '', 'sigurg-no-gstack')
     freeze_mut('freeze-nested-parks', '    if (!top && !atomic_load(&t->pause) && !atomic_load(&g_life_frz)) return;\n', '', 'nested')
     freeze_mut('freeze-nested-life-skips', 'if (!top && !atomic_load(&t->pause) && !atomic_load(&g_life_frz)) return;', 'if (!top) return;', 'nested-life')
     if dump_mod_ok:   # 变异体必须被 dump_mod_bad 判红：去掉非苹果包裹 / 调用挪到扫描循环之后 / 外层循环不看放弃 / 声明不登记

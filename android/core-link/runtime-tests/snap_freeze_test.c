@@ -5,8 +5,13 @@
 //   nested：冻结中嵌套分派（gate.c 把 0x23 按 0x22 同步做，regs 是 31 格副本）不停、立即回；副本紧贴不可访问页，冻结判定读出界即 SIGSEGV。
 //     之后顶层入口照常停、冻结到齐
 //   nested-life：生命周期冻结时嵌套分派照旧停（只有即时存档冻结不在嵌套处停）
+//   sigurg-guest：冻结中线程在游戏代码里忙等、不进门，SIGURG 停住；SIGURG 到时它在自己的客体栈上（切栈槽 gtop ≠ 0、cur == top）→ 记 RUN、冻结到齐。
+//     改道（s2a_android_fault_redirect_call）按 fault.c 把切栈槽 cur 下移 256 后再停进 pause_park：冻结方若读改道后的槽，永远判「宿主调用里」（12-20 真机 T1）
+//   sigurg-host-cb：SIGURG 之前就在切过栈的宿主调用里（cur ≠ top，宿主栈上的游戏回调）→ 照旧拒，冻结到时限回 -1
+//   sigurg-no-gstack：没有客体栈（gtop = 0，宿主函数入口的线程）→ 照旧拒
 #include "thread.c"
 #include <sys/mman.h>
+#include "snap_freeze_xs.h"
 
 static void __attribute__((noreturn)) stub_hit(const char *f) { fprintf(stderr, "FAIL 夹具替身被调到：%s\n", f); abort(); }
 // 本单元只测冻结与停放：真 thread.c 引用、这几条路径不走的宿主端点给替身（建线程 / 内存对象 / 崩溃这类被调到就是夹具假设破了，直接中止）
@@ -14,7 +19,13 @@ uint64_t plat_now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, 
 uint64_t now_ns(void) { return plat_now_ns(); }
 size_t plat_page_size(void) { return (size_t)sysconf(_SC_PAGESIZE); }
 pthread_key_t g_key18, g_keytls, g_keytlr, g_keygate;
-module_t *module_of(const void *p) { (void)p; return NULL; }   // 夹具里没有游戏模块
+// 夹具的「游戏代码」：只有 guest_spin 所在的独立段（链接器给 __start_ / __stop_ 符号），别处都不是游戏模块
+extern const char __start_s2a_fix_guest[], __stop_s2a_fix_guest[];
+static module_t g_guest_mod;
+module_t *module_of(const void *p) {
+    if ((const char *)p < __start_s2a_fix_guest || (const char *)p >= __stop_s2a_fix_guest) return NULL;
+    g_guest_mod.base = (uint8_t *)__start_s2a_fix_guest; g_guest_mod.patch_off = __stop_s2a_fix_guest - __start_s2a_fix_guest; return &g_guest_mod;
+}
 int s2a_svc_stopping(void) { return 0; }
 void (*s2a_test_cv_after_release)(void);
 int (*s2a_test_boundary(void))(void) { return NULL; }
@@ -22,11 +33,21 @@ void s2a_host_write_hook(uint64_t a, uint64_t n) { (void)a; (void)n; }
 void s2a_cs_handle_closed(uint32_t kind, uint64_t cookie) { (void)kind; (void)cookie; }
 void s2a_cs_thread_exit(uint32_t thread) { (void)thread; }
 void s2a_low_holes(uint64_t *total, uint64_t *largest) { *total = *largest = 0; }
-uint64_t plat_tsd_base(void) { return 0; }
-int plat_tsd_offset(uint32_t key, uint64_t *out) { (void)key; (void)out; stub_hit(__func__); }
+// 每线程一张假 TSD（槽 = pthread 键号 × 8）：冻结方按线程读别的线程的槽（tsd_slot）读到的就是这里
+static __thread uint64_t g_fake_tsd[1024];
+uint64_t plat_tsd_base(void) { return (uint64_t)(uintptr_t)g_fake_tsd; }
+int plat_tsd_offset(uint32_t key, uint64_t *out) { if (key >= 1024) stub_hit(__func__); *out = (uint64_t)key * 8; return 0; }
 int plat_fault_install(int sig, void (*fn)(int, siginfo_t *, void *), unsigned flags) { (void)sig; (void)fn; (void)flags; stub_hit(__func__); }
 int s2a_android_fault_thread_active(void) { return 0; }
-int s2a_android_fault_redirect_call(void *context, void (*callback)(void *), void *argument) { (void)context; (void)callback; (void)argument; stub_hit(__func__); }
+// 改道替身：同 fault.c s2a_android_fault_redirect——切栈槽 cur 下移 256（宿主栈上借一帧）、在借来的帧上跑回调（android_preempt_resume 停进 pause_park），
+//   回来时按 SIGTRAP 恢复的做法把 cur 放回。真机回调在 sigreturn 之后跑，先后同：槽先下移、再停放
+static _Atomic int g_redirects;
+int s2a_android_fault_redirect_call(void *context, void (*callback)(void *), void *argument) {
+    (void)context; struct fix_xs_slot *s = pthread_getspecific(g_fix_xs_key); if (!s) stub_hit(__func__);
+    uint64_t old = s->cur; s->cur = old - 256; atomic_fetch_add(&g_redirects, 1);
+    callback(argument);
+    s->cur = old; return 1;
+}
 int s2a_android_fault_thread_fini(void) { return 0; }
 void s2a_crash_thread_init(void) {}
 void sw_xstack_thread_init(uint64_t top, uint64_t gtop) { (void)top; (void)gtop; }
@@ -48,13 +69,13 @@ static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fprintf(stderr, "FAIL "); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); fails++; } } while (0)
 
 static int g_timeout_ms = 3000;
-static _Atomic int g_rc = 1000, g_st = -1;
+static _Atomic int g_rc = 1000, g_st = -1, g_spin_stop;
 static thr_t *g_me;
 static void *freezer(void *a) {
     (void)a; int n = 0, nst[8] = {0};
     int rc = s2a_snap_freeze(g_timeout_ms, &n, nst);
     if (rc >= 0) { glock(); atomic_store(&g_st, snap_state(g_me)); pthread_mutex_unlock(&G); s2a_snap_thaw(); }   // 成功时冻结保持着：判完状态由这里放开
-    atomic_store(&g_rc, rc); return NULL;
+    atomic_store(&g_rc, rc); atomic_store(&g_spin_stop, 1); return NULL;
 }
 static void wait_frozen(void) { for (int i = 0; i < 5000 && !s2a_guest_frozen(); i++) usleep(1000); }
 static _Alignas(16) uint64_t g_frame[832 / 8];   // 顶层门帧：[816] 切栈槽非 0（在客体栈上进的门）
@@ -99,16 +120,44 @@ static void case_nested_life(void) {
     pthread_join(r, NULL);
     CHECK(atomic_load(&g_saw_park), "nested-life：期望 生命周期冻结时嵌套分派照旧停（paused_ack 1）→ 实 没停");
 }
+// 游戏代码里的忙等：不进门、不做系统调用，只能靠 SIGURG 停住
+__attribute__((noinline, section("s2a_fix_guest"))) static void guest_spin(void) { while (!atomic_load(&g_spin_stop)) {} }
+// gtop / cur 按用例摆好本线程的切栈槽，装 SIGURG（on_preempt），冻结中在游戏代码里忙等
+static void sigurg_run(uint64_t gtop, uint64_t cur_below_top) {
+    static _Alignas(16) uint8_t host[1 << 16]; static struct fix_xs_slot slot;
+    slot.bottom = (uint64_t)(uintptr_t)host; slot.top = (slot.bottom + sizeof host) & ~15ull; slot.cur = slot.top - cur_below_top; slot.gtop = gtop;
+    pthread_setspecific(g_fix_xs_key, &slot); g_fake_tsd[g_fix_xs_key] = (uint64_t)(uintptr_t)&slot;
+    struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = on_preempt; sa.sa_flags = SA_SIGINFO; sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGURG, &sa, NULL)) { perror("sigaction"); exit(2); }
+    pthread_t f; pthread_create(&f, NULL, freezer, NULL);
+    guest_spin();
+    pthread_join(f, NULL);
+    CHECK(g_me->pmach && atomic_load(&g_redirects) > 0, "SIGURG 期望 落在游戏代码里并改道（pmach 1、改道 ≥ 1 次）→ 实 pmach %d、改道 %d 次（夹具没走到被测路径）", g_me->pmach, atomic_load(&g_redirects));
+    CHECK(slot.cur == slot.top - cur_below_top, "改道回来后切栈槽 cur 期望放回原处 → 实 差 %lld", (long long)(slot.top - slot.cur));
+}
+static void case_sigurg_guest(void) {
+    sigurg_run(0x5107, 0);
+    CHECK(atomic_load(&g_rc) >= 0 && atomic_load(&g_st) == SNAP_T_RUN, "sigurg-guest：期望 SIGURG 停在客体栈上的游戏代码里记 RUN（%d）、冻结到齐（回值 ≥ 0）→ 实 回值 %d、状态 %d",
+          SNAP_T_RUN, atomic_load(&g_rc), atomic_load(&g_st));
+}
+static void case_sigurg_refused(const char *name, uint64_t gtop, uint64_t below) {
+    sigurg_run(gtop, below);
+    CHECK(atomic_load(&g_rc) < 0, "%s：期望 不在自己客体栈上的照旧拒（冻结到时限回 < 0）→ 实 回值 %d、状态 %d", name, atomic_load(&g_rc), atomic_load(&g_st));
+}
 int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "用法：%s mem-entry|nested|nested-life [冻结时限毫秒]\n", argv[0]); return 2; }
+    if (argc < 2) { fprintf(stderr, "用法：%s mem-entry|nested|nested-life|sigurg-guest|sigurg-host-cb|sigurg-no-gstack [冻结时限毫秒]\n", argv[0]); return 2; }
     if (argc > 2) g_timeout_ms = atoi(argv[2]);
     setenv("S2A_CORES", "0", 1);
     pthread_key_create(&g_key18, NULL); pthread_key_create(&g_keytls, NULL); pthread_key_create(&g_keytlr, NULL); pthread_key_create(&g_keygate, NULL);
+    pthread_key_create(&g_fix_xs_key, NULL);
     s2a_thread_main_init(); g_me = thread_current_or_null();
     if (!g_me) { fprintf(stderr, "FAIL 主线程没登记\n"); return 1; }
     if (!strcmp(argv[1], "mem-entry")) case_mem_entry();
     else if (!strcmp(argv[1], "nested")) case_nested();
     else if (!strcmp(argv[1], "nested-life")) case_nested_life();
+    else if (!strcmp(argv[1], "sigurg-guest")) case_sigurg_guest();
+    else if (!strcmp(argv[1], "sigurg-host-cb")) case_sigurg_refused("sigurg-host-cb", 0x5107, 512);
+    else if (!strcmp(argv[1], "sigurg-no-gstack")) case_sigurg_refused("sigurg-no-gstack", 0, 0);
     else { fprintf(stderr, "认不得用例 %s\n", argv[1]); return 2; }
     if (!fails) printf("PASS %s\n", argv[1]);
     return fails ? 1 : 0;

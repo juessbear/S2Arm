@@ -152,6 +152,9 @@ typedef struct thr {
     _Atomic int in_svc;                // 此刻在系统调用里（含阻塞在等待里）
     _Atomic int pause; int pmach;
     int park_at;                       // 即时存档：最近一次停进 pause_park 的位置（1 系统调用入口、2 出口、3 宿主函数回客体、0 其他）
+#if !defined(__APPLE__)
+    int pgstk;                         // 即时存档（安卓）：pmach 那次 SIGURG 到时本线程在不在自己的客体栈上（on_preempt 在改道之前取，见 self_on_guest_stack）
+#endif
 #if defined(__APPLE__)
     arm_thread_state64_t pst; arm_neon_state64_t pns;
 #endif   // SetThreadActivity：在系统调用里的在出入口挂起；在游戏代码里的 Mach 挂起
@@ -1654,6 +1657,7 @@ static void on_preempt(int sig, siginfo_t *si, void *ctx) {
 #else
 static void pause_park(thr_t *t);
 static int pc_in_guest_text(uint64_t pc);
+static int self_on_guest_stack(void);
 // 即时存档恢复：本线程下一次 SIGURG 要写进信号帧的快照现场（snap_run_load_android 取核后置，on_preempt 写完清空）。不加 thr_t 字段：苹果的结构布局不变
 static __thread const struct snap_mach_ctx *t_snap_load;
 static void android_preempt_resume(void *argument) {
@@ -1713,7 +1717,7 @@ static void on_preempt(int sig, siginfo_t *si, void *ctx) {
     // normal-context callback runs. Never export rewritten-stub scratch regs.
     // 即时存档冻结（s2a_snap_freeze）也靠这里：pmach 时拷下的信号帧就是停住后存进快照的 RUN 现场（snap_uc_get）；补丁岛 PC 不停，冻结方 10 ms 后重发
     me->pmach = pc_in_guest_text(pc);
-    if (me->pmach) memcpy(&me->paused_context, uc, sizeof *uc);
+    if (me->pmach) { memcpy(&me->paused_context, uc, sizeof *uc); me->pgstk = self_on_guest_stack(); }   // 判客体栈必须在改道之前：改道把切栈槽下移
     if (s2a_android_fault_redirect_call(ctx, android_preempt_resume, me) != 1) _exit(126);
 }
 #endif
@@ -2838,12 +2842,14 @@ void s2a_snap_thaw(void) {
 void s2a_where(uint64_t a, char *b, size_t n); int s2a_frames_of(uint64_t fp, uint64_t *lr, int max);   // crash.c
 #endif
 #if !defined(__APPLE__)
-// 停在游戏代码里的目标线程是不是在自己的客体栈上（xstack.c sw_xstack_slot_on_guest；持 G、目标停在 pause_park 时读它的切栈槽）。
-//   只链本文件的单测没有 xstack.c：弱缺省回 0（不在客体栈上 = 不记 RUN），不当成功兜底
+// SIGURG 落在游戏代码里的线程是不是在自己的客体栈上（xstack.c sw_xstack_slot_on_guest：gtop && cur == top）。on_preempt 在信号里、改道之前问本线程，
+//   结果记进 pgstk 给冻结方用：改道（s2a_android_fault_redirect_call，fault.c）先把切栈槽 cur 下移，线程停进 pause_park 时再读槽永远 cur ≠ top，
+//   冻结一律判成「宿主调用里」（77dc47644 起安卓 SIGURG 取现场一次都没成；12-20 真机 T1 惊奇缺页死循环的线程 5 次冻结都红在这里）。
+//   只读本线程 TSD 槽，信号里安全。只链本文件的单测没有 xstack.c：弱缺省回 0（不在客体栈上 = 不记 RUN），不当成功兜底
 int sw_xstack_slot_on_guest(uint64_t slotp); uint64_t sw_xstack_pause_key(void);
 __attribute__((weak)) int sw_xstack_slot_on_guest(uint64_t slotp) { (void)slotp; return 0; }
 __attribute__((weak)) uint64_t sw_xstack_pause_key(void) { return 0; }
-static int thr_on_guest_stack(thr_t *t) { return sw_xstack_slot_on_guest(tsd_slot(t, (pthread_key_t)sw_xstack_pause_key())); }
+static int self_on_guest_stack(void) { return sw_xstack_slot_on_guest((uint64_t)(uintptr_t)pthread_getspecific((pthread_key_t)sw_xstack_pause_key())); }
 // 恢复查 RUN 现场 sp（s2a_snap_threads_start）用内存账 svc_mem.c 的强定义；只链本文件的线程单测不链 svc_mem.c：弱缺省报空闲（= 不是游戏内存，恢复报红），不当成功兜底
 __attribute__((weak)) int s2a_mem_query(uint64_t addr, s2a_meminfo *out) { (void)addr; memset(out, 0, sizeof *out); return 0; }
 #endif
@@ -2896,7 +2902,7 @@ int s2a_snap_freeze(int timeout_ms, int *nthr, int *nst) {
                 if (snap_state(t) || t->snap_run || atomic_load(&t->in_svc)) continue;
                 if (atomic_load(&t->paused_ack) && t->park_at == 0 && t->pmach) {   // 已停在游戏代码里：取现场。分配失败 / 信号帧缺 FPSIMD 就不记，到时限按没到齐报
                     // 不在自己的客体栈上（宿主函数入口的线程、宿主调用里回调的游戏函数）：现场的 sp / lr 在本进程宿主栈与宿主代码里，存不下，不记 RUN、不再发信号，到时限按没到齐报
-                    if (!thr_on_guest_stack(t)) continue;
+                    if (!t->pgstk) continue;
                     if (!t->snap_mc && !(t->snap_mc = calloc(1, sizeof *t->snap_mc))) continue;
                     struct snap_mach_ctx *mc = t->snap_mc;
                     if (snap_uc_get(&t->paused_context, mc->regs, mc->neon, &mc->fpsr, &mc->fpcr)) continue;
@@ -2917,7 +2923,7 @@ int s2a_snap_freeze(int timeout_ms, int *nthr, int *nst) {
                 // 没停住 / 不算安全点的原因：在系统调用里（不发信号，等它回门）；停在游戏代码里但不在自己的客体栈上；停住了但没取到现场；
                 //   其余 pmach=0：信号到时在补丁岛 / 宿主代码里、信号没送到（VM futex 里屏蔽着 SIGURG）、被游戏暂停停在门里（s2a_gate_stop）
                 if (k <= 8) LOG("【红】即时存档冻结：线程 id %llu 没停住：%s", (unsigned long long)t->id, atomic_load(&t->in_svc) ? "在系统调用里"
-                                : atomic_load(&t->paused_ack) && t->park_at == 0 && t->pmach && !thr_on_guest_stack(t) ? "停在游戏代码里，但处在宿主调用里（宿主栈上的游戏回调）或线程没有客体栈，现场存不下"
+                                : atomic_load(&t->paused_ack) && t->park_at == 0 && t->pmach && !t->pgstk ? "停在游戏代码里，但处在宿主调用里（宿主栈上的游戏回调）或线程没有客体栈，现场存不下"
                                 : atomic_load(&t->paused_ack) && t->park_at == 0 && t->pmach ? "停住了但取不到现场（信号帧缺 FPSIMD 或分配失败）"
                                 : "没停在游戏原代码里（补丁岛 / 宿主代码 / 信号没送到 / 被游戏暂停停在门里），pmach=0");
                 // 停放现场（定因用）：停没停（paused_ack）、停在哪（park_at：0 门外 / 1 入口 / 2 出口 / 3 回客体）、信号停（pmach）、在不在 C# 里、在 C# 里多久

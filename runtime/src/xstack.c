@@ -96,8 +96,9 @@ uint64_t sw_xstack_stop_sp(void) {
     return s && s->gtop && s->cur == s->top ? s->top : 0;
 }
 #if !defined(__APPLE__)
-// 即时存档冻结（thread.c s2a_snap_freeze，安卓）问：SIGURG 停在游戏代码里的目标线程，是不是在自己的客体栈上跑——同 sw_xstack_stop_sp 的判据，只是读别的线程的槽
-//   （目标此刻停在 pause_park，槽不变）。宿主函数入口的线程没有客体栈（gtop = 0）；宿主调用里回调的游戏函数（NVN 命令内存回调等）跑在切过去的宿主栈上（cur ≠ top）。
+// 即时存档冻结（安卓）问：SIGURG 停在游戏代码里的线程，是不是在自己的客体栈上跑——同 sw_xstack_stop_sp 的判据，传入槽地址。
+//   调用方是 thread.c on_preempt：在信号里、改道之前读本线程的槽，结果记进 pgstk 给 s2a_snap_freeze。不能等线程停进 pause_park 再读：
+//   改道（s2a_android_fault_redirect_call）已把槽 cur 下移，那时永远 cur ≠ top。宿主函数入口的线程没有客体栈（gtop = 0）；宿主调用里回调的游戏函数（NVN 命令内存回调等）跑在切过去的宿主栈上（cur ≠ top）。
 //   这两种的寄存器现场里 sp / lr 指向本进程的宿主栈与宿主代码，存进快照、换进程装回就跳进垃圾地址
 int sw_xstack_slot_on_guest(uint64_t slotp) { const xs_slot *s = (const xs_slot *)(uintptr_t)slotp; return s && s->gtop && s->cur == s->top; }
 #endif
