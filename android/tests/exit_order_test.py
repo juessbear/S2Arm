@@ -105,6 +105,8 @@ public class ExitOrderFixture extends ParentActivity {
     static final Set<String> CONTROL_EXTRAS=Set.of("s2arm.finish", DebugEnvironment.EXTRA, GameActivity.ICON_RESUME_EXTRA);
     static class BuildConfig { static final boolean DEBUG=true; }
     static class DebugEnvironment { static final String EXTRA="s2arm.debug_env"; }
+    static class DebugSnapRestore { static final String EXTRA="s2arm.debug_snap_restore"; }
+    static class SnapEntry { static final String EXTRA="org.s2arm.android.SNAP_RESTORE"; }
     // 调试入口两道门（DebugGate.java）：生产 onCreate / onNewIntent 第一步剥调试参数。本夹具测方法边界，按「门开着」桩成不剥
     static class DebugGate { static int scrub(android.content.Intent intent) { return 0; } }
     static class DebugStopForward { static boolean forwardStop(Object context, android.content.Intent intent) { return false; } }   // 调试收局转发：本夹具不测它，按「没转」桩
@@ -121,7 +123,8 @@ public class ExitOrderFixture extends ParentActivity {
     DguardNotice dguardNotice=null;       // #473 onDestroy 新加 dguardNotice.pause()（安全网提示桩）
     Library library=new Library();
     static class Surface { void setKeepScreenOn(boolean value) { } void setVisibility(int value) { } }
-    static class Probe { void removeCallbacks(Runnable r) { } }
+    static class Probe { void removeCallbacks(Runnable r) { } void removeCallbacksAndMessages(Object token) { } }
+    Probe snapProbe=new Probe();
     static class FrameRate { void setResumed(boolean value) { } }
     static class Keyboard { void pause() { } }
     static class GameAudioFocus { void pause() { } void resume() { } }

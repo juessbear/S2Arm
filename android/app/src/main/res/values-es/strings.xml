@@ -509,6 +509,21 @@
     <string name="snap_toggle_off">Guardado instantáneo: desactivado</string>
     <string name="snap_toggle_next_start">Se aplicará la próxima vez que inicies el juego</string>
     <string name="snap_toggle_failed">No se pudo cambiar esta vez. Inténtalo de nuevo en un momento</string>
+    <string name="snap_restore_at">Volver al momento guardado (%1$s)</string>
+    <string name="snap_restore_confirm_title">¿Volver al momento guardado?</string>
+    <string name="snap_restore_confirm_body">Se perderá el progreso de esta partida posterior a ese momento y el juego se reiniciará.</string>
+    <string name="snap_save_changed_title">¿Volver al momento guardado?</string>
+    <string name="snap_save_changed_body">El juego guardó después de ese momento. Volver también devuelve su partida a ese momento; la partida actual se copia antes.</string>
+    <string name="snap_save_changed_go">Volver</string>
+    <string name="snap_restore_off_note">El guardado instantáneo está desactivado: después de volver no podrás guardar un momento nuevo en esta partida hasta que lo actives y reinicies el juego.</string>
+    <string name="snap_restore_failed">No se pudo volver: %1$s</string>
+    <string name="snap_relaunching">Volviendo al momento guardado…</string>
+    <string name="snap_relaunch_timeout">El juego no se cerró en 20 segundos, así que no se pudo volver a ese momento. Vuelve a abrir el juego desde la pantalla de inicio y toca «Volver al momento guardado» en el menú.</string>
+    <string name="snap_restored">De vuelta en el momento guardado</string>
+    <string name="snap_result_old">Este momento se guardó con una versión anterior y esta versión no puede continuar desde él. La instantánea sigue ahí, no se ha borrado; el juego empezó con normalidad.</string>
+    <string name="snap_result_elsewhere">Esta vez no se pudo colocar el juego en la misma posición de memoria que tenía al guardar. Cierra el juego por completo, vuelve a abrirlo e inténtalo otra vez; la instantánea sigue ahí.</string>
+    <string name="snap_result_broken">Este momento no se puede leer (puede que no terminara de guardarse). El juego empezó con normalidad.</string>
+    <string name="snap_result_midway">No se pudo volver a este momento. Vuelve a abrir el juego; si tu partida tiene algún problema, hay una copia de seguridad en snap_save_backup.</string>
     <!-- 游戏库设置：即时存档开关（iOS settings.toggle.snapshot / settings.snapshot.note 原文，与游戏内菜单同一个开关文件） -->
     <string name="snap_setting">Instantáneas de guardado rápido</string>
     <string name="snap_setting_note">Para todos los juegos: guarda el momento actual y vuelve a él más tarde. Se aplica la próxima vez que inicies un juego.</string>

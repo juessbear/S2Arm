@@ -9,6 +9,9 @@
 - 游戏内菜单（Task 6）：showTouchMenu 在 gameMode 且 host != 0 时按 SnapEntry.menu 列「存下 / 删除」与开关行（不可点的行 action 为 null）；
   snapSave 先读 snapResult 再发请求，-2 / -3 各有说法；开关写 SnapEntry.setEnabled 并提示下次启动生效；新字符串在 values 与 values-zh 都有、占位符个数对。
 - 游戏库（Task 8）：设置面板有「即时快照」勾选项（同一个开关文件，onResume 重读，写失败恢复勾选并提示）；删游戏保留存档时快照目录（含 .new / .old）一起删，snap_save_backup 不删；6 种语言都有新文案。
+- 回到这一刻（Task 7）：游戏进程每次装载原生库之前设 S2A_SNAP_MODE；全新启动且带随机串时读私有请求文件、对上才设 S2A_SNAP_RESTORE（确认过退回再设
+  S2A_SNAP_SAVE_ROLLBACK）；没在恢复时先读一次 snap_result.tsv；菜单「回到…」先在后台问存档变没变再弹确认框；确认后写请求、删旧结果、起主进程，
+  最后才收局；主进程等旧 :game 退出（500 ms × 40）再带 NEW_TASK | CLEAR_TASK 转给 GameActivity；onNewIntent 拒收；结果 7 个分类都有去处。
 负对照：每条各改坏一次，必须红在对应那一条。
 """
 import re
@@ -117,7 +120,6 @@ def menu_problems(src):
     need(m is not None and 'row.enabled ? this::snapDeleteAsk : null' in m.group(1), 'menu rows: DELETE opens snapDeleteAsk (null when not clickable)')
     need('R.string.snap_toggle_on' in fn and 'R.string.snap_toggle_off' in fn and 'SnapEntry.enabled(' in fn and 'this::snapToggle' in fn,
          'menu rows: the switch row reads SnapEntry.enabled and calls snapToggle')
-    need('snapRestoreAsk' not in fn, 'menu rows: no 回到 row yet (that is a later step)')
     return bad
 
 
@@ -211,6 +213,162 @@ def library_string_problems(src):
     return bad
 
 
+def blank_literals(text):
+    """字符串 / 字符字面量的内容换成等长的 x（位置不变），数花括号时不受字面量里的括号影响。"""
+    return re.sub(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', lambda m: m.group()[0] + 'x' * (len(m.group()) - 2) + m.group()[-1], text)
+
+
+def enclosing(text, pos):
+    """pos 所在的各层花括号块的头（从上一个 ; { } 到这个 { 之间的文字），外层在前。"""
+    flat, stack = blank_literals(text), []
+    for i, c in enumerate(flat[:pos]):
+        if c == '{':
+            stack.append(i)
+        elif c == '}' and stack:
+            stack.pop()
+    return [text[max(flat.rfind(';', 0, i), flat.rfind('{', 0, i), flat.rfind('}', 0, i)) + 1:i].strip() for i in stack]
+
+
+def line_at(text, pos):
+    return text[text.rfind('\n', 0, pos) + 1:text.find('\n', pos)]
+
+
+# Task 7 的新字符串 → (占位符个数, zh 原文：brief 文案表 / iOS zh-Hans 原文，%@ → %1$s)
+RESTORE_STRINGS = {
+    'snap_restore_confirm_title': (0, '回到存下的那一刻？'),
+    'snap_restore_confirm_body': (0, '现在这一局那一刻之后的进度会丢掉，游戏会重新启动。'),
+    'snap_save_changed_title': (0, '回到存下的那一刻？'),
+    'snap_save_changed_body': (0, '存下那一刻之后游戏又存过档。回去会把游戏存档也退回那一刻；现在的存档会先备份。'),
+    'snap_save_changed_go': (0, '回去'),
+    'snap_restore_at': (1, '回到上次存下的这一刻（%1$s）'),
+    'snap_restore_off_note': (0, '即时存档开关关着：回去之后这一局不能再存新的一刻，打开开关并重启游戏后才行。'),
+    'snap_restore_failed': (1, '这次回不去：%1$s'),
+    'snap_relaunching': (0, '正在回到存下的那一刻…'),
+    'snap_relaunch_timeout': (0, '游戏没在 20 秒内退出，没能回到那一刻。请从桌面重新打开游戏，再到菜单里点「回到上次存下的这一刻」。'),
+    'snap_restored': (0, '已回到存下的那一刻'),
+    'snap_result_old': (0, '这一刻是旧版存的，这一版接不上。快照还在，没有删；游戏照常开始了。'),
+    'snap_result_elsewhere': (0, '这次没能把游戏放回存的时候的内存位置。完全退出后重新打开游戏再试一次；快照还在。'),
+    'snap_result_broken': (0, '这一刻读不了（可能存的时候没存完）。游戏照常开始了。'),
+    'snap_result_midway': (0, '回到这一刻没成功，请重新打开游戏；如果存档有问题，存档备份在 snap_save_backup。'),
+}
+
+
+def restore_problems(src):
+    bad = []
+
+    def need(ok, what):
+        if not ok:
+            bad.append(what)
+
+    main = code(src['main'])
+    create = code(body(src['main'], 'public void onCreate(Bundle state)'))
+    load = create.find('loadRuntime(getIntent())')
+    # 开关：每次装载都设（含 state != null 的系统重建），在 loadRuntime 之前、gameMode 里
+    at = create.find('Os.setenv("S2A_SNAP_MODE", SnapEntry.modeEnv(SnapEntry.enabled(getFilesDir())), true)')
+    heads = enclosing(create, at) if at >= 0 else []
+    need(0 <= at < load and any('gameMode' in h for h in heads) and not any('state == null' in h for h in heads),
+         'mode env every load: S2A_SNAP_MODE is set from the switch file in gameMode before loadRuntime, outside state == null')
+    # 恢复请求：全新启动、带随机串才处理；读私有请求文件、读完就删、parseRequest 对上才设 S2A_SNAP_RESTORE
+    at = create.find('Os.setenv("S2A_SNAP_RESTORE", snapDir().getPath(), true)')
+    heads = enclosing(create, at) if at >= 0 else []
+    block = next((h for h in heads if 'state == null' in h and 'SnapEntry.EXTRA' in h and 'gameMode' in h), None)
+    seg = create[create.find(block):at] if block else ''
+    need(0 <= at < load and block is not None and 'SnapEntry.REQUEST_FILE' in seg and '.delete()' in seg
+         and 0 <= seg.find('.delete()') < seg.find('SnapEntry.parseRequest(') and 'getIntent().getStringExtra(SnapEntry.EXTRA)' in seg,
+         'restore env fresh only: the player S2A_SNAP_RESTORE is set under gameMode && state == null && SnapEntry.EXTRA, after reading, deleting and parseRequest of the request file')
+    rest = create[at:load] if 0 <= at < load else ''
+    need('Os.setenv("S2A_SNAP_SAVE_ROLLBACK", "1", true)' in rest and re.search(r'if \(\w+\.rollback\)', rest) is not None and 'snapRestoring = true' in rest
+         and 'Snapshot restore request accepted (rollback=' in rest and 'Snapshot restore request rejected: ' in seg,
+         'restore env fresh only: rollback sets S2A_SNAP_SAVE_ROLLBACK=1, snapRestoring = true, accepted / rejected are logged')
+    dbg = create.find('DebugSnapRestore.dir(')
+    heads = enclosing(create, dbg) if dbg >= 0 else []
+    need(any('!snapRestoring' in h and 'state == null' in h for h in heads), 'restore env fresh only: the debug restore path only runs when !snapRestoring')
+    # 恢复结果：每次起游戏进程（不在恢复）都先读一次；恢复局起来后轮询
+    at = create.find('readSnapResult()')
+    heads = enclosing(create, at) if at >= 0 else []
+    need(0 <= at < load and '!snapRestoring' in line_at(create, at) and 'state == null' not in line_at(create, at)
+         and not any('state == null' in h for h in heads), 'result every start: readSnapResult() runs before loadRuntime when !snapRestoring, outside state == null')
+    need(re.search(r'if \(snapRestoring\) watchSnapResult\(0\);', create) is not None and load < create.find('watchSnapResult(0)'),
+         'result every start: a restoring start polls with watchSnapResult(0) after loadRuntime')
+    # 请求在收局之前写好、主进程在收局之前起
+    now = code(body(src['main'], 'private void snapRestoreNow(boolean rollback)'))
+    stop = now.find('stopGame("snapshot restore", true)')
+    write, move, result, start = now.find('SnapEntry.requestText(nonce, titleId, rollback)'), now.find('Files.move('), now.find('SnapEntry.RESULT_FILE'), now.find('startActivity(')
+    need(stop >= 0 and 0 <= write < move < stop and 0 <= result < stop and 0 <= start < stop and 'SnapEntry.REQUEST_FILE' in now
+         and 'UUID.randomUUID()' in now and '.putExtra(SnapEntry.EXTRA, nonce)' in now and 'MainActivity.class' in now,
+         'request before stop: snapRestoreNow writes the request (tmp + move), deletes the old result and starts MainActivity before stopGame')
+    catch = now[now.find('catch (java.io.IOException'):start] if 0 <= now.find('catch (java.io.IOException') < start else ''
+    need('R.string.snap_restore_failed' in catch and 'return;' in catch, 'request before stop: a failed write says snap_restore_failed and does not stop the game')
+    need(all(k in now for k in ('removeExtra(GameResume.EXTRA)', 'removeExtra(GameActivity.SWITCH_EXTRA)', 'FLAG_ACTIVITY_NEW_TASK'))
+         and 'Snapshot restore requested' in now, 'request before stop: the forwarded intent drops GameResume / SWITCH, is NEW_TASK, and is logged')
+    # 主进程等旧 :game 退出
+    branch = create[create.find('if (!gameMode) {'):load]
+    snap, fwd = branch.find('getIntent().hasExtra(SnapEntry.EXTRA)'), branch.find('forwardToGame(titleId, false)')
+    need(0 <= snap < fwd and re.search(r'snapRelaunch\(titleId, 0\);\s*return;', branch[snap:fwd]) is not None,
+         'wait old process: the non-game branch hands a SnapEntry.EXTRA launch to snapRelaunch and returns before forwarding')
+    wait = code(body(src['main'], 'private void snapRelaunch(String titleId, int tries)'))
+    need('GameActivity.runningPid(this) == 0' in wait and 'tries >= 40' in wait and 'R.string.snap_relaunch_timeout' in wait
+         and re.search(r'postDelayed\(\(\) -> snapRelaunch\(titleId, tries \+ 1\), 500\)', wait) is not None and 'forwardToGame(titleId, true)' in wait
+         and 'R.string.snap_relaunching' in wait and 'finish()' in wait[wait.find('tries >= 40'):],
+         'wait old process: snapRelaunch polls runningPid every 500 ms, at most 40 times, then forwards fresh or says snap_relaunch_timeout and finishes')
+    fw = code(body(src['main'], 'private void forwardToGame(String titleId, boolean fresh)'))
+    need(re.search(r'if \(fresh\)[^;]*FLAG_ACTIVITY_NEW_TASK \| android\.content\.Intent\.FLAG_ACTIVITY_CLEAR_TASK', fw) is not None
+         and 'GameActivity.launch(this, getIntent(), titleId)' in fw and 'startActivity(' in fw and 'finish()' in fw,
+         'fresh task: forwardToGame adds NEW_TASK | CLEAR_TASK when fresh')
+    # onNewIntent 拒收；随机串是控制 extra
+    ni = code(body(src['main'], 'protected void onNewIntent('))
+    m = re.search(r'if \(([^\n]*)hasExtra\(SnapEntry\.EXTRA\)\)\s*throw new IllegalStateException\("Snapshot restore requires a fresh process"\);', ni)
+    controls = main[main.find('CONTROL_EXTRAS = '):main.find('));', main.find('CONTROL_EXTRAS = '))]
+    need(m is not None and 'BuildConfig.DEBUG' not in m.group(1) and 'SnapEntry.EXTRA' in controls,
+         'new intent rejects: onNewIntent throws for SnapEntry.EXTRA in every build, and it is a control extra')
+    # 菜单「回到…」与确认
+    fn = code(body(src['main'], 'private void showTouchMenu()'))
+    m = re.search(r'case RESTORE:(.*?)break;', fn, re.S)
+    need(m is not None and 'R.string.snap_restore_at' in m.group(1) and 'SnapEntry.when(snapPath)' in m.group(1)
+         and 'row.enabled ? this::snapRestoreAsk : null' in m.group(1), 'restore row: RESTORE lists snap_restore_at (snapshot time) and opens snapRestoreAsk')
+    ask = code(body(src['main'], 'private void snapRestoreAsk()'))
+    t, c, ui = ask.find('new Thread('), ask.find('NativeBridge.snapSaveChanged('), ask.find('runOnUiThread(')
+    need(0 <= t < c < ui and 'SnapEntry.restoreWhileOff(' in ask and 'changed != 0' in ask,
+         'restore row: snapRestoreAsk asks snapSaveChanged off the UI thread, then shows the dialog on it (changed != 0, restoreWhileOff)')
+    dlg = code(body(src['main'], 'private void snapRestoreDialog(boolean changed, boolean off)'))
+    need(all('R.string.' + k in dlg for k in ('snap_restore_confirm_title', 'snap_restore_confirm_body', 'snap_save_changed_title', 'snap_save_changed_body',
+                                              'snap_save_changed_go', 'snap_restore_off_note')) and 'android.R.string.cancel' in dlg
+         and 'snapRestoreNow(changed)' in dlg and dlg.find('setPositiveButton') < dlg.find('snapRestoreNow(changed)'),
+         'restore row: the dialog picks unchanged / changed wording, adds the off note, and restores only from the confirm button')
+    # 结果分类
+    rd = code(body(src['main'], 'private boolean readSnapResult()'))
+    need(all('case %s:' % o in rd for o in ('OK', 'NEEDS_CONFIRM', 'OLD', 'ELSEWHERE', 'BROKEN', 'MIDWAY', 'UNKNOWN')) and 'SnapEntry.parseResult(' in rd
+         and 'Snapshot restore result: ' in rd, 'result outcomes: readSnapResult handles all 7 outcomes and logs the result')
+    for o, k in (('OK', 'R.string.snap_restored'), ('OLD', 'R.string.snap_result_old'), ('ELSEWHERE', 'R.string.snap_result_elsewhere'),
+                 ('BROKEN', 'R.string.snap_result_broken'), ('MIDWAY', 'R.string.snap_result_midway'), ('UNKNOWN', 'Log.w(')):
+        m = re.search(r'case %s:(.*?)break;' % o, rd, re.S)
+        need(m is not None and k in m.group(1), 'result outcomes: %s says %s' % (o, k))
+    m = re.search(r'case NEEDS_CONFIRM:(.*?)break;', rd, re.S)
+    need(m is not None and 'snapRestoreDialog(true, false)' in m.group(1), 'result outcomes: NEEDS_CONFIRM asks again with the save-changed dialog (confirm → snapRestoreNow(true))')
+    need(re.search(r'outcome == SnapEntry\.Outcome\.MIDWAY && snapRestoring\)[^;]*return true;', rd) is not None and rd.find('Outcome.MIDWAY && snapRestoring') < rd.find('.delete()'),
+         'result outcomes: MIDWAY seen by the restoring process is kept for the next start (not deleted)')
+    need('isEmpty()' in rd and rd.find('isEmpty()') < rd.find('SnapEntry.parseResult('), 'result outcomes: an empty file (engine still writing) is not consumed')
+    w = code(body(src['main'], 'private void watchSnapResult(int tries)'))
+    need('readSnapResult()' in w and re.search(r'postDelayed\(\(\) -> \{.*\}, 1000\)', w, re.S) is not None and 'tries >= 119' in w and 'Log.w(' in w,
+         'result outcomes: watchSnapResult reads every 1 s for at most 120 s, then logs')
+    return bad
+
+
+def restore_string_problems(src):
+    bad = []
+    for lang in ('en', 'zh', 'es', 'fr', 'ja', 'hant'):
+        table = strings(src[lang])
+        for name, (count, zh) in RESTORE_STRINGS.items():
+            text = table.get(name)
+            if not text:
+                bad.append('restore strings: %s has no %s' % (lang, name))
+            elif len(re.findall(r'%\d\$s', text)) != count or '%@' in text:
+                bad.append('restore strings: %s %s has the wrong placeholders' % (lang, name))
+            elif lang == 'zh' and text != zh:
+                bad.append('restore strings: zh %s differs from the brief / iOS text' % name)
+    return bad
+
+
 class SnapEntryWiringTest(unittest.TestCase):
     def sources(self):
         return {k: p.read_text(encoding='utf-8') for k, p in FILES.items()}
@@ -252,6 +410,39 @@ class SnapEntryWiringTest(unittest.TestCase):
 
     def test_strings(self):
         self.assertEqual(string_problems(self.sources()), [])
+
+    def restore(self, prefix):
+        return [b for b in restore_problems(self.sources()) if b.startswith(prefix)]
+
+    def test_mode_env_every_load(self):
+        self.assertEqual(self.restore('mode env every load'), [])
+
+    def test_restore_env_fresh_only(self):
+        self.assertEqual(self.restore('restore env fresh only'), [])
+
+    def test_request_before_stop(self):
+        self.assertEqual(self.restore('request before stop'), [])
+
+    def test_wait_old_process(self):
+        self.assertEqual(self.restore('wait old process'), [])
+
+    def test_fresh_task(self):
+        self.assertEqual(self.restore('fresh task'), [])
+
+    def test_new_intent_rejects(self):
+        self.assertEqual(self.restore('new intent rejects'), [])
+
+    def test_restore_row(self):
+        self.assertEqual(self.restore('restore row'), [])
+
+    def test_result_outcomes(self):
+        self.assertEqual(self.restore('result outcomes'), [])
+
+    def test_result_every_start(self):
+        self.assertEqual(self.restore('result every start'), [])
+
+    def test_restore_strings(self):
+        self.assertEqual(restore_string_problems(self.sources()), [])
 
     def test_negative_controls(self):
         print('【负对照开始】', flush=True)   # 变异按设计红的输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
@@ -319,7 +510,28 @@ class SnapEntryWiringTest(unittest.TestCase):
                 hit = [b for b in bad if b.startswith(want)]
                 self.assertTrue(hit, 'not red at %r; got %s' % (want, bad))
                 print('  %s → %s' % (want, hit[0]), flush=True)
-
+        # 回到这一刻（Task 7）：各改坏一次
+        src0 = self.sources()
+        mode = '            try { android.system.Os.setenv("S2A_SNAP_MODE", SnapEntry.modeEnv(SnapEntry.enabled(getFilesDir())), true); }\n'
+        fresh = '        if (gameMode && state == null && getIntent().hasExtra(SnapEntry.EXTRA)) {\n'
+        start = '        startActivity(i);\n'
+        stop = '        stopGame("snapshot restore", true);\n'
+        for edits, want in [
+            ([(mode, ''), (fresh, fresh + mode)], 'mode env every load'),   # S2A_SNAP_MODE 挪进 state == null
+            ([(start, ''), (stop, stop + start)], 'request before stop'),   # startActivity 挪到 stopGame 之后
+            ([('if (tries >= 40) {', 'if (false) {')], 'wait old process'),   # 去掉 40 次上限
+            ([(' | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK', '')], 'fresh task'),   # 去掉 CLEAR_TASK
+            ([('        if (gameMode && !snapRestoring) readSnapResult();', '')], 'result every start'),   # 删掉 readSnapResult() 调用
+        ]:
+            with self.subTest(mutant='main: ' + want):
+                src = dict(src0)
+                for old, new in edits:
+                    self.assertEqual(src['main'].count(old), 1, old)
+                    src['main'] = src['main'].replace(old, new)
+                bad = restore_problems(src)
+                hit = [x for x in bad if x.startswith(want)]
+                self.assertTrue(hit, 'not red at %r; got %s' % (want, bad))
+                print('  %s → %s' % (want, hit[0]), flush=True)
 
 if __name__ == '__main__':
     unittest.main()

@@ -509,6 +509,21 @@
     <string name="snap_toggle_off">Sauvegarde instantanée : désactivée</string>
     <string name="snap_toggle_next_start">Pris en compte au prochain lancement du jeu</string>
     <string name="snap_toggle_failed">Modification impossible cette fois. Réessayez dans un instant</string>
+    <string name="snap_restore_at">Revenir à l’instant sauvegardé (%1$s)</string>
+    <string name="snap_restore_confirm_title">Revenir à l’instant sauvegardé ?</string>
+    <string name="snap_restore_confirm_body">La progression de cette partie après cet instant sera perdue, et le jeu va redémarrer.</string>
+    <string name="snap_save_changed_title">Revenir à l’instant sauvegardé ?</string>
+    <string name="snap_save_changed_body">Le jeu a sauvegardé depuis. Revenir ramène aussi sa sauvegarde à cet instant ; la sauvegarde actuelle est d’abord copiée.</string>
+    <string name="snap_save_changed_go">Revenir</string>
+    <string name="snap_restore_off_note">La sauvegarde instantanée est désactivée : après le retour, vous ne pourrez pas sauvegarder de nouvel instant dans cette partie avant de l’activer et de redémarrer le jeu.</string>
+    <string name="snap_restore_failed">Retour impossible : %1$s</string>
+    <string name="snap_relaunching">Retour à l’instant sauvegardé…</string>
+    <string name="snap_relaunch_timeout">Le jeu ne s’est pas fermé en 20 secondes : impossible de revenir à cet instant. Rouvrez le jeu depuis l’écran d’accueil, puis touchez « Revenir à l’instant sauvegardé » dans le menu.</string>
+    <string name="snap_restored">De retour à l’instant sauvegardé</string>
+    <string name="snap_result_old">Cet instant a été sauvegardé par une ancienne version, que cette version ne peut pas reprendre. L’instantané est toujours là, il n’a pas été supprimé ; le jeu a démarré normalement.</string>
+    <string name="snap_result_elsewhere">Cette fois, le jeu n’a pas pu être replacé à l’emplacement mémoire qu’il avait lors de la sauvegarde. Quittez complètement le jeu, rouvrez-le et réessayez ; l’instantané est toujours là.</string>
+    <string name="snap_result_broken">Cet instant est illisible (la sauvegarde n’a peut-être pas été terminée). Le jeu a démarré normalement.</string>
+    <string name="snap_result_midway">Le retour à cet instant a échoué. Rouvrez le jeu ; si votre sauvegarde pose problème, une copie de sauvegarde se trouve dans snap_save_backup.</string>
     <!-- 游戏库设置：即时存档开关（iOS settings.toggle.snapshot / settings.snapshot.note 原文，与游戏内菜单同一个开关文件） -->
     <string name="snap_setting">Instantanés de sauvegarde rapide</string>
     <string name="snap_setting_note">Pour tous les jeux : enregistrez le moment présent et revenez-y plus tard. S’applique au prochain lancement d’un jeu.</string>

@@ -102,7 +102,7 @@ public class MainActivity extends Activity
     private static final java.util.Set<String> CONTROL_EXTRAS = new java.util.HashSet<>(java.util.Arrays.asList(
         "s2arm.finish", "s2arm.fps", "s2arm.fps_pos", "s2arm.orientation", "s2arm.panel", "s2arm.touchpad", "s2arm.touchlog", "s2arm.gamemap",
         DebugEnvironment.EXTRA, "s2arm.experimental_touch", "s2arm.release_stall_ms", "s2arm.stop_stall_ms", "s2arm.request_stop",
-        GameActivity.ICON_RESUME_EXTRA, DebugSnapRestore.EXTRA));
+        GameActivity.ICON_RESUME_EXTRA, DebugSnapRestore.EXTRA, SnapEntry.EXTRA));
     /** NativeBridge.load succeeded; otherwise the Activity only shows why, and nothing native runs. */
     private boolean runtimeLoaded;
     private final android.os.Handler lifecycleProbe = new android.os.Handler(android.os.Looper.getMainLooper());
@@ -253,13 +253,41 @@ public class MainActivity extends Activity
             if (getIntent().hasExtra(GameActivity.TITLE_EXTRA) || packageTitle != null) {
                 String titleId = getIntent().hasExtra(GameActivity.TITLE_EXTRA)
                     ? getIntent().getStringExtra(GameActivity.TITLE_EXTRA) : packageTitle;
-                startActivity(GameActivity.launch(this, getIntent(), titleId));
-                finish();
+                if (getIntent().hasExtra(SnapEntry.EXTRA)) {   // 回到这一刻：旧 :game 进程正在收局，等它退出再起（不装载原生库）
+                    snapRelaunch(titleId, 0);
+                    return;
+                }
+                forwardToGame(titleId, false);
                 return;
             }
         }
+        // 即时存档（阶段 5）：开关与恢复请求都必须在装载原生库（loadRuntime）之前写进进程环境——开关在原生库构造期就读（vawin_android.inc constructor(101)）
+        if (gameMode) {   // 每次装载都设，含 state != null（进程被杀后系统重建 Activity 也是新进程、重新装载原生库）
+            try { android.system.Os.setenv("S2A_SNAP_MODE", SnapEntry.modeEnv(SnapEntry.enabled(getFilesDir())), true); }
+            catch (android.system.ErrnoException error) { Log.e("S2Arm", "Snapshot switch env not set", error); }
+        }
+        // 玩家「回到这一刻」：intent 只带随机串（MainActivity 是导出的，extra 谁都能伪造），请求本身在私有文件里；随机串和这款都对上才恢复，读完就删
+        if (gameMode && state == null && getIntent().hasExtra(SnapEntry.EXTRA)) {
+            File request = new File(getFilesDir(), SnapEntry.REQUEST_FILE);
+            String text = null;
+            try { text = new String(java.nio.file.Files.readAllBytes(request.toPath()), java.nio.charset.StandardCharsets.UTF_8); }
+            catch (java.io.IOException missing) { Log.e("S2Arm", "Snapshot restore request not readable: " + missing); }
+            if (request.exists() && !request.delete()) Log.e("S2Arm", "Snapshot restore request not deleted: " + request);
+            SnapEntry.Request asked = SnapEntry.parseRequest(text, getIntent().getStringExtra(SnapEntry.EXTRA), getIntent().getStringExtra(GameActivity.TITLE_EXTRA));
+            if (asked == null) Log.e("S2Arm", "Snapshot restore request rejected: " + (text == null ? "no request file" : "nonce or title does not match") + "; starting normally");
+            else try {
+                android.system.Os.setenv("S2A_SNAP_RESTORE", snapDir().getPath(), true);
+                snapRestoring = true;
+                if (asked.rollback) android.system.Os.setenv("S2A_SNAP_SAVE_ROLLBACK", "1", true);   // 玩家确认过存档退回（引擎先整棵备份到 snap_save_backup）
+                Log.i("S2Arm", "Snapshot restore request accepted (rollback=" + asked.rollback + ")");
+            } catch (android.system.ErrnoException error) {
+                Log.e("S2Arm", "Snapshot restore env not set", error);
+            }
+        }
+        // 上一个进程恢复中途失败（随后直接退出）或核对没过后被杀，结果留在 snap_result.tsv，这次起来读
+        if (gameMode && !snapRestoring) readSnapResult();
         // 即时存档恢复调试入口：S2A_SNAP_RESTORE 必须在装载原生库（loadRuntime）之前写进进程环境
-        if (gameMode && state == null) {   // 只在全新启动时处理：进程被杀后系统带原 intent 重建 Activity（state 非 null），重复处理会再回滚一次存档
+        if (gameMode && state == null && !snapRestoring) {   // 只在全新启动时处理：进程被杀后系统带原 intent 重建 Activity（state 非 null），重复处理会再回滚一次存档
             String snapExtra = getIntent().getStringExtra(DebugSnapRestore.EXTRA);
             String snapDir = DebugSnapRestore.dir(BuildConfig.DEBUG, snapExtra);
             if (snapDir != null) {
@@ -395,6 +423,7 @@ public class MainActivity extends Activity
             showFailure(PlayerError.text(this, R.string.player_err_start, new IllegalStateException(runtimeRejected)), null);
             return;
         }
+        if (snapRestoring) watchSnapResult(0);
         if (gameMode) gameAudioFocus = new GameAudioFocus(this, NativeBridge::setAudioOutputAllowed);
         hostKeyboard = new HostKeyboard(this);
         legacyTextInput = new LegacyTextInput(this);
@@ -1180,6 +1209,8 @@ public class MainActivity extends Activity
                 throw new IllegalStateException("Debug environment requires a fresh process");
             if (BuildConfig.DEBUG && intent != null && intent.hasExtra(DebugSnapRestore.EXTRA))
                 throw new IllegalStateException("Snapshot restore requires a fresh process");
+            if (intent != null && intent.hasExtra(SnapEntry.EXTRA))   // 玩家「回到这一刻」只在新进程里做（MainActivity 等旧 :game 退出才转发）
+                throw new IllegalStateException("Snapshot restore requires a fresh process");
             consoleModeFromIntent(intent, false);
             if (intent != null && intent.hasExtra("s2arm.experimental_dma_preserve_read"))
                 throw new IllegalStateException("DMA preserve-read request requires a cold start");
@@ -1657,8 +1688,12 @@ public class MainActivity extends Activity
                         labels.add(getString(R.string.snap_save)); actions.add(null);
                         labels.add(getString(R.string.snap_off_logcap)); actions.add(null);
                         break;
-                    case RESTORE:   // 「回到…」由恢复入口那一步加，这里不列
+                    case RESTORE: {   // 开关关着也列（Q8-A），确认框里讲后果
+                        String time = java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(new java.util.Date(SnapEntry.when(snapPath)));
+                        labels.add(getString(R.string.snap_restore_at, time));
+                        actions.add(row.enabled ? this::snapRestoreAsk : null);
                         break;
+                    }
                     case DELETE:
                         labels.add(getString(R.string.snap_delete_at, android.text.format.Formatter.formatShortFileSize(this, snapBytes)));
                         actions.add(row.enabled ? this::snapDeleteAsk : null);
@@ -1766,8 +1801,9 @@ public class MainActivity extends Activity
         }, 1000);
     }
 
-    // ---- 即时存档：游戏内菜单（存下 / 删除 / 开关）与存档进度提示条 ----
+    // ---- 即时存档：游戏内菜单（存下 / 回到 / 删除 / 开关）与存档进度提示条 ----
     private File snapDir;   // SnapEntry.dir(statePath)，第一次用时算一次
+    private boolean snapRestoring;   // 这个进程是带着对上号的恢复请求起来的（已设 S2A_SNAP_RESTORE）
     private TextView snapBanner;   // root 上方居中的「正在存下这一刻…」（Q6-A），第一次存时才建
     private final Runnable snapHide = () -> showSnapBanner(false);
     private final android.os.Handler snapProbe = new android.os.Handler(android.os.Looper.getMainLooper());
@@ -1886,6 +1922,126 @@ public class MainActivity extends Activity
             Log.w("S2Arm", "Snapshot switch write failed: " + e.getMessage());
             snapToast(R.string.snap_toggle_failed);
         }
+    }
+
+    /** 主进程：带 SnapEntry.EXTRA 的起局等旧 :game 进程退出（每 500 ms 查一次，最多 40 次，同 LibraryActivity.waitThenLaunch）再转发。 */
+    private void snapRelaunch(String titleId, int tries) {
+        if (isDestroyed()) return;
+        if (GameActivity.runningPid(this) == 0) { forwardToGame(titleId, true); return; }
+        if (tries >= 40) {   // 旧进程退不掉：物理上做不下去，说清下一步
+            Log.e("S2Arm", "Snapshot restore: old game process still running after 20 s");
+            snapToast(R.string.snap_relaunch_timeout);
+            finish();
+            return;
+        }
+        if (tries == 0) {
+            TextView waiting = new TextView(this);
+            waiting.setText(R.string.snap_relaunching); waiting.setTextColor(Color.WHITE); waiting.setTextSize(16);
+            waiting.setGravity(android.view.Gravity.CENTER); waiting.setBackgroundColor(Color.BLACK);
+            setContentView(waiting);
+        }
+        snapProbe.postDelayed(() -> snapRelaunch(titleId, tries + 1), 500);
+    }
+
+    /** 主进程把起局转给 GameActivity。fresh（回到这一刻）：再加 CLEAR_TASK，清掉旧进程留下的 singleTask 记录——
+     *  不清会带着保存的状态重建（state != null，跳过恢复），新 intent 再走 onNewIntent 被拒。 */
+    private void forwardToGame(String titleId, boolean fresh) {
+        android.content.Intent launch = GameActivity.launch(this, getIntent(), titleId);
+        if (fresh) launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        startActivity(launch);
+        finish();
+    }
+
+    private void snapRestoreAsk() {
+        File dir = snapDir();
+        if (dir == null || host == 0) return;
+        String path = dir.getPath();
+        new Thread(() -> {   // snapSaveChanged 要比对存档树，不占主线程；1 变了、0 没变、-1 说不准（按变了问）
+            int changed = NativeBridge.snapSaveChanged(path), state = NativeBridge.snapMenuState(path);
+            Log.i("S2Arm", "Snapshot restore asked: save changed=" + changed);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || gameStopping) return;
+                snapRestoreDialog(changed != 0, SnapEntry.restoreWhileOff(state));
+            });
+        }, "snap-restore-ask").start();
+    }
+
+    /** 每次都问（Q2-B）：存档没变用「进度会丢、游戏重启」，变了（或说不准）用 iOS 的「存档也会退回、先备份」；开关关着再讲后果（Q8-A）。 */
+    private void snapRestoreDialog(boolean changed, boolean off) {
+        String message = getString(changed ? R.string.snap_save_changed_body : R.string.snap_restore_confirm_body);
+        if (off) message += "\n\n" + getString(R.string.snap_restore_off_note);
+        new android.app.AlertDialog.Builder(this)
+            .setTitle(changed ? R.string.snap_save_changed_title : R.string.snap_restore_confirm_title)
+            .setMessage(message)
+            .setPositiveButton(R.string.snap_save_changed_go, (d, w) -> snapRestoreNow(changed))
+            .setNegativeButton(android.R.string.cancel, null)
+            .show();
+    }
+
+    /** 安卓恢复只能在新进程做：写私有请求文件（随机串）、删旧结果、带随机串起主进程 MainActivity，最后正常收局；主进程等这个进程退出再起游戏。 */
+    private void snapRestoreNow(boolean rollback) {
+        String titleId = getIntent() != null ? getIntent().getStringExtra(GameActivity.TITLE_EXTRA) : null;
+        File dir = snapDir();
+        if (titleId == null || dir == null || gameStopping) return;
+        String nonce = java.util.UUID.randomUUID().toString();
+        File request = new File(getFilesDir(), SnapEntry.REQUEST_FILE), tmp = new File(getFilesDir(), SnapEntry.REQUEST_FILE + ".tmp");
+        try {
+            java.nio.file.Files.write(tmp.toPath(), SnapEntry.requestText(nonce, titleId, rollback).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            java.nio.file.Files.move(tmp.toPath(), request.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } catch (java.io.IOException error) {
+            Log.e("S2Arm", "Snapshot restore request not written", error);
+            snapToast(R.string.snap_restore_failed, error.getMessage() != null ? error.getMessage() : error.toString());
+            return;
+        }
+        File result = new File(dir.getParentFile(), SnapEntry.RESULT_FILE);   // 新进程写的才算这一次的结果
+        if (result.exists() && !result.delete()) Log.e("S2Arm", "Snapshot restore result not deleted: " + result);
+        android.content.Intent i = new android.content.Intent(getIntent()).setClass(this, MainActivity.class);
+        i.removeExtra(GameResume.EXTRA); i.removeExtra(GameActivity.SWITCH_EXTRA); i.removeExtra(DebugSnapRestore.EXTRA);
+        i.putExtra(SnapEntry.EXTRA, nonce);
+        i.setFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);   // setFlags：不沿用本局 intent 的 CLEAR_TASK 等，免得清掉主进程的任务栈
+        startActivity(i);
+        Log.i("S2Arm", "Snapshot restore requested");
+        stopGame("snapshot restore", true);
+    }
+
+    /** 读 statePath/snap_result.tsv：有就按分类提示（日志一行「Snapshot restore result: 分类」）并删掉，回 true；
+     *  没有、或还是空文件（引擎 fopen "w" 之后还没写完）回 false。 */
+    private boolean readSnapResult() {
+        File dir = snapDir();
+        if (dir == null) return false;
+        File file = new File(dir.getParentFile(), SnapEntry.RESULT_FILE);
+        String text;
+        try { text = new String(java.nio.file.Files.readAllBytes(file.toPath()), java.nio.charset.StandardCharsets.UTF_8); }
+        catch (java.io.IOException none) { return false; }
+        if (text.isEmpty()) return false;
+        SnapEntry.Outcome outcome = SnapEntry.parseResult(text);
+        Log.i("S2Arm", "Snapshot restore result: " + outcome);
+        if (outcome == SnapEntry.Outcome.MIDWAY && snapRestoring) return true;   // 这个进程随后自己退出（runtime.c 起局失败）：文件留给下次打开时说
+        if (!file.delete()) Log.e("S2Arm", "Snapshot restore result not deleted: " + file);
+        switch (outcome) {
+            case OK: snapToast(R.string.snap_restored); break;
+            case NEEDS_CONFIRM: snapRestoreDialog(true, false); break;   // 收局时游戏又存了一次档：再问，确认后带退回重来
+            case OLD: snapNotice(R.string.snap_result_old); break;
+            case ELSEWHERE: snapNotice(R.string.snap_result_elsewhere); break;
+            case BROKEN: snapNotice(R.string.snap_result_broken); break;
+            case MIDWAY: snapNotice(R.string.snap_result_midway); break;   // 游戏照常起（上一个进程恢复中途失败后已退出）
+            case UNKNOWN: Log.w("S2Arm", "Snapshot restore result not recognised: " + text.trim()); break;
+        }
+        return true;
+    }
+
+    /** 恢复局：每 1 秒读一次结果，最多 120 秒（引擎没链上时 runtime.c 不写这个文件）。 */
+    private void watchSnapResult(int tries) {
+        snapProbe.postDelayed(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (readSnapResult()) return;
+            if (tries >= 119) { Log.w("S2Arm", "Snapshot restore: no result within 120 s"); return; }
+            watchSnapResult(tries + 1);
+        }, 1000);
+    }
+
+    private void snapNotice(int res) {   // 游戏已照常开局：只讲发生了什么，按钮只有「好」
+        new android.app.AlertDialog.Builder(this).setMessage(res).setPositiveButton(android.R.string.ok, null).show();
     }
 
     // 四键布局（同 Mac 四键布局选单）：这一组手柄的「自动」、另一种常见布局（其余手柄 Switch 布局；任天堂手柄 Xbox 布局）、自定义…
@@ -2341,6 +2497,7 @@ public class MainActivity extends Activity
     }
     // 长按「+」：按下（不算自动重复）起 1.5 秒计时，抬起前取消；按下本身照常发给游戏（同 iOS）
     private void watchStartHold(KeyEvent event) {
+        if (root == null) return;   // 没建游戏界面（主进程「回到这一刻」等旧进程退出时只有一行字）
         if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
             root.removeCallbacks(startHold);
             root.postDelayed(startHold, TouchPadView.MENU_HOLD_MS);

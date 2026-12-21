@@ -528,6 +528,21 @@
     <string name="snap_toggle_off">即时存档：关</string>
     <string name="snap_toggle_next_start">下次启动游戏时生效</string>
     <string name="snap_toggle_failed">这次没改成，稍后再试一次</string>
+    <string name="snap_restore_at">回到上次存下的这一刻（%1$s）</string>
+    <string name="snap_restore_confirm_title">回到存下的那一刻？</string>
+    <string name="snap_restore_confirm_body">现在这一局那一刻之后的进度会丢掉，游戏会重新启动。</string>
+    <string name="snap_save_changed_title">回到存下的那一刻？</string>
+    <string name="snap_save_changed_body">存下那一刻之后游戏又存过档。回去会把游戏存档也退回那一刻；现在的存档会先备份。</string>
+    <string name="snap_save_changed_go">回去</string>
+    <string name="snap_restore_off_note">即时存档开关关着：回去之后这一局不能再存新的一刻，打开开关并重启游戏后才行。</string>
+    <string name="snap_restore_failed">这次回不去：%1$s</string>
+    <string name="snap_relaunching">正在回到存下的那一刻…</string>
+    <string name="snap_relaunch_timeout">游戏没在 20 秒内退出，没能回到那一刻。请从桌面重新打开游戏，再到菜单里点「回到上次存下的这一刻」。</string>
+    <string name="snap_restored">已回到存下的那一刻</string>
+    <string name="snap_result_old">这一刻是旧版存的，这一版接不上。快照还在，没有删；游戏照常开始了。</string>
+    <string name="snap_result_elsewhere">这次没能把游戏放回存的时候的内存位置。完全退出后重新打开游戏再试一次；快照还在。</string>
+    <string name="snap_result_broken">这一刻读不了（可能存的时候没存完）。游戏照常开始了。</string>
+    <string name="snap_result_midway">回到这一刻没成功，请重新打开游戏；如果存档有问题，存档备份在 snap_save_backup。</string>
     <!-- 游戏库设置：即时存档开关（iOS settings.toggle.snapshot / settings.snapshot.note 原文，与游戏内菜单同一个开关文件） -->
     <string name="snap_setting">即时快照</string>
     <string name="snap_setting_note">全部游戏共用：游戏里能存下这一刻、之后回到这里。下次起局生效。</string>

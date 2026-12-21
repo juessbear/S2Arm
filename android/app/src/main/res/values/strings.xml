@@ -531,6 +531,21 @@
     <string name="snap_toggle_off">Instant save: off</string>
     <string name="snap_toggle_next_start">Takes effect the next time the game starts</string>
     <string name="snap_toggle_failed">Couldn’t change it this time. Try again in a moment</string>
+    <string name="snap_restore_at">Go back to the saved moment (%1$s)</string>
+    <string name="snap_restore_confirm_title">Go back to the saved moment?</string>
+    <string name="snap_restore_confirm_body">Progress made after that moment in this session will be lost, and the game will restart.</string>
+    <string name="snap_save_changed_title">Go back to the saved moment?</string>
+    <string name="snap_save_changed_body">The game saved after that moment. Going back also takes the game’s save back to that moment; your current save is backed up first.</string>
+    <string name="snap_save_changed_go">Go back</string>
+    <string name="snap_restore_off_note">Instant save is off: after going back you can’t save a new moment in this session until you turn it on and restart the game.</string>
+    <string name="snap_restore_failed">Couldn’t go back: %1$s</string>
+    <string name="snap_relaunching">Going back to the saved moment…</string>
+    <string name="snap_relaunch_timeout">The game didn’t close within 20 seconds, so it couldn’t go back to that moment. Open the game again from the home screen, then tap “Go back to the saved moment” in the menu.</string>
+    <string name="snap_restored">Back at the saved moment</string>
+    <string name="snap_result_old">This moment was saved by an older version, and this version can’t continue from it. The snapshot is still there, not deleted; the game started as usual.</string>
+    <string name="snap_result_elsewhere">This time the game couldn’t be put back at the memory location it had when the moment was saved. Close the game completely, open it again and try once more; the snapshot is still there.</string>
+    <string name="snap_result_broken">This moment can’t be read (saving may not have finished). The game started as usual.</string>
+    <string name="snap_result_midway">Going back to this moment didn’t work. Please open the game again; if your save has a problem, a save backup is in snap_save_backup.</string>
     <!-- 游戏库设置：即时存档开关（iOS settings.toggle.snapshot / settings.snapshot.note 原文，与游戏内菜单同一个开关文件） -->
     <string name="snap_setting">Quick save snapshots</string>
     <string name="snap_setting_note">Applies to every game: save the current moment in a game and come back to it later. Takes effect next time you start a game.</string>
