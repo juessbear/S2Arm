@@ -1386,6 +1386,12 @@ public class MainActivity extends Activity
     // (render thread, surface) is onDestroy's, as for any finish.
     @Override public void onSessionStop(int reason, String detail) {
         String why = NativeBridge.stopReason(reason) + (detail.isEmpty() ? "" : ": " + detail);
+        if (snapRelaunching) {   // 「回到这一刻」自己发起的收局：转发页已在说「正在回到…」，这句英文调试提示不弹，只记日志
+            Log.i("S2Arm", "Snapshot restore: session stop notice not shown (" + why + ")");
+            if (gameMode) stopGame(why, true, LastSession.cleanStop(reason));
+            else finish();
+            return;
+        }
         String readable = PlayerError.stopText(this, detail);   // 认得出的原因（如 GPU 只支持 Vulkan 1.0）给玩家一句看得懂的话
         if (readable != null) showFailure(readable, null);
         status.setText(readable != null ? readable : "Session ended: " + why);
@@ -1812,6 +1818,7 @@ public class MainActivity extends Activity
     // ---- 即时存档：游戏内菜单（存下 / 回到 / 删除 / 开关）与存档进度提示条 ----
     private File snapDir;   // SnapEntry.dir(statePath)，第一次用时算一次
     private boolean snapRestoring;   // 这个进程是带着对上号的恢复请求起来的（已设 S2A_SNAP_RESTORE）
+    private volatile boolean snapRelaunching;   // 玩家点了「回到这一刻」、本进程正在为它收局：HostApi 回显的 onSessionStop 不弹英文调试 Toast（026f024f8 U4）
     private volatile boolean snapDeleting;   // 删快照的工作线程在跑：菜单里存 / 回 / 删不可点，snapSave / snapRestoreAsk 直接说 snap_busy
     private TextView snapBanner;   // root 上方居中的「正在存下这一刻…」（Q6-A），第一次存时才建
     private final Runnable snapHide = () -> showSnapBanner(false);
@@ -2044,6 +2051,7 @@ public class MainActivity extends Activity
             return;
         }
         Log.i("S2Arm", "Snapshot restore relaunch requested (rollback=" + rollback + ")");
+        snapRelaunching = true;
         stopGame("snapshot restore", true);
     }
 

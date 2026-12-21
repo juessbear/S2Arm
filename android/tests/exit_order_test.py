@@ -159,7 +159,7 @@ public class ExitOrderFixture extends ParentActivity {
     void consoleModeFromIntent(android.content.Intent intent,boolean cold) { }
     int vulkanChoice(android.content.Intent intent,int fallback) { return fallback; }
     void updateFrameRate(android.content.Intent intent) { }
-    boolean gameMode=true, gameStopping;
+    boolean gameMode=true, gameStopping, snapRelaunching;
     long host=7;
     Session gameSession;
     TouchPad touchPad=new TouchPad();
@@ -253,6 +253,12 @@ public class ExitOrderFixture extends ParentActivity {
         hostExit.onSessionStop(0,"");
         check(events.equals(List.of("mark_3","session_stop","native_stop_admitted","fallback_queued")) && NativeBridge.lastNormal,
             "the game asking to exit is a clean end: marker set to end before native teardown");
+        check(android.widget.Toast.shown==1, "an ordinary HostApi stop still shows its notice");
+        // 「回到这一刻」本进程自己发起的收局（026f024f8 U4）：回显的 onSessionStop 不弹英文调试 Toast，收局次序与 hostExit 相同
+        ExitOrderFixture relaunch=fresh(); relaunch.gameSession=new Session(); relaunch.snapRelaunching=true;
+        relaunch.onSessionStop(0,"snapshot restore");
+        check(android.widget.Toast.shown==0 && events.equals(List.of("mark_3","session_stop","native_stop_admitted","fallback_queued")) && NativeBridge.lastNormal,
+            "snapshot restore relaunch: no Toast, same native-first stop order as the game exiting");
         for (int reason : new int[]{1,2}) {
             ExitOrderFixture errorStop=fresh(); errorStop.gameSession=new Session();
             errorStop.onSessionStop(reason,"");
