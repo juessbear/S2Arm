@@ -173,6 +173,35 @@ if r.returncode == 0 and busy_def:
     r = subprocess.run([str(rb), str(bd)], capture_output=True, text=True, timeout=30, env=clean_env)
     record('restore-busy', r, r.returncode == 0 and 'PASS restore-busy' in r.stdout)
 
+# menu-state：s2a_snap_menu_state 的位（0 记日志、1–2 关闭原因、3 给回到这一刻、4 正在存、5 有完整快照）。真编真链 snapshot.c + snapsw.c + snapdel.c；
+#   目录在这里按用例造：清单一行「完整2<TAB>1」= 完整，「完整2<TAB>0」= 没存完；相对路径不收；只剩 <目录>.old 时照常修回（不在存时）
+import shutil
+MENU_SRC = [str(root / 'runtime/src/snapshot.c'), str(snapsw), str(root / 'runtime/src/snapdel.c')]
+mcmd = [a.cc, '-std=gnu11', '-D_GNU_SOURCE', '-D__ANDROID__', '-DS2A_UNIT_TEST', '-pthread', '-w', '-no-pie'] + inc + ['-I', str(lz4), str(test.with_name('snap_menu_state_test.c')), '@SRC'] + MENU_SRC[1:] + ['-o', '@OUT', '-Wl,--unresolved-symbols=ignore-all']
+mexe = out / 'snap-menu-state'
+r = subprocess.run([x.replace('@SRC', MENU_SRC[0]).replace('@OUT', str(mexe)) for x in mcmd], capture_output=True, text=True)
+mdef = r.returncode == 0 and any(x[1:] == ['T', 's2a_snap_menu_state'] for x in nm_rows(mexe))   # ignore-all 会放过缺定义，这里单查
+if r.returncode == 0 and not mdef: r.stderr += 'snapshot.c 没有 s2a_snap_menu_state 的强定义\n'
+record('menu-state-build', r, r.returncode == 0 and mdef)
+MENU_ON = {'S2A_TEST_SNAP_PROP': '1'}
+MENU_CASES = [('menu-off', 'none', {}, 0), ('menu-on-empty', 'empty', MENU_ON, 1), ('menu-on-exists', 'full', MENU_ON, 1 | 8 | 32), ('menu-off-exists', 'full', {}, 32),
+              ('menu-incomplete', 'part', MENU_ON, 1), ('menu-relative', 'rel', MENU_ON, 1), ('menu-recover', 'old', MENU_ON, 1 | 8 | 32)]
+def menu_dir(root_dir, kind):
+    """按用例造目录，回传给 s2a_snap_menu_state 的路径"""
+    shutil.rmtree(root_dir, ignore_errors=True); root_dir.mkdir(parents=True)
+    d = root_dir / 'snap'
+    mk = {'empty': (d, None), 'full': (d, '1'), 'part': (d, '0'), 'rel': (d, '1'), 'old': (root_dir / 'snap.old', '1')}.get(kind)
+    if mk:
+        mk[0].mkdir(); (mk[0] / 'manifest.tsv').write_text('完整2\t%s\n' % mk[1]) if mk[1] else None
+    return 'snap' if kind == 'rel' else str(d)
+if r.returncode == 0 and mdef:
+    for label, kind, env, want in MENU_CASES:
+        md = out / f'menu-{label}'; arg = menu_dir(md, kind)
+        r = subprocess.run([str(mexe), arg, str(want)], capture_output=True, text=True, timeout=30, env=clean_env | env, cwd=md)   # 相对路径用例：cwd 里正好有 snap/（完整），证明不收相对路径
+        ok = r.returncode == 0
+        if label == 'menu-recover': ok = ok and (md / 'snap/manifest.tsv').is_file() and not (md / 'snap.old').exists()
+        record(label, r, ok)
+
 # nogfx：图形存档入口（S2A_SNAP_NO_GFX 恰好 "1" 回 0 并打【红】；不设 / 非 "1" 转给回放核，替身 rp_snap_save / rp_snap_restore 回 7）
 ng = out / 'snap-nogfx'
 r = subprocess.run([a.cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror'] + inc + [str(test.with_name('snap_nogfx_test.c')), str(root / 'android/native/nvn/nvn_snap_android.c'), '-o', str(ng), '-lz'], capture_output=True, text=True)
@@ -523,6 +552,9 @@ try:
     (out / 'restore-busy-mut').mkdir(exist_ok=True)
     mut('restore-no-busy', snapc, 'atomic_store(&g_snap_restore_busy, 1);', '', rcmd, [([str(out / 'restore-busy-mut')], {})])
     mut('restore-no-clear', snapc, 'atomic_store(&g_snap_restore_busy, 0);', '', rcmd, [([str(out / 'restore-busy-mut')], {})])
+    # menu-state：位 3 不经 restore_offered（直接用 ex）→ menu-off-exists 必须红；busy 为 1 时仍走 s2a_snap_exists 的修复（去掉 busy 分支）由接线测试 test_menu_state_busy_first 卡
+    mmut = lambda name, old, new, case: mut(name, snapc, old, new, mcmd, [([menu_dir(out / f'menu-{name}', case[1]), str(case[3])], case[2])])
+    mmut('menu-bit3-ex', '(s2a_snap_restore_offered(ex) ? 8 : 0)', '(ex ? 8 : 0)', MENU_CASES[3])
     mut('timer-no-once', snapc, 'if (atomic_exchange(&g_snap_timer_armed, 1)) return;', '', tcmd, [(['late', '1'], {'S2A_TEST_SNAP_PROP': '1'})])
     gcmd = [a.cc, '-std=gnu11'] + inc + [str(test.with_name('snap_nogfx_test.c')), '@SRC', '-o', '@OUT']
     gcmd = [x for x in gcmd] + ['-lz']

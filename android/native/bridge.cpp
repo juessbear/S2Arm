@@ -562,6 +562,67 @@ static std::string jstring_or(JNIEnv *env, jstring s, const char *fallback) {
     return out;
 }
 
+// ---------- 即时存档的界面入口（游戏内菜单经 NativeBridge 调；引擎函数在 runtime/src/snapshot.c / snapdel.c，游戏目标才链，诊断档回 -1 / 0） ----------
+#ifdef S2A_ANDROID_GAME_RUNTIME
+extern "C" int s2a_snap_menu_state(const char *dir);
+extern "C" int s2a_snap_request_save(const char *dir);
+extern "C" void s2a_snap_on_done(void (*cb)(int ok, const char *dir));
+extern "C" int s2a_snap_save_changed(const char *dir);
+extern "C" int s2a_snap_delete(const char *dir);
+// 存完回调（引擎的存档线程里调）：结果 = (第几次 << 1) | 成败，Java 轮询 snapResult 看数变了没有；0 = 还没有结果
+static std::atomic<long> g_snap_done_count{0}, g_snap_result{0};
+static void snap_done_cb(int ok, const char *) {
+    long n = g_snap_done_count.fetch_add(1) + 1;
+    g_snap_result.store((n << 1) | (ok ? 1 : 0));
+}
+#endif
+extern "C" JNIEXPORT jint JNICALL
+Java_org_s2arm_android_NativeBridge_snapMenuState(JNIEnv *env, jclass, jstring dir) {
+#ifdef S2A_ANDROID_GAME_RUNTIME
+    return s2a_snap_menu_state(jstring_or(env, dir, "").c_str());
+#else
+    (void)env; (void)dir;
+    return -1;
+#endif
+}
+extern "C" JNIEXPORT jint JNICALL
+Java_org_s2arm_android_NativeBridge_snapRequestSave(JNIEnv *env, jclass, jstring dir) {
+#ifdef S2A_ANDROID_GAME_RUNTIME
+    static const bool registered = (s2a_snap_on_done(snap_done_cb), true);   // 第一次调时登记，线程安全的函数内静态量
+    (void)registered;
+    return s2a_snap_request_save(jstring_or(env, dir, "").c_str());
+#else
+    (void)env; (void)dir;
+    return -1;
+#endif
+}
+extern "C" JNIEXPORT jlong JNICALL
+Java_org_s2arm_android_NativeBridge_snapResult(JNIEnv *, jclass) {
+#ifdef S2A_ANDROID_GAME_RUNTIME
+    return g_snap_result.load();
+#else
+    return 0;
+#endif
+}
+extern "C" JNIEXPORT jint JNICALL
+Java_org_s2arm_android_NativeBridge_snapSaveChanged(JNIEnv *env, jclass, jstring dir) {
+#ifdef S2A_ANDROID_GAME_RUNTIME
+    return s2a_snap_save_changed(jstring_or(env, dir, "").c_str());
+#else
+    (void)env; (void)dir;
+    return -1;
+#endif
+}
+extern "C" JNIEXPORT jint JNICALL
+Java_org_s2arm_android_NativeBridge_snapDelete(JNIEnv *env, jclass, jstring dir) {
+#ifdef S2A_ANDROID_GAME_RUNTIME
+    return s2a_snap_delete(jstring_or(env, dir, "").c_str());
+#else
+    (void)env; (void)dir;
+    return -1;
+#endif
+}
+
 #ifdef S2A_ANDROID_GAME_RUNTIME
 static bool safe_asset_path(const std::string &path) {
     if (path.empty() || path.front() == '/' || path.back() == '/' || path.find('\\') != std::string::npos) return false;

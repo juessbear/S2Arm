@@ -883,6 +883,17 @@ int s2a_snap_request_save(const char *dir) {
     if (!d || pthread_create(&th, NULL, snap_req_main, d)) { free(d); atomic_store(&g_snap_busy, 0); return -1; }
     pthread_detach(th); return 0;
 }
+#if !defined(__APPLE__)
+int s2a_snap_restore_offered(int exists);   // snapsw.c
+// 给界面的菜单状态（安卓游戏内菜单，bridge.cpp snapMenuState；iOS 菜单各自取这些值）：位 0 记日志、位 1–2 关闭原因（1 地址放不下、2 日志超限）、位 3 给不给「回到这一刻」、
+//   位 4 正在存、位 5 有完整快照。正在存时只读（snap_complete），不调会改名 / 删 .old 的 s2a_snap_exists，免得和正在换上的快照互相踩；
+//   dir 为空或不是绝对路径（与 s2a_snap_delete 同口径）一律当没有快照
+int s2a_snap_menu_state(const char *dir) {
+    int busy = s2a_snap_busy() ? 1 : 0, ex = 0;
+    if (dir && dir[0] == '/') ex = busy ? snap_complete(dir) : s2a_snap_exists(dir);
+    return (s2a_snap_logging() ? 1 : 0) | ((s2a_snap_off_reason() & 3) << 1) | (s2a_snap_restore_offered(ex) ? 8 : 0) | (busy << 4) | (ex ? 32 : 0);
+}
+#endif
 // 快照目录：绝对路径照用；相对路径落在文档根下（iPhone 上即 App 的 Documents，Mac 上 S2A_DOCS），同一套起局环境两端都能用
 const char *s2a_snap_path(const char *v) {
     static char buf[2][2048]; static int k; char *o = buf[k++ & 1];

@@ -4,8 +4,12 @@
 """即时存档游戏内入口（阶段 5）的源码接线（读源码核，不跑真机）：
 - 恢复期间收局不硬杀进程：bridge.cpp stop_game 在 1.5 秒期限循环之前先等 s2a_snap_restore_busy() 回 0（每 10 ms 查一次），期限循环里恢复忙着也不触发 1.5 秒期限；
   整个 stop_game 一条绝对上限（进入时刻 + 9 秒，在 Java 10 秒兜底之前）。
+- 菜单状态与 JNI：NativeBridge.java 的 5 个即时存档声明在 bridge.cpp 各有同名函数，游戏段调对应引擎函数、诊断段回 -1 / 0，JNI ABI 哈希算得出来；
+  s2a_snap_menu_state 先看 busy 再读快照（busy 时只读，不调会改名 / 删 .old 的 s2a_snap_exists）。
 负对照：每条各改坏一次，必须红在对应那一条。
 """
+import re
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -14,7 +18,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from app_ui_wiring_test import body, code  # noqa: E402
 
 ANDROID = Path(__file__).resolve().parents[1]
-FILES = {'bridge': ANDROID / 'native/bridge.cpp'}
+FILES = {'bridge': ANDROID / 'native/bridge.cpp', 'java': ANDROID / 'app/src/main/java/org/s2arm/android/NativeBridge.java',
+         'snapshot': ANDROID.parent / 'runtime/src/snapshot.c'}
+# Java 声明 → (引擎函数, 诊断段回值)；snapResult 只读 g_snap_result，没有引擎函数
+JNI = {'snapMenuState': ('s2a_snap_menu_state', '-1'), 'snapRequestSave': ('s2a_snap_request_save', '-1'), 'snapResult': ('g_snap_result', '0'),
+       'snapSaveChanged': ('s2a_snap_save_changed', '-1'), 'snapDelete': ('s2a_snap_delete', '-1')}
 
 
 def problems(src):
@@ -44,12 +52,53 @@ def problems(src):
     return bad
 
 
+def jni_problems(src):
+    bad = []
+
+    def need(ok, what):
+        if not ok:
+            bad.append(what)
+
+    java, cpp = code(src['java']), code(src['bridge'])
+    for name, (engine, dflt) in JNI.items():
+        need(re.search(rf'\bnative\s+[\w.]+\s+{name}\(', java), f'jni pairs: NativeBridge.java declares native {name}')
+        fn = f'Java_org_s2arm_android_NativeBridge_{name}('
+        if fn not in cpp:
+            need(False, f'jni pairs: bridge.cpp defines {fn}')
+            continue
+        b = body(cpp, fn)
+        cut = b.find('#else')
+        need(b.find('#ifdef S2A_ANDROID_GAME_RUNTIME') >= 0 and 0 <= b.find(engine) < cut, f'jni pairs: {name} calls {engine} in the S2A_ANDROID_GAME_RUNTIME part')
+        need(cut >= 0 and f'return {dflt};' in b[cut:], f'jni pairs: {name} returns {dflt} in the #else part')
+    return bad
+
+
+def menu_state_problems(src):
+    fn = code(body(src['snapshot'], 'int s2a_snap_menu_state('))
+    busy, exists = fn.find('s2a_snap_busy()'), fn.find('s2a_snap_exists(')
+    return [] if 0 <= busy < exists else ['menu state busy first: s2a_snap_busy() is read before s2a_snap_exists(']
+
+
 class SnapEntryWiringTest(unittest.TestCase):
     def sources(self):
         return {k: p.read_text(encoding='utf-8') for k, p in FILES.items()}
 
     def test_stop_waits_restore(self):
         self.assertEqual([b for b in problems(self.sources()) if b.startswith('stop waits restore')], [])
+
+    def test_jni_pairs(self):
+        self.assertEqual(jni_problems(self.sources()), [])
+        r = subprocess.run([sys.executable, str(ANDROID / 'native/jni_abi.py'), str(FILES['java']), str(ANDROID / 'app/src/main/java/org/s2arm/android/TouchInputBridge.java')],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn('Unsupported', r.stderr + r.stdout)
+        lines = r.stdout.splitlines()
+        self.assertEqual(len(lines[-1]), 64, lines[-1:])
+        for name in JNI:
+            self.assertTrue(any(f'.{name}(' in l for l in lines), name)
+
+    def test_menu_state_busy_first(self):
+        self.assertEqual(menu_state_problems(self.sources()), [])
 
     def test_negative_controls(self):
         print('【负对照开始】', flush=True)   # 变异按设计红的输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
@@ -71,6 +120,23 @@ class SnapEntryWiringTest(unittest.TestCase):
                 self.assertGreaterEqual(src[key].count(old), 1, old)
                 src[key] = src[key].replace(old, new)
                 bad = problems(src)
+                hit = [b for b in bad if b.startswith(want)]
+                self.assertTrue(hit, 'not red at %r; got %s' % (want, bad))
+                print('  %s → %s' % (want, hit[0]), flush=True)
+        # JNI 接线：各改坏一次
+        src0 = self.sources()
+        f = src0['snapshot']; sfn = f[f.index('int s2a_snap_menu_state('):]; sfn = sfn[:sfn.index('\n}\n') + 3]
+        for key, old, new, check, want in [
+            ('bridge', 'Java_org_s2arm_android_NativeBridge_snapDelete(', 'Java_org_s2arm_android_NativeBridge_snapDeleteX(', jni_problems, 'jni pairs: bridge.cpp defines'),
+            ('java', 'static native int snapDelete(', 'static native int snapDeleteY(', jni_problems, 'jni pairs: NativeBridge.java declares native snapDelete'),
+            ('bridge', 'return s2a_snap_save_changed(jstring', 'return s2a_snap_delete(jstring', jni_problems, 'jni pairs: snapSaveChanged calls'),
+            ('snapshot', sfn, sfn.replace('int busy = s2a_snap_busy() ? 1 : 0, ex = 0;', 'int busy = 0, ex = 0;').replace('return (', 'busy = s2a_snap_busy() ? 1 : 0;\n    return (', 1), menu_state_problems, 'menu state busy first'),
+        ]:
+            with self.subTest(mutant=key + ': ' + want):
+                src = self.sources()
+                self.assertGreaterEqual(src[key].count(old), 1, old)
+                src[key] = src[key].replace(old, new)
+                bad = check(src)
                 hit = [b for b in bad if b.startswith(want)]
                 self.assertTrue(hit, 'not red at %r; got %s' % (want, bad))
                 print('  %s → %s' % (want, hit[0]), flush=True)

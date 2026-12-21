@@ -136,6 +136,19 @@ final class NativeBridge {
     /** 锁存停止并交给普通 native 退出线程；不销毁仍可能被 guest/GPU 使用的宿主。 */
     static native void stopGame(long host, String reason, boolean normal);
     static native String describe(long host);
+    /**
+     * 即时存档的界面入口（只有游戏档有；诊断档回 -1 / 0，界面当没有即时存档）。dir 是这款的快照目录（绝对路径）。
+     * snapMenuState 的位：0 记日志，1–2 关闭原因（1 地址放不下、2 日志超限），3 给「回到这一刻」，4 正在存，5 有完整快照。
+     */
+    static native int snapMenuState(String dir);
+    /** 后台存一份；回 0 已开始，-2 正在存，-3 本局日志超限已放弃，其他负数 = 不能存。存完在 snapResult 里留结果。 */
+    static native int snapRequestSave(String dir);
+    /** 最近一次存档结果：(第几次 &lt;&lt; 1) | 成败；0 = 还没有结果。 */
+    static native long snapResult();
+    /** 存快照之后游戏又存过档没有：1 变过、0 没变、-1 判不了。 */
+    static native int snapSaveChanged(String dir);
+    /** 删这款的快照：0 删干净了，-2 正在存，-1 参数不对或没删净。 */
+    static native int snapDelete(String dir);
     /** Actual game queue-present count; -1 for the diagnostic renderer. */
     static native long gamePresentCount();
     /**
