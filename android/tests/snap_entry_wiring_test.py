@@ -99,6 +99,22 @@ def problems(src):
          and 'stopGame(' in ss[q:ss.find('return;', q)],
          'restore stop is quiet: onSessionStop skips the status line and Toast (but still stops) while relaunching')
     need('private volatile boolean snapRelaunching;' in main, 'restore stop is quiet: snapRelaunching is a volatile field')
+    # 存档途中 activity 被系统销毁（a76db89f8 U7：excludeFromRecents 的 :game task 在 HOME 时被裁）：先等存完再收局，前台服务留着
+    sv = code(body(src['main'], 'private void snapSave()'))
+    need(0 <= sv.find('if (rc != 0)') < sv.find('snapSaveBefore = before;') < sv.find('snapWatch('),
+         'save survives destroy: snapSave records the running save only after the request is accepted')
+    sw = code(body(src['main'], 'private void snapWatch(long before, long prevBytes, long deadline)'))
+    need(sw.count('snapSaveBefore = SNAP_NONE;') >= 2,
+         'save survives destroy: snapWatch clears the running save when the result arrives and at the deadline')
+    od = code(body(src['main'], 'protected void onDestroy()'))
+    g = od.find('boolean saving = gameMode && !gameStopping && host != 0 && snapSaveBefore != SNAP_NONE;')
+    need(0 <= g < od.find('if (saving) stopAfterSave();') < od.find('else if (gameMode) stopGame("activity destroyed", false);')
+         and 'if (!saving) host = 0;' in od,
+         'save survives destroy: onDestroy keeps the session and host while a save runs, and stops at once otherwise')
+    sa = code(body(src['main'], 'private void stopAfterSave()'))
+    need('NativeBridge.snapResult()' in sa and 'deadline' in sa and 'postDelayed(this, 250)' in sa
+         and 0 <= sa.find('stopGame("activity destroyed", false);') < sa.find('host = 0;'),
+         'save survives destroy: stopAfterSave polls the save result until it changes or the deadline, then stops the game')
     # 构造期的开关来源行 / 确定基址行：会话日志开了以后补打（s2a_selfcheck 在会话日志开了之后跑，打「Android 自检」那行之后补）
     sc = code(body(src['selfcheck'], 'int s2a_selfcheck(void)'))
     need(0 <= sc.find('LOG("Android 自检：持有窗口') < sc.find('s2a_snap_addr_report()'),
@@ -524,6 +540,9 @@ class SnapEntryWiringTest(unittest.TestCase):
     def test_early_snap_lines_replayed(self):
         self.assertEqual([b for b in problems(self.sources()) if b.startswith('early snap lines replayed')], [])
 
+    def test_save_survives_destroy(self):
+        self.assertEqual([b for b in problems(self.sources()) if b.startswith('save survives destroy')], [])
+
     def test_restore_stop_quiet(self):
         self.assertEqual([b for b in problems(self.sources()) if b.startswith('restore stop is quiet')], [])
 
@@ -628,6 +647,10 @@ class SnapEntryWiringTest(unittest.TestCase):
             ('selfcheck', 's2a_snap_addr_report()', 's2a_snap_addr_report_x()', 'early snap lines replayed'),
             ('main', '        snapRelaunching = true;\n', '', 'restore stop is quiet: snapRestoreNow marks'),
             ('main', '        if (snapRelaunching) {', '        if (false) {', 'restore stop is quiet: onSessionStop skips'),
+            ('main', '        snapSaveBefore = before;', '', 'save survives destroy: snapSave records'),
+            ('main', 'boolean saving = gameMode && !gameStopping && host != 0 && snapSaveBefore != SNAP_NONE;', 'boolean saving = false;', 'save survives destroy: onDestroy keeps'),
+            ('main', '        if (!saving) host = 0;', '        host = 0;', 'save survives destroy: onDestroy keeps'),
+            ('main', 'h.postDelayed(this, 250); return;', 'return;', 'save survives destroy: stopAfterSave polls'),
         ]:
             with self.subTest(mutant=key + ': ' + want):
                 src = self.sources()

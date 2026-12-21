@@ -1480,9 +1480,11 @@ public class MainActivity extends Activity
         if (host != 0) touchPad.setGameTouchEnabled(false);
         NativeBridge.clearStopListener(this);
         if (inputManager != null) inputManager.unregisterInputDeviceListener(this);
-        if (gameMode) stopGame("activity destroyed", false);
+        boolean saving = gameMode && !gameStopping && host != 0 && snapSaveBefore != SNAP_NONE;
+        if (saving) stopAfterSave();
+        else if (gameMode) stopGame("activity destroyed", false);
         else if (host != 0) NativeBridge.destroy(host);
-        host = 0;
+        if (!saving) host = 0;
         if (library != null) library.close();
         if (Build.VERSION.SDK_INT >= 34 && gameBackCallback != null)
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(gameBackCallback);
@@ -1819,6 +1821,8 @@ public class MainActivity extends Activity
     private File snapDir;   // SnapEntry.dir(statePath)，第一次用时算一次
     private boolean snapRestoring;   // 这个进程是带着对上号的恢复请求起来的（已设 S2A_SNAP_RESTORE）
     private volatile boolean snapRelaunching;   // 玩家点了「回到这一刻」、本进程正在为它收局：HostApi 回显的 onSessionStop 不弹英文调试 Toast（026f024f8 U4）
+    private static final long SNAP_NONE = Long.MIN_VALUE;
+    private volatile long snapSaveBefore = SNAP_NONE, snapSaveDeadline;   // 存档在跑：发请求前的结果计数 / 期限（snapSave 记、snapWatch 清）；onDestroy 看它决定先等存完再收局
     private volatile boolean snapDeleting;   // 删快照的工作线程在跑：菜单里存 / 回 / 删不可点，snapSave / snapRestoreAsk 直接说 snap_busy
     private TextView snapBanner;   // root 上方居中的「正在存下这一刻…」（Q6-A），第一次存时才建
     private final Runnable snapHide = () -> showSnapBanner(false);
@@ -1856,7 +1860,30 @@ public class MainActivity extends Activity
         if (rc == -3) { snapNotice(R.string.snap_not_saved_logcap); return; }
         if (rc != 0) { snapToast(R.string.snap_not_saved); return; }
         showSnapBanner(true);
-        snapWatch(before, prevBytes, android.os.SystemClock.elapsedRealtime() + 120000);
+        long deadline = android.os.SystemClock.elapsedRealtime() + 120000;
+        snapSaveDeadline = deadline;
+        snapSaveBefore = before;
+        snapWatch(before, prevBytes, deadline);
+    }
+
+    // 存档途中 activity 被系统销毁（a76db89f8 U7：在 1-1 点「存下这一刻」后按 HOME，系统按最近任务规则裁掉 excludeFromRecents 的 :game task）：
+    //   照旧马上收局会先撤前台服务，进程掉到缓存级（adj 905），umms 7 ms 后就把它杀了，这一刻没存上、snapshot.new 留半份。
+    //   这里留着原生会话和前台服务，每 250 ms 看一次结果计数，存完（计数变了）或到 snapSave 定的期限再收局；这一局照旧结束。
+    private void stopAfterSave() {
+        final long before = snapSaveBefore, deadline = snapSaveDeadline;
+        Log.i("S2Arm", "Activity destroyed during a snapshot save: session kept until the save finishes");
+        final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        h.postDelayed(new Runnable() {
+            @Override public void run() {
+                long now = NativeBridge.snapResult();
+                if (now == before && android.os.SystemClock.elapsedRealtime() < deadline) { h.postDelayed(this, 250); return; }
+                Log.i("S2Arm", now == before ? "Snapshot save still running at its deadline after activity destroy: stopping the session"
+                    : "Snapshot save result ok=" + (now & 1) + " after activity destroy: stopping the session");
+                snapSaveBefore = SNAP_NONE;
+                stopGame("activity destroyed", false);
+                host = 0;
+            }
+        }, 250);
     }
 
     /** 每 250 ms 看一次 snapResult；变了就收起提示条、按最低位报结果；超过 120 秒还没变就收起并记一行日志。 */
@@ -1865,6 +1892,7 @@ public class MainActivity extends Activity
             if (host == 0 || isFinishing()) { showSnapBanner(false); return; }
             long now = NativeBridge.snapResult();
             if (now != before) {
+                snapSaveBefore = SNAP_NONE;
                 Log.i("S2Arm", "Snapshot save result ok=" + (now & 1));
                 if ((now & 1) != 0) {   // Q6-A：提示条自己换成「已存下这一刻（时间）」，2 秒后收起；时间取快照自己的时刻
                     long at = SnapEntry.when(snapDir());
@@ -1881,6 +1909,7 @@ public class MainActivity extends Activity
                 return;
             }
             if (android.os.SystemClock.elapsedRealtime() >= deadline) {
+                snapSaveBefore = SNAP_NONE;
                 showSnapBanner(false);
                 Log.w("S2Arm", "Instant save: no result within 120 s, banner removed");
                 return;

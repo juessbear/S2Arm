@@ -58,6 +58,7 @@ class android {
         static class Handler {
             Handler(Looper looper) { }
             void postDelayed(Runnable action, long delay) {
+                if (delay == 250) { ExitOrderFixture.deferred.add(action); ParentActivity.events.add("save_poll_queued"); return; }   // stopAfterSave 的轮询
                 ExitOrderFixture.check(delay == 10000, "fallback must wait ten seconds");
                 ExitOrderFixture.deferred.add(action); ParentActivity.events.add("fallback_queued");
             }
@@ -160,6 +161,8 @@ public class ExitOrderFixture extends ParentActivity {
     int vulkanChoice(android.content.Intent intent,int fallback) { return fallback; }
     void updateFrameRate(android.content.Intent intent) { }
     boolean gameMode=true, gameStopping, snapRelaunching;
+    static final long SNAP_NONE = Long.MIN_VALUE;
+    long snapSaveBefore = SNAP_NONE, snapSaveDeadline;
     long host=7;
     Session gameSession;
     TouchPad touchPad=new TouchPad();
@@ -180,11 +183,13 @@ public class ExitOrderFixture extends ParentActivity {
         static void stopGame(long host,String why,boolean normal) {
             lastNormal=normal;
             check(GameSessionService.ended, "end the game service before native teardown");
-            check(!current.finishing, "native teardown must start before task finish");
+            check(current == null || !current.finishing, "native teardown must start before task finish");   // onDestroy 已清 current：stopAfterSave 存完后才收局
             ++stops; events.add("native_stop_admitted");
         }
         static void flushPlaytime() { check(stops==0, "playtime must flush before native teardown starts"); }   // 游玩时间收局前落盘：原生收尾以 _exit 结束进程
         static void destroy(long host) { ++destroys; }
+        static long result;
+        static long snapResult() { return result; }
         static void clearStopListener(Object listener) { }
         static void setReleaseStall(long host,int ms) { }
         static void setStopStall(long host,int ms) { }
@@ -279,6 +284,24 @@ public class ExitOrderFixture extends ParentActivity {
         destroyed.onDestroy();
         check(events.equals(List.of("session_stop","native_stop_admitted","fallback_queued","library_close"))
                 && destroyed.host==0 && NativeBridge.destroys==0 && !NativeBridge.lastNormal, "destroy admits native stop before closing library");
+        // a76db89f8 U7：存档途中 activity 被系统销毁（task 被裁）：先留着原生会话、前台服务和 host，存完（结果计数变了）再走原生优先的收局
+        ExitOrderFixture saving=fresh(); saving.gameSession=new Session(); saving.snapSaveBefore=5; saving.snapSaveDeadline=1000L+120000; NativeBridge.result=5;
+        saving.onDestroy();
+        check(events.equals(List.of("save_poll_queued","library_close")) && saving.host==7 && !saving.gameStopping && !GameSessionService.ended && NativeBridge.stops==0,
+            "destroy during a save keeps the session, the host and the game service");
+        deferred.remove(0).run();
+        check(NativeBridge.stops==0 && deferred.size()==1 && events.get(events.size()-1).equals("save_poll_queued"), "save still running: poll again, no stop");
+        NativeBridge.result=7; deferred.remove(0).run();
+        check(NativeBridge.stops==1 && saving.host==0 && saving.gameStopping && GameSessionService.ended && !NativeBridge.lastNormal
+                && saving.snapSaveBefore==SNAP_NONE && events.contains("session_stop") && events.get(events.size()-1).equals("fallback_queued"),
+            "save finished: same native-first stop as an ordinary destroy");
+        ExitOrderFixture late=fresh(); late.gameSession=new Session(); late.snapSaveBefore=5; late.snapSaveDeadline=1000L+500; NativeBridge.result=5;
+        late.onDestroy();
+        android.os.SystemClock.nowMs=1000L+500; deferred.remove(0).run();
+        check(NativeBridge.stops==1 && late.host==0, "save past its deadline: stop the session anyway");
+        ExitOrderFixture stoppingSave=fresh(); stoppingSave.gameSession=new Session(); stoppingSave.snapSaveBefore=5; stoppingSave.gameStopping=true;
+        stoppingSave.onDestroy();
+        check(events.equals(List.of("library_close")) && stoppingSave.host==0 && deferred.isEmpty(), "player already exiting during a save: no wait (U8 unchanged)");
         ExitOrderFixture game=fresh(); game=new GameActivity(); current=game; game.host=0;
         game.stopGame("no host game", false);
         check(events.equals(List.of("process_kill","fallback_queued")), "host-zero game process requests termination");
@@ -427,6 +450,7 @@ def main():
         'protected void onNewIntent(android.content.Intent intent)',
         'public void onSessionStop(int reason, String detail)',
         'protected void onDestroy()',
+        'private void stopAfterSave()',
         'private void onGameBack()']
     actual=a.source.read_text()
     # 会话标记（#528 第 15 项）：原生收尾删 end 用的 files 目录只从这次调用来（lifecycle_android.c）；删掉或换参数，每次正常退局库页都会误报
