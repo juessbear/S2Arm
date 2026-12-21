@@ -58,10 +58,19 @@ def _read(path):
 
 def _target_of(run_dir):
     logs = sorted(glob.glob(os.path.join(run_dir, "host_logs", "host-*.log")))
+    try:   # run_game 记了归属的，只读本局（session=unproven 是同 PID 的别局文件，026f024f8 wonder/on-2）；旧局目录没记就全读
+        priv = json.loads(_read(os.path.join(run_dir, "run-manifest.json")) or "{}").get("private_logs")
+    except ValueError:
+        priv = None
+    if priv is not None:
+        bad = {p.get("name") for p in priv if p.get("session") == "unproven"}
+        logs = [p for p in logs if os.path.basename(p) not in bad]
     text = "".join(_read(p) or "" for p in logs)
-    fps, why, ok = game_fps.target(text)
+    fps, why, ok = game_fps.target(text, seg=True)   # 安卓直连只有「分时（目标帧率）」行，没有「帧节拍」行
     if not ok:
-        raise CannotJudge(f"{run_dir}：{why}（可用 --target 30|60 指定）")
+        raise CannotJudge(f"{run_dir}：{why}。先看 {run_dir}/host_logs/ 有没有本局的 host-*.log（run-manifest.json 的 "
+                          "private_logs 里 session=bound 的那个）：没有就是 run_game 没拉回私有日志，重跑这一局；"
+                          "有但没有这两种行，是局太短（不到 5 秒）或包早于这两行。确认游戏帧率后可用 --target 30|60 指定")
     return fps
 
 

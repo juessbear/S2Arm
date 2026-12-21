@@ -4,8 +4,10 @@
   steady-60 两臂稳定 → 可缺省开 | on-hitches 开臂每秒插 2 帧 60 ms → 占比项不过 | on-cpu 开臂每帧 CPU 多 10% |
   fps-overlap 开臂中位低 3%、区间重叠仍不过 | worst5 最差 5% 窗口等于手算值 | skip 前 60 秒加载段不计 |
   two-runs 一臂 2 局判不了 | hot Thermal Status 3 判不了 | charge 两臂充电状态不同判不了 | low-fps 关臂低于目标 ÷ 1.5 改比长帧超出总时长 |
-  runs 每局的热状态、充电（哪路供电）、电池温度逐局列进 JSON（设计 §6）。
-负对照（脚本内变异）：最差 5% 改取平均 → worst5 必须红；--skip 不生效 → skip 必须红；逐局标签丢了供电来源 → runs 必须红。
+  runs 每局的热状态、充电（哪路供电）、电池温度逐局列进 JSON（设计 §6）|
+  android-seg 安卓直连只有「分时（目标帧率）」行，不给 --target 按占时取交换间隔 | unproven run_game 记成 session=unproven 的 host.log 不读。
+负对照（脚本内变异）：最差 5% 改取平均 → worst5 必须红；--skip 不生效 → skip 必须红；逐局标签丢了供电来源 → runs 必须红；
+  不读分时行 → android-seg 必须红；不看 private_logs 归属 → unproven 必须红。
 """
 import contextlib, importlib.util, io, json, math, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
@@ -35,9 +37,10 @@ def per_second(counts, start_ns=0):
 
 def write_run(root, name, ts, cpu_ms_per_frame=4.0, clk=100, thermal=0, ac=False, pss_kb=300_000,
               temp=350, host_fps=None, cpu_error=None, with_cpu=True, tail_s=0, cover=None,
-              thermal_file=True, battery_file=True):
+              thermal_file=True, battery_file=True, host_text=None, private_logs=None):
     """ts = 帧出图时间（ns，相对采集窗起点）；采集窗从 W0_US 起，窗末 = 最后一帧 + tail_s 秒（窗尾停顿）。
-    cover = 帧表覆盖率（缺省按 run_game.write_frames 的算法：首尾帧跨度 ÷ 窗长）；"absent" = 不写这个字段。"""
+    cover = 帧表覆盖率（缺省按 run_game.write_frames 的算法：首尾帧跨度 ÷ 窗长）；"absent" = 不写这个字段。
+    host_text = {文件名: 内容} 原样写进 host_logs/；private_logs = run-manifest.json 的 private_logs（run_game 记的归属）。"""
     d = Path(root) / name
     d.mkdir(parents=True)
     base = W0_US * 1000
@@ -49,6 +52,8 @@ def write_run(root, name, ts, cpu_ms_per_frame=4.0, clk=100, thermal=0, ac=False
     (d / "frames.tsv").write_text("".join(rows))
     w1_rel_us = ts[-1] // 1000 + 1 + tail_s * 1_000_000
     man = {"frame_window_us": [W0_US, W0_US + w1_rel_us], "pss_kb": pss_kb}
+    if private_logs is not None:
+        man["private_logs"] = private_logs
     if cover != "absent":
         ratio = cover if cover is not None else round((ts[-1] - ts[0]) / 1000 / w1_rel_us, 4)
         man["frame_log"] = {"cover": {"ratio": ratio}}
@@ -67,7 +72,22 @@ def write_run(root, name, ts, cpu_ms_per_frame=4.0, clk=100, thermal=0, ac=False
         (d / "host_logs").mkdir()
         (d / "host_logs" / "host-1-1-ab.log").write_text(
             f"[gal] 帧节拍：交换间隔 1，每帧 {1000 / host_fps:.1f} ms（{host_fps} 帧/秒）\n")
+    for fn, text in (host_text or {}).items():
+        (d / "host_logs").mkdir(exist_ok=True)
+        (d / "host_logs" / fn).write_text(text)
     return str(d)
+
+
+def seg_lines(spans):
+    """安卓直连 rp_present.c 每 5 秒打的「分时（目标帧率）」行（格式照 graphics/nvn/replay/rp_fps_seg.h）：spans = [(交换间隔, 秒数)]。"""
+    out, t = [], 100.0
+    for itv, dur in spans:
+        fps = 60 / max(itv, 1)
+        out.append(f"[s2a] nvk present: 分时（目标帧率）：第 1/1 段 {t:.3f}–{t + dur:.3f} 秒（{dur:.2f} 秒）："
+                   f"游戏申请交换间隔 {itv}（目标 {fps:.1f} 帧/秒、帧间隔 {1000 / fps:.1f} 毫秒）；"
+                   f"上屏 {round(fps * dur)} 帧、实际 {fps:.1f} 帧/秒、达标 100%；超过目标间隔 1.5 倍 0 帧、超过 100 毫秒 0 帧\n")
+        t += dur
+    return "".join(out)
 
 
 def inject_hitches(seconds, per_sec=2, long_ms=60, fps=60):
@@ -202,6 +222,31 @@ class SnapAbTest(unittest.TestCase):
         r = snap_ab.judge(off, on)
         self.assertEqual("判不了", r["verdict"])
         self.assertIn("帧节拍", r["why"])
+        # 能照做的提示：说清两种行都没有、先查哪儿、怎么手工指定
+        for want in ("分时（目标帧率）", "host_logs", "private_logs", "--target 30|60"):
+            self.assertIn(want, r["why"])
+
+    # 026f024f8 P1 真机 12 局（安卓直连）：host.log 只有 rp_present.c 的「分时（目标帧率）」行，没有苹果 host_adapt.m 打的「帧节拍」行
+    def test_target_from_android_segment_lines(self):
+        blip = {"host-1-7-a.log": seg_lines([(1, 5.0), (2, 0.2), (1, 4.8), (2, 0.3), (1, 5.0)])}  # 间隔 1 为主、偶尔单帧切 2：按占时取 1
+        off = self.arm("off", lambda i: (steady(90), {"host_text": blip}))
+        on = self.arm("on", lambda i: (steady(90), {"host_text": blip}))
+        r = snap_ab.judge(off, on)            # 不给 target
+        self.assertEqual("可缺省开", r["verdict"], r["why"])
+        self.assertAlmostEqual(60.0, r["metrics"]["avg_fps"]["off"], delta=0.05)
+        half = {"host-1-7-a.log": seg_lines([(2, 5.0), (1, 0.5), (2, 5.0)])}
+        d = write_run(self.tmp, "half", steady(90, 30), host_text=half)
+        self.assertEqual(30.0, snap_ab._target_of(d))
+
+    def test_unproven_host_log_not_read(self):
+        # run_game 把 mtime / uuid 对不上的同 PID 私有日志记成 session=unproven（026f024f8 wonder/on-2）：不算本局
+        logs = {"host-1-9-old.log": "[gal] 帧节拍：交换间隔 2，每帧 33.3 ms（30 帧/秒）\n",
+                "host-1-9-new.log": seg_lines([(1, 5.0)])}
+        priv = [{"name": "host-1-9-old.log", "session": "unproven"}, {"name": "host-1-9-new.log", "session": "bound"}]
+        d = write_run(self.tmp, "mixed", steady(90), host_text=logs, private_logs=priv)
+        self.assertEqual(60.0, snap_ab._target_of(d))
+        d2 = write_run(self.tmp, "nomanifest", steady(90), host_text=logs)   # 旧局目录没有 private_logs：照旧全读
+        self.assertEqual(30.0, snap_ab._target_of(d2))
 
     # ---- 判不了 ----
     def test_two_runs_in_one_arm_cannot_judge(self):
@@ -349,6 +394,14 @@ def negative_controls():
     no_powered = lambda d: dict(real_load(d), powered=[])
     if not red("test_runs_are_tagged_with_thermal_and_charging", mock.patch.object(snap_ab, "load_run", no_powered)):
         print("负对照失败：逐局标签丢了供电来源仍绿"); ok = False
+    # 不读安卓「分时（目标帧率）」行（退回 026f024f8 的只认「帧节拍」行）
+    real_target = snap_ab.game_fps.target
+    if not red("test_target_from_android_segment_lines",
+               mock.patch.object(snap_ab.game_fps, "target", lambda hl, seg=False: real_target(hl))):
+        print("负对照失败：不读分时行后安卓直连用例仍绿"); ok = False
+    # 不看 private_logs 归属（别局 unproven 文件也读）
+    if not red("test_unproven_host_log_not_read", mock.patch.object(snap_ab.json, "loads", lambda t: {})):
+        print("负对照失败：不看归属后 unproven 用例仍绿"); ok = False
     return ok
 
 

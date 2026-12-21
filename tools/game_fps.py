@@ -7,18 +7,32 @@
 #   帧率表优先于真值表（10-26 维护者定）：包里带了 60 帧表（runtime/fps，host.log「帧率表 …：出图间隔放开」），目标就是 60——
 #   真值表量的是游戏原生帧率（如010074F013262000 原生 30），表把它放开到 60 后再按原生判会把「没跑到 60」判成绿。没带表才回到真值表。
 # 用法：python3 tools/game_fps.py <局目录或 host.log>   → 打印「<fps>\t<说明>」，取不到退出 1
-import os, re, sys
+import collections, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fps_truth, ab_span
 RE = re.compile(r'帧节拍：交换间隔 (\d+)，每帧 ([0-9.]+) ms（([0-9.]+) 帧/秒）')
 PID = re.compile(r'程序号 ([0-9a-fA-F]{16})')
+# 安卓直连（graphics/nvn/replay/rp_present.c + rp_fps_seg.h）不打「帧节拍」行（那行只在苹果宿主 host_adapt.m 和通用模式 RenderLoop.cs 打），
+#   读数行是每 5 秒一行的「分时（目标帧率）」：每段带时长和游戏申请的交换间隔
+SEG = re.compile(r'分时（目标帧率）：第 \d+/\d+ 段 \S+ 秒（([0-9.]+) 秒）：游戏申请交换间隔 (\d+)')
 FT = re.compile(r'帧率表 (\S+)：(?:60 帧开；)?出图间隔放开')   # 宿主现行格式「帧率表 <路径>：60 帧开；出图间隔放开…」（runtime/src/fps.c）；10-29 之前只认旧格式，带表的款从没按 60 判
 
-def target(hl):
-    """hl = host.log 全文 → (目标帧率, 说明, 取到没有)。MARK 后改出帧状态的段（逻辑速度同局 A/B，tools/ab_span.py）里切 60 帧打的帧节拍行不算"""
+def seg_pace(hl):
+    """「分时（目标帧率）」行 → 全局占时最多的交换间隔，折成「帧节拍」三元组 [(n, ms, fps)]；没有这行 → []。
+    按占时不按最后一行：有的游戏单帧把间隔切到 2 又切回（026f024f8 真机 6 局：间隔 2 合计 1.6–21.7 秒 / 局，其余都是 1），同 nvn_game_fps 的 1 秒保持不算换节拍"""
+    t = collections.Counter()
+    for dur, n in SEG.findall(hl): t[int(n)] += float(dur)
+    if not t: return []
+    n = t.most_common(1)[0][0]; fps = 60 / max(n, 1)
+    return [(str(n), f'{1000 / fps:.1f}', f'{fps:g}')]
+
+def target(hl, seg=False):
+    """hl = host.log 全文 → (目标帧率, 说明, 取到没有)。MARK 后改出帧状态的段（逻辑速度同局 A/B，tools/ab_span.py）里切 60 帧打的帧节拍行不算。
+    seg=True（安卓调用方）：没有「帧节拍」行时改读「分时（目标帧率）」行；缺省不读，苹果侧判据（score_cells「包里没有帧节拍行」）不变"""
     hl = ab_span.strip(hl or '')
-    m = RE.findall(hl)
-    if not m: return 60.0, '取不到帧节拍（host.log 没有「帧节拍：交换间隔」行），按 60 帧/秒判', False
+    m = RE.findall(hl) or (seg_pace(hl) if seg else [])
+    if not m:
+        return 60.0, ('取不到帧节拍（host.log 没有「帧节拍：交换间隔」行' + ('，也没有安卓直连的「分时（目标帧率）」行' if seg else '') + '），按 60 帧/秒判'), False
     n, ms, fps = m[-1]
     ft = FT.search(hl)
     if ft: return 60.0, f'包里带的帧率表 {os.path.basename(ft.group(1))} 放开了出图间隔（runtime/fps，优先于真值表），按 60 帧/秒判', True
