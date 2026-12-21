@@ -941,6 +941,61 @@ def pid_birth(d, pid):
         return None
 
 
+def stat_cpu_ticks(stat_text):
+    """/proc/<pid>/stat 第 14、15 项（utime + stime，单位 clock tick）之和；按最后一个 ")" 切
+    （进程名可含空格和右括号，同 pid_birth）。读不出回 None。"""
+    tail = (stat_text or "").rsplit(")", 1)[-1].split()
+    try:
+        return int(tail[11]) + int(tail[12]) if len(tail) > 12 else None
+    except ValueError:
+        return None
+
+
+def meminfo_pss_kb(text):
+    """dumpsys meminfo <pid> 的 TOTAL PSS（KB）：新格式「TOTAL PSS: N」，旧格式行首「TOTAL  N」。"""
+    m = re.search(r"TOTAL PSS:\s+(\d+)", text or "") or re.search(r"(?m)^\s*TOTAL\s+(\d+)", text or "")
+    return int(m.group(1)) if m else None
+
+
+def game_cpu_sample(d, pkg):
+    """当前 pkg:game 进程 (pid, utime+stime ticks)；找不到进程或读不出回 None。"""
+    pid = next((p for p, name in sorted(session_pids(d, pkg).items()) if name == pkg + ":game"), None)
+    if pid is None:
+        return None
+    try:
+        ticks = stat_cpu_ticks(d.shell(f"cat /proc/{pid}/stat", allowed=(0, 1), timeout=10))
+    except RuntimeError:
+        return None
+    return (pid, ticks) if ticks is not None else None
+
+
+def window_cpu(d, cpu0, cpu1, notes):
+    """窗首尾两次采样 → manifest["cpu"]；两次 pid 不同或读不到写 error（不猜）。"""
+    if cpu0 is None or cpu1 is None:
+        return {"error": "采集窗首或尾读不到 pkg:game 的 /proc/<pid>/stat"}
+    if cpu0[0] != cpu1[0]:
+        return {"error": f"采集窗内 pkg:game 换了进程（{cpu0[0]} → {cpu1[0]}）"}
+    try:
+        clk = int(d.shell("getconf CLK_TCK", allowed=(0, 1), timeout=10).strip())
+        if clk <= 0:
+            raise ValueError(clk)
+    except (RuntimeError, ValueError):
+        clk = 100
+        notes.append("getconf CLK_TCK 取不到：CPU 时间按 100 tick/秒折算")
+    return {"pid": cpu0[0], "start": cpu0[1], "end": cpu1[1], "clk_tck": clk}
+
+
+def game_pss_kb(d, pid, notes):
+    """dumpsys meminfo <pid> 的 TOTAL PSS（KB）；读不到回 None 并记注。"""
+    try:
+        kb = meminfo_pss_kb(d.shell(f"dumpsys meminfo {pid}", allowed=(0, 1), timeout=30)) if pid else None
+    except RuntimeError:
+        kb = None
+    if kb is None:
+        notes.append("采集窗尾 PSS 读不到（dumpsys meminfo <pkg:game pid> 无 TOTAL PSS），pss_kb 记 null")
+    return kb
+
+
 USER_HZ = 100     # Android 内核 jiffies 用户态口径恒 100
 
 
@@ -1890,12 +1945,17 @@ def main(argv=None):
             manifest["power_sampler"]["waited_s"] = round(time.monotonic() - wait0, 1)
 
         col0_us = uptime_us(d)
+        cpu0 = game_cpu_sample(d, pkg)
         shot(adb_argv, out / "shots_ap" / "01_000s.png")
         for i in range(args.seconds):
             tick = time.monotonic()
             pull_rows(f"第 {i}s")
             time.sleep(max(0, args.power_interval - (time.monotonic() - tick)))
+        cpu1 = game_cpu_sample(d, pkg)
         col1_us = uptime_us(d)
+        # 窗尾（游戏进程还活着）：PSS；窗首尾 CPU 时间（snap_ab.py 算每帧 CPU 毫秒）
+        manifest["cpu"] = window_cpu(d, cpu0, cpu1, notes)
+        manifest["pss_kb"] = game_pss_kb(d, cpu1[0] if cpu1 else (cpu0[0] if cpu0 else None), notes)
         if sampler is not None:
             try:
                 rows = stop_power_sampler(d, dest, sampler[1])

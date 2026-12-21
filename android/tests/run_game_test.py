@@ -551,7 +551,12 @@ if cmd == "shell":
             fail("cat: /proc/stat: Permission denied")
         # starttime（开机 jiffies）：出生 = 当前 uptime - birth_lag（缺省 2s 前起）
         ticks = int(st["uptime_us"] / 1e6 * 100) - st.get("birth_lag_ticks", 200)
-        out("4242 (org.s2arm.game) S " + " ".join(["0"] * 18) + f" {ticks}\\n"); sys.exit(0)
+        # utime/stime（第 14/15 项）：utime 随开机钟走（每秒 10 ticks），stime 恒 5
+        ut = int(st["uptime_us"] / 1e6 * 10)
+        out("4242 (org.s2arm.game) S " + " ".join(["0"] * 10) + f" {ut} 5 " + " ".join(["0"] * 6) + f" {ticks}\\n"); sys.exit(0)
+    if c == "getconf" and sh[1:] == ["CLK_TCK"]:
+        if st.get("no_getconf"): fail("getconf: not found")
+        out("100\\n"); sys.exit(0)
     if c == "getprop":
         if len(sh) == 1 or sh[1:] == ["-T"]:
             import fcntl
@@ -800,6 +805,9 @@ if cmd == "shell":
     if c == "dumpsys":
         if len(sh) > 1 and sh[1] == "battery": out(st["dumpsys_battery"]); sys.exit(0)
         if len(sh) > 1 and sh[1] == "thermalservice": out(st["dumpsys_thermal"]); sys.exit(0)
+        if len(sh) > 2 and sh[1] == "meminfo":
+            if st.get("no_meminfo"): out("No process found for: " + sh[2] + "\\n"); sys.exit(0)
+            out("Applications Memory Usage (in Kilobytes):\\n           TOTAL PSS:   123456            TOTAL RSS:   200000      TOTAL SWAP PSS:        0\\n"); sys.exit(0)
         if len(sh) > 1 and sh[1] == "package":
             if st["installed"]:
                 flags = "pkgFlags=[ HAS_CODE ALLOW_CLEAR_USER_DATA" + (" DEBUGGABLE" if st.get("debuggable") else "") + " ]"
@@ -1038,6 +1046,47 @@ class RunGameTest(unittest.TestCase):
         st = device_lock.status(str(self.lock_root), SERIAL)
         self.assertFalse(st["held"], st)
         self.assertFalse((self.lock_root / SERIAL / "detained.json").exists())
+
+    def test_stat_cpu_ticks_parses_utime_plus_stime(self):
+        # 进程名里带空格和右括号：按最后一个 ")" 切，第 14、15 项 = tail[11]、tail[12]
+        stat = "4243 (Game (x)) S 1 2 3 4 5 6 7 8 9 10 1234 567 0 0 20 0 1 0 99999 1 2\n"
+        self.assertEqual(1234 + 567, run_game.stat_cpu_ticks(stat))
+        self.assertIsNone(run_game.stat_cpu_ticks("4243 (x) S 1 2\n"))
+        self.assertIsNone(run_game.stat_cpu_ticks(""))
+
+    def test_meminfo_pss_kb_both_formats(self):
+        new_fmt = "Applications Memory Usage (in Kilobytes):\n       TOTAL PSS:   123456            TOTAL RSS:   200000\n"
+        old_fmt = "** MEMINFO in pid 1 [x] **\n        TOTAL   123456   100000     5000        0   300000\n"
+        self.assertEqual(123456, run_game.meminfo_pss_kb(new_fmt))
+        self.assertEqual(123456, run_game.meminfo_pss_kb(old_fmt))
+        self.assertIsNone(run_game.meminfo_pss_kb("No process found for: x\n"))
+
+    def test_manifest_records_game_cpu_and_pss(self):
+        rc, out, _ = self.run_tool(seconds=30)
+        self.assertEqual(0, rc)
+        m = json.loads((out / "run-manifest.json").read_text())
+        cpu = m["cpu"]
+        self.assertEqual(4243, cpu["pid"])      # pkg:game 进程
+        self.assertEqual(100, cpu["clk_tck"])
+        self.assertGreater(cpu["end"], cpu["start"])     # 采集窗内 utime 在涨
+        self.assertEqual(123456, m["pss_kb"])
+
+    def test_manifest_cpu_stat_unreadable_is_error_not_guess(self):
+        # stat 读拒 → cpu.error（不猜）；meminfo 无进程 → pss_kb null 并记注
+        rc, out, _ = self.run_tool(seconds=30, state={"no_proc_stat": True, "no_meminfo": True})
+        self.assertEqual(0, rc)
+        m = json.loads((out / "run-manifest.json").read_text())
+        self.assertIn("error", m["cpu"])
+        self.assertNotIn("start", m["cpu"])
+        self.assertIsNone(m["pss_kb"])
+        self.assertIn("PSS", "\n".join(m["notes"]))
+
+    def test_manifest_cpu_getconf_missing_falls_back_to_100(self):
+        rc, out, _ = self.run_tool(seconds=30, state={"no_getconf": True})
+        self.assertEqual(0, rc)
+        m = json.loads((out / "run-manifest.json").read_text())
+        self.assertEqual(100, m["cpu"]["clk_tck"])
+        self.assertIn("CLK_TCK", "\n".join(m["notes"]))
 
     def test_refuses_when_installed_not_debuggable(self):
         """③⑨ 已装但非 debuggable：run-as 备份做不了，私有数据保证不了还原 → 拒跑。"""

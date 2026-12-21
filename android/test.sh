@@ -163,6 +163,8 @@ s2a_gate_step "$PY" "$android_dir/tests/device_lock_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/run_game_test.py"
 # run_game_test 的用例收场后不留临时目录（通过 / 失败 / setUp 中途出错三种收场）。
 s2a_gate_step "$PY" "$android_dir/tests/run_game_tmp_cleanup_test.py"
+# 即时存档开关两臂读数汇总（snap_ab.py，宿主，合成局目录）：Q1-A 四条门槛、最差 5% 窗口手算值、skip、判不了各路，含负对照。
+s2a_gate_step "$PY" "$android_dir/tests/snap_ab_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/direct_game_mode_test.py"
 # 通用模式编译事件：原生文件生成、丢弃负控及读取器完整性校验。
 s2a_gate_step "$PY" "$android_dir/tests/generic_compile_events_test.py"
