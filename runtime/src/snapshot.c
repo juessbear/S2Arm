@@ -1286,7 +1286,15 @@ static int restore_body(const char *dir);
 static int snap_restore_body(const char *dir);
 // 恢复失败（任一步）而存档树已开始写回快照那一刻：先撤销退回再返回——两处调用方（host_main.c 首次起局 / 进程内重建）随即重新开局，
 //   给玩家的「游戏存档没受影响」这时才成立。撤销失败打红并点名备份目录（存档整棵在那里，可从存档管理导入找回）
+#if !defined(__APPLE__)
+// 恢复进行中（含失败撤销退回存档）：bridge.cpp stop_game 看它，等恢复做完再走 1.5 秒期限，不在 save_tree_put 的 O_TRUNC 重写存档时 _exit 截断存档
+static _Atomic int g_snap_restore_busy;
+int s2a_snap_restore_busy(void) { return atomic_load(&g_snap_restore_busy); }
+#endif
 int s2a_snap_restore(const char *dir) {
+#if !defined(__APPLE__)
+    atomic_store(&g_snap_restore_busy, 1);
+#endif
     int rc = snap_restore_body(dir);
     if (rc && g_snap_save_applied) {
         char root[2048]; save_root(root, sizeof root);
@@ -1294,6 +1302,9 @@ int s2a_snap_restore(const char *dir) {
         else LOG("即时存档恢复失败：已撤销退回存档，存档放回退回之前的样子（%s）", g_snap_save_bk[0] ? "按备份" : "退回前本来没有存档，写进去的已删");
     }
     g_snap_save_applied = 0;
+#if !defined(__APPLE__)
+    atomic_store(&g_snap_restore_busy, 0);
+#endif
     return rc;
 }
 static int snap_restore_body(const char *dir) {

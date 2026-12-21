@@ -58,6 +58,7 @@ Java_org_s2arm_android_NativeBridge_configureDebugEnvironment(JNIEnv *env, jclas
 #include "runtime/tracking/mirror.h"
 #include "loader.h"
 extern "C" void s2a_host_shutdown(const char *why);
+extern "C" int s2a_snap_restore_busy(void);   // runtime/src/snapshot.c：即时存档恢复进行中回 1（stop_game 等它做完再走期限）
 extern "C" int64_t s2a_android_services_present_count(void);
 extern "C" uint64_t s2a_android_nvn_present_count(void);   // native/direct_session.c：新回放层 / 旧层的上屏计数
 extern "C" int s2a_android_readonly_configure_bounded(int enabled);
@@ -738,6 +739,16 @@ static void *stop_game(void *context) {
     if (host->stop_normal.load()) {
         int32_t frc = s2a_direct_finish(1);
         __android_log_print(ANDROID_LOG_INFO, "S2Arm", "stop_game: direct finish rc=%d", (int)frc);
+    }
+    // 即时存档恢复在写存档 / 游戏内存时，1.5 秒期限到了的 _exit(124) 会截断存档文件：先等恢复做完，再走下面的期限
+    // ponytail: 8 秒上限 < MainActivity.stopGame 的 10 秒 finishAndRemoveTask 兜底；恢复超过 8 秒的游戏要把 Java 兜底一起放宽（惊奇整次恢复 4.2–4.3 秒）
+    if (s2a_snap_restore_busy()) {
+        __android_log_print(ANDROID_LOG_INFO, "S2Arm", "stop_game: 即时存档恢复在写存档 / 游戏内存，等它做完再收局（最多 8 秒）");
+        auto wait0 = std::chrono::steady_clock::now();
+        while (s2a_snap_restore_busy() && std::chrono::steady_clock::now() - wait0 < std::chrono::milliseconds(8000)) usleep(10000);
+        auto waited = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - wait0).count();
+        if (s2a_snap_restore_busy()) __android_log_print(ANDROID_LOG_INFO, "S2Arm", "stop_game: 等了 %lld ms，恢复还没做完（没等到），照旧走期限", waited);
+        else __android_log_print(ANDROID_LOG_INFO, "S2Arm", "stop_game: 等了 %lld ms，恢复做完", waited);
     }
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
     while (std::chrono::steady_clock::now() < deadline) {

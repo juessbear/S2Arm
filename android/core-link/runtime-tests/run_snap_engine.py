@@ -161,6 +161,18 @@ if r.returncode == 0 and arm_def:
         r = subprocess.run([str(tm), when, want], capture_output=True, text=True, timeout=30, env=clean_env | env)
         record(label, r, r.returncode == 0)
 
+# restore-busy：s2a_snap_restore 期间 s2a_snap_restore_busy() 为 1、返回后（含早退）为 0（stop_game 靠它不在改写存档时硬杀进程）。真编真链 snapshot.c，nro 预装用测试文件里的替身
+rb = out / 'snap-restore-busy'
+r = subprocess.run([a.cc, '-std=gnu11', '-D_GNU_SOURCE', '-D__ANDROID__', '-DS2A_UNIT_TEST', '-pthread', '-w', '-no-pie'] + inc + ['-I', str(lz4),
+                    str(test.with_name('snap_restore_busy_test.c')), str(root / 'runtime/src/snapshot.c'), str(snapsw), '-o', str(rb), '-Wl,--unresolved-symbols=ignore-all'], capture_output=True, text=True)
+busy_def = r.returncode == 0 and any(x[1:] == ['T', 's2a_snap_restore_busy'] for x in nm_rows(rb))   # ignore-all 会放过缺定义，这里单查
+if r.returncode == 0 and not busy_def: r.stderr += 'snapshot.c 没有 s2a_snap_restore_busy 的强定义\n'
+record('restore-busy-build', r, r.returncode == 0 and busy_def)
+if r.returncode == 0 and busy_def:
+    bd = out / 'restore-busy-dir'; bd.mkdir(exist_ok=True)
+    r = subprocess.run([str(rb), str(bd)], capture_output=True, text=True, timeout=30, env=clean_env)
+    record('restore-busy', r, r.returncode == 0 and 'PASS restore-busy' in r.stdout)
+
 # nogfx：图形存档入口（S2A_SNAP_NO_GFX 恰好 "1" 回 0 并打【红】；不设 / 非 "1" 转给回放核，替身 rp_snap_save / rp_snap_restore 回 7）
 ng = out / 'snap-nogfx'
 r = subprocess.run([a.cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror'] + inc + [str(test.with_name('snap_nogfx_test.c')), str(root / 'android/native/nvn/nvn_snap_android.c'), '-o', str(ng), '-lz'], capture_output=True, text=True)
@@ -507,6 +519,9 @@ try:
             '-Wl,--wrap=pthread_create,--wrap=pthread_detach,--unresolved-symbols=ignore-all']
     d0 = {'S2A_SNAP_AT': '1', 'S2A_SNAP_DIR': '/tmp/s2a-snap-timer-test-unused'}
     mut('timer-no-switch', snapc, 'if (!at || !*at || !s2a_snap_saving()) return;', 'if (!at || !*at) return;', tcmd, [(['early', '0'], d0), (['late', '0'], {})])
+    rcmd = [a.cc, '-std=gnu11', '-D_GNU_SOURCE', '-D__ANDROID__', '-DS2A_UNIT_TEST', '-pthread', '-w', '-no-pie'] + inc + ['-I', str(lz4), str(test.with_name('snap_restore_busy_test.c')), '@SRC', str(snapsw), '-o', '@OUT', '-Wl,--unresolved-symbols=ignore-all']
+    (out / 'restore-busy-mut').mkdir(exist_ok=True)
+    mut('restore-no-busy', snapc, 'atomic_store(&g_snap_restore_busy, 1);', '', rcmd, [([str(out / 'restore-busy-mut')], {})])
     mut('timer-no-once', snapc, 'if (atomic_exchange(&g_snap_timer_armed, 1)) return;', '', tcmd, [(['late', '1'], {'S2A_TEST_SNAP_PROP': '1'})])
     gcmd = [a.cc, '-std=gnu11'] + inc + [str(test.with_name('snap_nogfx_test.c')), '@SRC', '-o', '@OUT']
     gcmd = [x for x in gcmd] + ['-lz']
