@@ -510,4 +510,25 @@
     <string name="gpu_readiness_system">System driver</string>
     <string name="gpu_readiness_empty">No device profile yet. Start a game once, then open this again.</string>
     <string name="gpu_driver_known_bad">Note: %1$s is a known problematic build (striped picture or broken menus on some Adreno phones). Imported anyway; pick another driver if the game draws wrong.</string>
+    <!-- 即时存档：游戏内菜单（iOS 有的照搬 vpad.snap.*，%@ → %1$s） -->
+    <string name="snap_save">Save this moment</string>
+    <string name="snap_off_address">This device doesn\'t have enough memory address range to hold both this game and a snapshot, so snapshots are off for this game on this device. This has nothing to do with storage space; the game plays as usual.</string>
+    <string name="snap_off_logcap">This game keeps sending the same requests over and over, so the snapshot record grew too large. Snapshots are off for the rest of this session; the game keeps running normally.</string>
+    <string name="snap_saving">Saving this moment… (the game pauses for a few seconds)</string>
+    <string name="snap_saved_at">Moment saved (%1$s)</string>
+    <string name="snap_not_saved">Couldn’t save this time. Try again in a moment</string>
+    <string name="snap_not_saved_logcap">This session’s record got too long, so saving a moment is off for now (the game keeps running; your saved moment is still there)</string>
+    <string name="snap_busy">Still saving the last one</string>
+    <string name="snap_no_space">Not enough free space on the phone (%1$s left, the last snapshot was about %2$s). Free up some space, then save again</string>
+    <string name="snap_space_low">The phone may not have enough free space (%1$s left)</string>
+    <string name="snap_delete_at">Delete this moment (about %1$s)</string>
+    <string name="snap_delete">Delete this moment</string>
+    <string name="snap_delete_title">Delete the saved moment?</string>
+    <string name="snap_delete_body">This snapshot takes about %1$s. Once deleted you can’t go back to that moment. Your game saves are not affected.</string>
+    <string name="snap_deleted">Deleted. The space is free again</string>
+    <string name="snap_delete_failed">Couldn’t delete it completely. Try again in a moment</string>
+    <string name="snap_toggle_on">Instant save: on</string>
+    <string name="snap_toggle_off">Instant save: off</string>
+    <string name="snap_toggle_next_start">Takes effect the next time the game starts</string>
+    <string name="snap_toggle_failed">Couldn’t change it this time. Try again in a moment</string>
 </resources>

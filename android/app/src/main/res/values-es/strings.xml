@@ -488,4 +488,25 @@
     <string name="gpu_readiness_system">Controlador del sistema</string>
     <string name="gpu_readiness_empty">Aún no hay perfil del dispositivo. Inicia un juego una vez y vuelve a abrir esto.</string>
     <string name="gpu_driver_known_bad">Aviso: %1$s es una versión con problemas conocidos (imagen a rayas o menús rotos en algunos teléfonos Adreno). Se ha importado igualmente; elige otro controlador si el juego se ve mal.</string>
+    <!-- 即时存档：游戏内菜单（iOS 有的照搬 vpad.snap.*，%@ → %1$s） -->
+    <string name="snap_save">Guardar este momento</string>
+    <string name="snap_off_address">Este dispositivo no tiene suficiente rango de direcciones de memoria para este juego y una instantánea a la vez, así que las instantáneas están desactivadas para este juego aquí. No tiene nada que ver con el almacenamiento; el juego funciona como siempre.</string>
+    <string name="snap_off_logcap">Este juego envía las mismas solicitudes una y otra vez y el registro de la instantánea creció demasiado. Las instantáneas quedan desactivadas el resto de esta sesión; el juego sigue normalmente.</string>
+    <string name="snap_saving">Guardando este momento… (el juego se detiene unos segundos)</string>
+    <string name="snap_saved_at">Momento guardado (%1$s)</string>
+    <string name="snap_not_saved">No se pudo guardar esta vez. Inténtalo de nuevo en un momento</string>
+    <string name="snap_not_saved_logcap">El registro de esta sesión es demasiado largo: por ahora no se puede guardar un momento (el juego sigue; el momento ya guardado sigue disponible)</string>
+    <string name="snap_busy">Aún se está guardando el anterior</string>
+    <string name="snap_no_space">No hay espacio libre suficiente en el teléfono (quedan %1$s; la instantánea anterior ocupaba unos %2$s). Libera espacio y vuelve a guardar</string>
+    <string name="snap_space_low">Puede que no quede espacio suficiente en el teléfono (quedan %1$s)</string>
+    <string name="snap_delete_at">Eliminar este momento (unos %1$s)</string>
+    <string name="snap_delete">Eliminar este momento</string>
+    <string name="snap_delete_title">¿Eliminar el momento guardado?</string>
+    <string name="snap_delete_body">Esta instantánea ocupa unos %1$s. Una vez eliminada, no podrás volver a ese momento. Tus partidas guardadas no se ven afectadas.</string>
+    <string name="snap_deleted">Eliminado. El espacio vuelve a estar libre</string>
+    <string name="snap_delete_failed">No se pudo eliminar del todo. Inténtalo de nuevo en un momento</string>
+    <string name="snap_toggle_on">Guardado instantáneo: activado</string>
+    <string name="snap_toggle_off">Guardado instantáneo: desactivado</string>
+    <string name="snap_toggle_next_start">Se aplicará la próxima vez que inicies el juego</string>
+    <string name="snap_toggle_failed">No se pudo cambiar esta vez. Inténtalo de nuevo en un momento</string>
 </resources>

@@ -1426,6 +1426,7 @@ public class MainActivity extends Activity
         publishInput();
     }
     @Override protected void onDestroy() {
+        snapProbe.removeCallbacksAndMessages(null);
         lifecycleProbe.removeCallbacks(lifecycleSample);
         if (frameRate != null) frameRate.setResumed(false);
         if (hostKeyboard != null) hostKeyboard.pause();
@@ -1633,6 +1634,42 @@ public class MainActivity extends Activity
         java.util.List<Runnable> actions = new java.util.ArrayList<>();   // null = 只显示、不可点（预热行）
         String warm = warmLine();   // 第一行、置灰；菜单开着时每秒刷新，编完且首遇为 0 就删掉这一行（见下面 tick）
         if (warm != null) { labels.add(warm); actions.add(null); }
+        if (gameMode && host != 0 && snapDir() != null) {   // 即时存档（Q4-A：只放齿轮菜单）；诊断档 snapMenuState 回 -1，一行都不列
+            File snapPath = snapDir();
+            int snapState;
+            try { snapState = NativeBridge.snapMenuState(snapPath.getPath()); } catch (UnsatisfiedLinkError e) { snapState = -1; }
+            long snapBytes = SnapEntry.bytes(snapPath);
+            long snapFree = getFilesDir().getUsableSpace();
+            for (SnapEntry.Row row : SnapEntry.menu(snapState)) {
+                switch (row.item) {
+                    case SAVE:   // 空间可能不够只写小字，照样能点（玩家操作原则：物理上做不下去才拦）
+                        labels.add(getString(R.string.snap_save)); actions.add(this::snapSave);
+                        if (snapFree < snapBytes) {
+                            labels.add(getString(R.string.snap_space_low, android.text.format.Formatter.formatShortFileSize(this, snapFree)));
+                            actions.add(null);
+                        }
+                        break;
+                    case SAVE_OFF_ADDRESS:   // 置灰，写原因（同 iOS offAddress）
+                        labels.add(getString(R.string.snap_save)); actions.add(null);
+                        labels.add(getString(R.string.snap_off_address)); actions.add(null);
+                        break;
+                    case SAVE_OFF_LOGCAP:
+                        labels.add(getString(R.string.snap_save)); actions.add(null);
+                        labels.add(getString(R.string.snap_off_logcap)); actions.add(null);
+                        break;
+                    case RESTORE:   // 「回到…」由恢复入口那一步加，这里不列
+                        break;
+                    case DELETE:
+                        labels.add(getString(R.string.snap_delete_at, android.text.format.Formatter.formatShortFileSize(this, snapBytes)));
+                        actions.add(row.enabled ? this::snapDeleteAsk : null);
+                        break;
+                }
+            }
+            if (snapState >= 0) {   // 开关：全部游戏共用一个文件（Q5-A），下次启动生效
+                labels.add(getString(SnapEntry.enabled(getFilesDir()) ? R.string.snap_toggle_on : R.string.snap_toggle_off));
+                actions.add(this::snapToggle);
+            }
+        }
         labels.add(getString(R.string.touch_menu_edit_positions)); actions.add(this::beginTouchEdit);
         TouchBehavior.PageState touchPages = touchPad.pages();
         if (touchPages != null) {   // the game's preset declares pages: auto / each page, one tap each
@@ -1727,6 +1764,114 @@ public class MainActivity extends Activity
                 labels.set(0, now); adapter.notifyDataSetChanged(); tick.postDelayed(this, 1000);
             }
         }, 1000);
+    }
+
+    // ---- 即时存档：游戏内菜单（存下 / 删除 / 开关）与存档进度提示条 ----
+    private File snapDir;   // SnapEntry.dir(statePath)，第一次用时算一次
+    private TextView snapBanner;   // root 上方居中的「正在存下这一刻…」（Q6-A），第一次存时才建
+    private final android.os.Handler snapProbe = new android.os.Handler(android.os.Looper.getMainLooper());
+
+    private File snapDir() {
+        if (snapDir == null) {
+            String titleId = getIntent() != null ? getIntent().getStringExtra(GameActivity.TITLE_EXTRA) : null;
+            if (titleId != null) snapDir = SnapEntry.dir(GameSession.statePath(getFilesDir(), titleId));
+        }
+        return snapDir;
+    }
+
+    private void snapToast(int res, Object... args) {
+        android.widget.Toast.makeText(this, getString(res, args), android.widget.Toast.LENGTH_LONG).show();
+    }
+
+    private void snapSave() {
+        File dir = snapDir();
+        if (dir == null || host == 0) return;
+        long before = NativeBridge.snapResult();   // 先记结果计数，再发请求：存完 snapResult 变了才算这一次的
+        long prevBytes = SnapEntry.bytes(dir);   // 上一份快照的大小，存失败时拿来对剩余空间
+        int rc = NativeBridge.snapRequestSave(dir.getPath());
+        if (rc == -2) { snapToast(R.string.snap_busy); return; }
+        if (rc == -3) { snapToast(R.string.snap_not_saved_logcap); return; }
+        if (rc != 0) { snapToast(R.string.snap_not_saved); return; }
+        showSnapBanner(true);
+        snapWatch(before, prevBytes, android.os.SystemClock.elapsedRealtime() + 120000);
+    }
+
+    /** 每 250 ms 看一次 snapResult；变了就收起提示条、按最低位报结果；超过 120 秒还没变就收起并记一行日志。 */
+    private void snapWatch(long before, long prevBytes, long deadline) {
+        snapProbe.postDelayed(() -> {
+            if (host == 0 || isFinishing()) { showSnapBanner(false); return; }
+            long now = NativeBridge.snapResult();
+            if (now != before) {
+                showSnapBanner(false);
+                if ((now & 1) != 0) {
+                    snapToast(R.string.snap_saved_at, java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(new java.util.Date()));
+                    return;
+                }
+                long free = getFilesDir().getUsableSpace();
+                if (free < prevBytes) snapToast(R.string.snap_no_space, android.text.format.Formatter.formatShortFileSize(this, free),
+                    android.text.format.Formatter.formatShortFileSize(this, prevBytes));
+                else snapToast(R.string.snap_not_saved);
+                return;
+            }
+            if (android.os.SystemClock.elapsedRealtime() >= deadline) {
+                showSnapBanner(false);
+                Log.w("S2Arm", "Instant save: no result within 120 s, banner removed");
+                return;
+            }
+            snapWatch(before, prevBytes, deadline);
+        }, 250);
+    }
+
+    private void showSnapBanner(boolean show) {
+        if (snapBanner == null) {
+            if (!show) return;
+            snapBanner = new TextView(this);
+            snapBanner.setTextColor(0xFFFFFFFF); snapBanner.setTextSize(14);
+            snapBanner.setBackgroundColor(0xCC000000);
+            int pad = Math.round(8 * getResources().getDisplayMetrics().density);
+            snapBanner.setPadding(pad * 2, pad, pad * 2, pad);
+            snapBanner.setText(R.string.snap_saving);
+            root.addView(snapBanner, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL));
+        }
+        if (show) {
+            int gap = Math.round(8 * getResources().getDisplayMetrics().density);
+            int warm = warmNotice != null && warmNotice.getVisibility() == android.view.View.VISIBLE ? warmNotice.getHeight() + gap : 0;   // 预热提示开着时排在它下面
+            ((FrameLayout.LayoutParams) snapBanner.getLayoutParams()).topMargin = windowInsets[1] + gap + warm;
+            snapBanner.requestLayout();
+        }
+        snapBanner.setVisibility(show ? android.view.View.VISIBLE : android.view.View.GONE);
+    }
+
+    private void snapDeleteAsk() {
+        File dir = snapDir();
+        if (dir == null || host == 0) return;
+        String size = android.text.format.Formatter.formatShortFileSize(this, SnapEntry.bytes(dir));
+        new android.app.AlertDialog.Builder(this)
+            .setTitle(R.string.snap_delete_title)
+            .setMessage(getString(R.string.snap_delete_body, size))
+            .setPositiveButton(R.string.snap_delete, (d, w) -> snapDelete())
+            .setNegativeButton(android.R.string.cancel, null)
+            .show();
+    }
+
+    private void snapDelete() {
+        File dir = snapDir();
+        if (dir == null) return;
+        int rc = NativeBridge.snapDelete(dir.getPath());
+        snapToast(rc == 0 ? R.string.snap_deleted : rc == -2 ? R.string.snap_busy : R.string.snap_delete_failed);
+    }
+
+    private void snapToggle() {
+        boolean on = SnapEntry.enabled(getFilesDir());
+        try {
+            SnapEntry.setEnabled(getFilesDir(), !on);
+            snapToast(R.string.snap_toggle_next_start);
+        } catch (java.io.IOException e) {
+            Log.w("S2Arm", "Instant save switch not written: " + e);
+            snapToast(R.string.snap_toggle_failed);
+        }
     }
 
     // 四键布局（同 Mac 四键布局选单）：这一组手柄的「自动」、另一种常见布局（其余手柄 Switch 布局；任天堂手柄 Xbox 布局）、自定义…

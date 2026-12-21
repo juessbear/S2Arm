@@ -488,4 +488,25 @@
     <string name="gpu_readiness_system">システムのドライバー</string>
     <string name="gpu_readiness_empty">デバイスプロファイルがまだありません。一度ゲームを起動してから、もう一度開いてください。</string>
     <string name="gpu_driver_known_bad">注意：%1$s は問題が知られているビルドです（一部の Adreno 端末で縞模様の画面やメニューの崩れ）。そのまま読み込みました。表示がおかしい場合は別のドライバーを選んでください。</string>
+    <!-- 即时存档：游戏内菜单（iOS 有的照搬 vpad.snap.*，%@ → %1$s） -->
+    <string name="snap_save">この瞬間を保存</string>
+    <string name="snap_off_address">このデバイスのメモリアドレス範囲では、このゲームとスナップショットを同時に置けないため、このデバイスではこのゲームのスナップショットを保存できません。ストレージ容量とは関係なく、ゲームは普通に遊べます。</string>
+    <string name="snap_off_logcap">このゲームは同じリクエストを繰り返し送るため、スナップショットの記録が大きくなりすぎました。このセッションの残りはスナップショットをオフにします。ゲームはそのまま続けられます。</string>
+    <string name="snap_saving">この瞬間を保存中…（ゲームは数秒止まります）</string>
+    <string name="snap_saved_at">この瞬間を保存しました（%1$s）</string>
+    <string name="snap_not_saved">今回は保存できませんでした。少ししてからもう一度</string>
+    <string name="snap_not_saved_logcap">このセッションの記録が長くなりすぎたため、今は瞬間を保存できません（ゲームはそのまま続けられ、保存済みの瞬間には戻れます）</string>
+    <string name="snap_busy">前回の保存がまだ終わっていません</string>
+    <string name="snap_no_space">本体の空き容量が足りません（残り %1$s、前回のスナップショットは約 %2$s）。空き容量を確保してからもう一度保存してください</string>
+    <string name="snap_space_low">本体の空き容量が足りない可能性があります（残り %1$s）</string>
+    <string name="snap_delete_at">この瞬間を削除（約 %1$s）</string>
+    <string name="snap_delete">この瞬間を削除</string>
+    <string name="snap_delete_title">保存した瞬間を削除しますか？</string>
+    <string name="snap_delete_body">このスナップショットは約 %1$s を使っています。削除するとその瞬間には戻れません。ゲームのセーブデータには影響しません。</string>
+    <string name="snap_deleted">削除しました。空き容量が増えました</string>
+    <string name="snap_delete_failed">削除しきれませんでした。少し待ってからもう一度お試しください</string>
+    <string name="snap_toggle_on">即時セーブ：オン</string>
+    <string name="snap_toggle_off">即時セーブ：オフ</string>
+    <string name="snap_toggle_next_start">次にゲームを起動したときに反映されます</string>
+    <string name="snap_toggle_failed">今回は変更できませんでした。少ししてからもう一度お試しください</string>
 </resources>

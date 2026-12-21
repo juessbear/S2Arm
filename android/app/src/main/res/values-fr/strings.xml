@@ -488,4 +488,25 @@
     <string name="gpu_readiness_system">Pilote du système</string>
     <string name="gpu_readiness_empty">Pas encore de profil d\'appareil. Lancez un jeu une fois, puis rouvrez cette page.</string>
     <string name="gpu_driver_known_bad">Remarque : %1$s est une version connue pour poser problème (image rayée ou menus cassés sur certains téléphones Adreno). Importé quand même ; choisissez un autre pilote si le jeu s\'affiche mal.</string>
+    <!-- 即时存档：游戏内菜单（iOS 有的照搬 vpad.snap.*，%@ → %1$s） -->
+    <string name="snap_save">Sauvegarder cet instant</string>
+    <string name="snap_off_address">Cet appareil n\'a pas assez de plage d\'adresses mémoire pour contenir à la fois ce jeu et un instantané : les instantanés sont désactivés pour ce jeu ici. Cela n\'a rien à voir avec le stockage ; le jeu fonctionne normalement.</string>
+    <string name="snap_off_logcap">Ce jeu envoie sans cesse les mêmes requêtes et le journal d\'instantané est devenu trop gros. Les instantanés sont désactivés pour le reste de cette session ; le jeu continue normalement.</string>
+    <string name="snap_saving">Sauvegarde de cet instant… (le jeu s’arrête quelques secondes)</string>
+    <string name="snap_saved_at">Instant sauvegardé (%1$s)</string>
+    <string name="snap_not_saved">Sauvegarde impossible cette fois. Réessayez dans un instant</string>
+    <string name="snap_not_saved_logcap">Le journal de cette session est devenu trop long : impossible de sauvegarder un instant pour l’instant (le jeu continue ; l’instant déjà sauvegardé reste disponible)</string>
+    <string name="snap_busy">La sauvegarde précédente est en cours</string>
+    <string name="snap_no_space">Espace libre insuffisant sur le téléphone (%1$s restants, le dernier instantané faisait environ %2$s). Libérez de l’espace, puis sauvegardez à nouveau</string>
+    <string name="snap_space_low">L’espace libre du téléphone risque d’être insuffisant (%1$s restants)</string>
+    <string name="snap_delete_at">Supprimer cet instant (environ %1$s)</string>
+    <string name="snap_delete">Supprimer cet instant</string>
+    <string name="snap_delete_title">Supprimer l’instant enregistré ?</string>
+    <string name="snap_delete_body">Cet instantané occupe environ %1$s. Une fois supprimé, vous ne pourrez plus revenir à cet instant. Vos sauvegardes de jeu ne sont pas touchées.</string>
+    <string name="snap_deleted">Supprimé. L’espace est libéré</string>
+    <string name="snap_delete_failed">Suppression incomplète. Réessayez dans un instant</string>
+    <string name="snap_toggle_on">Sauvegarde instantanée : activée</string>
+    <string name="snap_toggle_off">Sauvegarde instantanée : désactivée</string>
+    <string name="snap_toggle_next_start">Pris en compte au prochain lancement du jeu</string>
+    <string name="snap_toggle_failed">Modification impossible cette fois. Réessayez dans un instant</string>
 </resources>

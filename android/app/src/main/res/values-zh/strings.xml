@@ -507,4 +507,25 @@
     <string name="gpu_readiness_system">系统驱动</string>
     <string name="gpu_readiness_empty">还没有设备档案：先启动一局游戏，再看这里。</string>
     <string name="gpu_driver_known_bad">注意：%1$s 是已知有问题的版本（部分 Adreno 机型会花屏、菜单破损）。仍然导入了；游戏画错就换一个驱动。</string>
+    <!-- 即时存档：游戏内菜单（iOS 有的照搬 vpad.snap.*，%@ → %1$s） -->
+    <string name="snap_save">存下这一刻</string>
+    <string name="snap_off_address">这台设备的内存地址不够同时放下这款游戏和快照，所以在这台设备上不能存快照。这和存储空间无关，游戏照常玩。</string>
+    <string name="snap_off_logcap">这款游戏一直在重复发同样的请求，即时存档的记录涨得太大，这一局剩下的时间先关掉即时存档，游戏照常玩。</string>
+    <string name="snap_saving">正在存下这一刻…（游戏会停几秒）</string>
+    <string name="snap_saved_at">已存下这一刻（%1$s）</string>
+    <string name="snap_not_saved">这次没存成，稍后再试一次</string>
+    <string name="snap_not_saved_logcap">这一局记录太长，暂时不能即时存档（游戏照常玩，已存下的那一刻还能回）</string>
+    <string name="snap_busy">还在存上一次，稍等</string>
+    <string name="snap_no_space">手机剩余空间不够（剩 %1$s，上一份快照约 %2$s），清出空间后再存</string>
+    <string name="snap_space_low">手机剩余空间可能不够（剩 %1$s）</string>
+    <string name="snap_delete_at">删除这一刻（约 %1$s）</string>
+    <string name="snap_delete">删除这一刻</string>
+    <string name="snap_delete_title">删除存下的这一刻？</string>
+    <string name="snap_delete_body">这份快照约占 %1$s。删掉后就回不到那一刻了，游戏存档不受影响。</string>
+    <string name="snap_deleted">已删除，空间已腾出</string>
+    <string name="snap_delete_failed">这次没删干净，稍后再试一次</string>
+    <string name="snap_toggle_on">即时存档：开</string>
+    <string name="snap_toggle_off">即时存档：关</string>
+    <string name="snap_toggle_next_start">下次启动游戏时生效</string>
+    <string name="snap_toggle_failed">这次没改成，稍后再试一次</string>
 </resources>
