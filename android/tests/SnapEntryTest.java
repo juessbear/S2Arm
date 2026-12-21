@@ -83,6 +83,8 @@ public final class SnapEntryTest {
         check(SnapEntry.parseRequest("v1\tn0nce\tT\t2\n", "n0nce", "T") == null, "bad flag");
         check(SnapEntry.parseRequest(null, "n0nce", "T") == null, "null text");
         check(SnapEntry.parseRequest(t, null, "010015100B514000") == null, "null nonce");
+        check(SnapEntry.parseRequest("v1\t\t010015100B514000\t1\n", "", "010015100B514000") == null, "empty nonce");   // 空随机串两边都空也不认
+        check(SnapEntry.parseRequest("v1\tn0nce\t\t1\n", "n0nce", "") == null, "empty title");
 
         // 恢复结果
         check(SnapEntry.parseResult(R_OK) == SnapEntry.Outcome.OK, "OK");

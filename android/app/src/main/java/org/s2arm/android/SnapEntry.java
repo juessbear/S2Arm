@@ -63,7 +63,7 @@ final class SnapEntry {
     }
 
     static String requestText(String nonce, String titleId, boolean rollback) { return "v1\t" + nonce + "\t" + titleId + "\t" + (rollback ? "1" : "0") + "\n"; }
-    static Request parseRequest(String text, String nonce, String titleId) { if (text == null || nonce == null || titleId == null) return null;
+    static Request parseRequest(String text, String nonce, String titleId) { if (text == null || nonce == null || titleId == null || nonce.isEmpty() || titleId.isEmpty()) return null;
         String[] c = text.split("\t", -1);
         if (c.length != 4 || !c[0].equals("v1") || !c[1].equals(nonce) || !c[2].equals(titleId)) return null;
         String f = c[3].trim();

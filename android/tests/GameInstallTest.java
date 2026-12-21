@@ -1055,6 +1055,40 @@ public final class GameInstallTest {
         check(freedAll == withSaves, "uninstall with saves: freed " + freedAll + " = " + withSaves);
     }
 
+    /**
+     * 删游戏保留存档时即时存档快照一起删（GameLibrary.alsoDelete 的保留存档分支）。GameLibrary 依赖 android.*，主机测不到，
+     * 这里照它的写法手搭同一组 File[]：<state>/mods、cheats、snapshot、snapshot.new、snapshot.old（名字按 SnapEntry.DIR = "snapshot" 手写）。
+     *   快照三处 100 + 10 + 5 字节都删、计进腾出；<state>/snap_save_backup（退回前的存档备份，30 字节）留着、计进保留，不计进腾出。
+     */
+    private static void uninstallDropsSnapshot() throws Exception {
+        File priv = Files.createTempDirectory("s2a-uninstall-snap").toFile();
+        File games = new File(priv, "games");
+        String id = "0100000000ABCDEF";
+        GameInstall.install(games, GameInstall.directory(pack("snap\n")), null);
+        File game = new File(games, id);
+        long pkg = 0;
+        try (java.util.stream.Stream<Path> walk = Files.walk(game.toPath())) {
+            for (Path f : (Iterable<Path>) walk::iterator) if (Files.isRegularFile(f, java.nio.file.LinkOption.NOFOLLOW_LINKS)) pkg += Files.size(f);
+        }
+        File saveRoot = new File(priv, "user/0/saves/" + id), state = new File(saveRoot, "ryujinx-android");
+        File snap = new File(state, "snapshot"), snapNew = new File(state, "snapshot.new"), snapOld = new File(state, "snapshot.old");
+        File backup = new File(state, "snap_save_backup/20261221-120000/0000000000000001/0/progress.bin");
+        File save = new File(state, "bis/user/save/0000000000000001/0/progress.bin");
+        for (File f : new File[] {new File(snap, "mem.bin"), new File(snapNew, "mem.bin"), new File(snapOld, "manifest.tsv"), backup, save}) f.getParentFile().mkdirs();
+        Files.write(new File(snap, "mem.bin").toPath(), new byte[100]);
+        Files.write(new File(snapNew, "mem.bin").toPath(), new byte[10]);
+        Files.write(new File(snapOld, "manifest.tsv").toPath(), new byte[5]);
+        Files.write(backup.toPath(), new byte[30]);
+        Files.write(save.toPath(), new byte[7]);
+        File[] alsoDelete = {new File(state, "mods"), new File(state, "cheats"), snap, snapNew, snapOld};
+        check(GameInstall.footprint(games, null, null, alsoDelete, id) == pkg + 115, "uninstall snapshot: footprint = package + 100 + 10 + 5");
+        check(GameInstall.keptBytes(saveRoot, alsoDelete) == 7 + 30, "uninstall snapshot: kept = save 7 + snap_save_backup 30");
+        long freed = GameInstall.uninstall(games, null, null, alsoDelete, id);
+        check(freed == pkg + 115, "uninstall snapshot: freed " + freed + " = package + 115 (snap_save_backup not counted)");
+        check(!snap.exists() && !snapNew.exists() && !snapOld.exists(), "uninstall snapshot: snapshot, snapshot.new, snapshot.old removed");
+        check(backup.isFile() && backup.length() == 30 && save.isFile(), "uninstall snapshot: snap_save_backup and the save kept");
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length == 4 && "--install-warm-seeds".equals(args[0])) {
             installWarmSeeds(Path.of(args[1]), Path.of(args[2]), Path.of(args[3]));
@@ -1123,6 +1157,7 @@ public final class GameInstallTest {
         lockedImports();
         importInboxes();
         uninstallKeepsSaves();
+        uninstallDropsSnapshot();
         File games = Files.createTempDirectory("s2a-games").toFile();
         File gameRoot = new File(games, "0100000000ABCDEF");
         File v1 = pack("one\n"), v2 = pack("two\n"), v3 = pack("three\n");
