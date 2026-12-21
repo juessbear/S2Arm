@@ -24,6 +24,8 @@ Q1_LONG_PCT_ADD_MAX = 0.5  # ② 长帧占比开臂中位 ≤ 关臂中位 + 0.5
 Q1_LONG_TIME_MUL_MAX = 1.1  # ② 改用时：长帧超出总时长开臂中位 ≤ 关臂中位 × 1.1
 Q1_WORST5_MIN_RATIO = 0.95  # ③ 最差 5% 窗口帧率开臂中位 ≥ 关臂中位 × 0.95
 Q1_CPU_UP_MAX = 0.05      # ④ 每帧 CPU 时间中位增幅 ≤ 5%
+MIN_COVER = 0.95          # frames.tsv 只收窗内最大的一块帧日志；覆盖率（run_game 记的 frame_log.cover.ratio）<0.95 的局，
+#                           每帧 CPU（整窗 CPU ÷ 表内帧数）和 1 秒窗帧数（没帧的段读成 0 帧窗）都被带偏，判不了
 SKIP_DEFAULT = 60         # run_game 的采集窗从「Game startup accepted」就开始，含加载：丢掉前 60 秒
 # 最差 5% 窗口（Q1 定义）：采集窗按出图时间切成连续 1 秒的窗，丢掉最后不满 1 秒的那个，
 # 取各窗帧数的第 5 百分位（最近秩）。
@@ -74,7 +76,12 @@ def load_run(run_dir):
     battery = _read(os.path.join(run_dir, "battery.txt")) or ""
     temp = re.search(r"temperature:\s*(-?\d+)", battery)
     win = manifest.get("frame_window_us")
+    cover = (manifest.get("frame_log") or {}).get("cover")
     return {
+        "cover_ratio": cover.get("ratio") if isinstance(cover, dict) else None,
+        "w1_ns": win[1] * 1000 if win else (ts[-1] if ts else 0),
+        "has_thermal": os.path.exists(os.path.join(run_dir, "thermal.txt")),
+        "has_battery": "powered:" in battery,
         "dir": run_dir, "ts": ts, "cpu": manifest.get("cpu"), "pss_kb": manifest.get("pss_kb"),
         "w0_ns": win[0] * 1000 if win else (ts[0] if ts else 0),
         "thermal": int(thermal.group(1)) if thermal else None,
@@ -89,10 +96,13 @@ def analyze(run, target, skip_s):
     if len(kept) < 3:
         raise CannotJudge(f"{run['dir']}：丢掉前 {skip_s} 秒后只剩 {len(kept)} 帧")
     iv = [(b - a) / 1e6 for a, b in zip(kept, kept[1:])]     # 毫秒
+    if sum(iv) <= 0:
+        raise CannotJudge(f"{run['dir']}：丢掉前 {skip_s} 秒后帧时间戳没有前进")
     tgt_ms = 1000.0 / target
     long_n = sum(1 for x in iv if x > LONG_FRAME_FACTOR * tgt_ms)
     t0 = cut     # 1 秒窗从丢弃线起切（kept 全部 ≥ cut）
-    n_win = int((kept[-1] - t0) // 1_000_000_000)             # 不满 1 秒的最后一窗丢掉
+    # 完整 1 秒窗数算到采集窗末尾（不是最后一帧）：窗尾的停顿读成 0 帧窗；不满 1 秒的最后一窗丢掉
+    n_win = int((max(run["w1_ns"], kept[-1]) - t0) // 1_000_000_000)
     if n_win < 1:
         raise CannotJudge(f"{run['dir']}：丢掉前 {skip_s} 秒后不足 1 秒，没有完整的 1 秒窗")
     counts = [0] * n_win
@@ -150,6 +160,17 @@ def judge(off_dirs, on_dirs, target=None, skip_s=SKIP_DEFAULT):
         if len({r["charging"] for r in allruns}) > 1:
             raise CannotJudge("两臂（或同臂各局）充电状态不同：" + "；".join(
                 f"{r['dir']}={'充电' if r['charging'] else '放电'}" for r in allruns))
+        for r in allruns:
+            if r["cover_ratio"] is None:
+                raise CannotJudge(f"{r['dir']}：run-manifest.json 没有 frame_log.cover.ratio（帧表覆盖率未知）")
+            if r["cover_ratio"] < MIN_COVER:
+                raise CannotJudge(f"{r['dir']}：帧表只覆盖采集窗的 {r['cover_ratio']:.0%}（< {MIN_COVER:.0%}），"
+                                  "每帧 CPU 和最差 5% 窗口都被带偏")
+        for r in allruns:
+            if not r["has_thermal"] or r["thermal"] is None:
+                raise CannotJudge(f"{r['dir']}：thermal.txt 缺失或没有 Thermal Status 行，热状态未知")
+            if not r["has_battery"]:
+                raise CannotJudge(f"{r['dir']}：battery.txt 缺失或没有 powered 行，充电状态未知")
         targets = {target} if target else {_target_of(r["dir"]) for r in allruns}
         if len(targets) > 1:
             raise CannotJudge(f"各局目标帧率不一致：{sorted(targets)}（可用 --target 指定）")

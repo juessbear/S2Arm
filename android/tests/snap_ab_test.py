@@ -33,8 +33,10 @@ def per_second(counts, start_ns=0):
 
 
 def write_run(root, name, ts, cpu_ms_per_frame=4.0, clk=100, thermal=0, ac=False, pss_kb=300_000,
-              temp=350, host_fps=None, cpu_error=None, with_cpu=True):
-    """ts = 帧出图时间（ns，相对采集窗起点）；采集窗从 W0_US 起。"""
+              temp=350, host_fps=None, cpu_error=None, with_cpu=True, tail_s=0, cover=None,
+              thermal_file=True, battery_file=True):
+    """ts = 帧出图时间（ns，相对采集窗起点）；采集窗从 W0_US 起，窗末 = 最后一帧 + tail_s 秒（窗尾停顿）。
+    cover = 帧表覆盖率（缺省按 run_game.write_frames 的算法：首尾帧跨度 ÷ 窗长）；"absent" = 不写这个字段。"""
     d = Path(root) / name
     d.mkdir(parents=True)
     base = W0_US * 1000
@@ -44,16 +46,22 @@ def write_run(root, name, ts, cpu_ms_per_frame=4.0, clk=100, thermal=0, ac=False
         gap = (ts[j] - ts[j - 1]) // 1000 if j else 0
         rows.append(f"{j}\t{t}\t{gap}\t{gap}\t\t\n")
     (d / "frames.tsv").write_text("".join(rows))
-    man = {"frame_window_us": [W0_US, W0_US + ts[-1] // 1000 + 1], "pss_kb": pss_kb}
+    w1_rel_us = ts[-1] // 1000 + 1 + tail_s * 1_000_000
+    man = {"frame_window_us": [W0_US, W0_US + w1_rel_us], "pss_kb": pss_kb}
+    if cover != "absent":
+        ratio = cover if cover is not None else round((ts[-1] - ts[0]) / 1000 / w1_rel_us, 4)
+        man["frame_log"] = {"cover": {"ratio": ratio}}
     if cpu_error:
         man["cpu"] = {"error": cpu_error}
     elif with_cpu:
         ticks = round(cpu_ms_per_frame * len(ts) * clk / 1000)
         man["cpu"] = {"pid": 4243, "start": 1000, "end": 1000 + ticks, "clk_tck": clk}
     (d / "run-manifest.json").write_text(json.dumps(man))
-    (d / "thermal.txt").write_text(f"IsStatusOverride: false\nThermal Status: {thermal}\n")
-    (d / "battery.txt").write_text(f"Current Battery Service state:\n  AC powered: {str(ac).lower()}\n"
-                                   f"  USB powered: false\n  temperature: {temp}\n")
+    if thermal_file:
+        (d / "thermal.txt").write_text(f"IsStatusOverride: false\nThermal Status: {thermal}\n")
+    if battery_file:
+        (d / "battery.txt").write_text(f"Current Battery Service state:\n  AC powered: {str(ac).lower()}\n"
+                                       f"  USB powered: false\n  temperature: {temp}\n")
     if host_fps is not None:
         (d / "host_logs").mkdir()
         (d / "host_logs" / "host-1-1-ab.log").write_text(
@@ -222,6 +230,55 @@ class SnapAbTest(unittest.TestCase):
         r = self.judge(off, on)
         self.assertEqual("判不了", r["verdict"])
         self.assertIn("CPU", r["why"])
+
+    def test_partial_frame_coverage_cannot_judge(self):
+        # frames.tsv 只收到窗内一块帧日志：覆盖率 50% → 判不了，why 带比例
+        off = self.arm("off", lambda i: (steady(90), {}))
+        on = self.arm("on", lambda i: (steady(90), {"cover": 0.5 if i == 2 else None}))
+        r = self.judge(off, on)
+        self.assertEqual("判不了", r["verdict"])
+        self.assertIn("覆盖", r["why"])
+        self.assertIn("50%", r["why"])
+        # 刚好 0.95 放行
+        on_ok = self.arm("onok", lambda i: (steady(90), {"cover": 0.95}))
+        self.assertEqual("可缺省开", self.judge(off, on_ok)["verdict"])
+
+    def test_missing_cover_cannot_judge(self):
+        off = self.arm("off", lambda i: (steady(90), {}))
+        on = self.arm("on", lambda i: (steady(90), {"cover": "absent"}))
+        r = self.judge(off, on)
+        self.assertEqual("判不了", r["verdict"])
+        self.assertIn("覆盖率未知", r["why"])
+
+    def test_tail_stall_counts_as_empty_windows(self):
+        # 采集窗 100 秒，帧在第 97 秒就停了（停顿 3 秒 < 5%，覆盖率 0.97 放行）：
+        # 丢前 60 秒后 40 个窗，末 3 个是 0 帧窗 → 3/40 > 5%，最近秩 ceil(0.05×40)=2 → 最差 5% 窗口 = 0
+        run = write_run(self.tmp, "tail", steady(97), tail_s=3)
+        m = snap_ab.analyze(snap_ab.load_run(run), 60, 60)
+        self.assertEqual(0.0, m["worst5_fps"])
+        # 窗末没停顿的同一份帧：不受影响
+        run = write_run(self.tmp, "notail", steady(97))
+        self.assertEqual(60.0, snap_ab.analyze(snap_ab.load_run(run), 60, 60)["worst5_fps"])
+        # 判决层：开臂有窗尾停顿 → ③ 不过
+        off = self.arm("off", lambda i: (steady(100), {}))
+        on = self.arm("on", lambda i: (steady(97), {"tail_s": 3}))
+        r = self.judge(off, on)
+        self.assertEqual("缺省关", r["verdict"])
+        self.assertIn("③", r["why"])
+
+    def test_missing_thermal_or_battery_cannot_judge(self):
+        on = self.arm("on", lambda i: (steady(90), {}))
+        off = self.arm("off", lambda i: (steady(90), {"thermal_file": False}))
+        r = self.judge(off, on)
+        self.assertEqual(("判不了", True), (r["verdict"], "thermal.txt" in r["why"]))
+        off = self.arm("offb", lambda i: (steady(90), {"battery_file": False}))
+        r = self.judge(off, on)
+        self.assertEqual(("判不了", True), (r["verdict"], "battery.txt" in r["why"]))
+
+    def test_zero_span_frames_cannot_judge(self):
+        run = write_run(self.tmp, "flat", [0, 0, 0, 0])
+        with self.assertRaises(snap_ab.CannotJudge):
+            snap_ab.analyze(snap_ab.load_run(run), 60, 0)
 
     # ---- 低帧率改比长帧超出总时长 ----
     def test_low_fps_switches_to_long_frame_time(self):

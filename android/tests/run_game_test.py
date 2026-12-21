@@ -1070,6 +1070,7 @@ class RunGameTest(unittest.TestCase):
         self.assertEqual(100, cpu["clk_tck"])
         self.assertGreater(cpu["end"], cpu["start"])     # 采集窗内 utime 在涨
         self.assertEqual(123456, m["pss_kb"])
+        self.assertIn("ratio", m["frame_log"]["cover"])    # snap_ab 靠它判帧表覆盖率
 
     def test_manifest_cpu_stat_unreadable_is_error_not_guess(self):
         # stat 读拒 → cpu.error（不猜）；meminfo 无进程 → pss_kb null 并记注
