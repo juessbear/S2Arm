@@ -3412,16 +3412,20 @@ static void t_snap_grab(void) {
     res_fresh(); nvn_unimpl_reset(); g_buf_cpu_auto = 1; g_auto_done = 1; g_tb_fill = 1; g_tb_xor = 0; g_caps_readback[2] = NVN_FORMAT_BGRA8;
     nvn_be_pool_add(g_tmem, sizeof g_tmem);
     struct snap_grab_arg a = {.wait_ns = 1000000000ull};
-    // snap-grab：4×2 BGRA8 出图贴图，替身读回给 gpu_byte(0, 0, 0, 0, 行, 字节)。期望第 (y, x) 像素 RGB = (gpu_byte(y, 4x+2), gpu_byte(y, 4x+1), gpu_byte(y, 4x))：R、B 对调，手算不经被测实现
-    {   tex_t t = mk_tex(9721, 0, NVN_FORMAT_BGRA8, 4, 2, 1, 0); rt_gpu_tex(&t);
+    // snap-grab：4×2 BGRA8 出图贴图，替身读回给 gpu_byte(0, 0, 0, 0, 行, 字节)。期望第 (y, x) 像素 RGB = (gpu_byte(sy, 4x+2), gpu_byte(sy, 4x+1), gpu_byte(sy, 4x))：R、B 对调，手算不经被测实现
+    //   sy：上屏窗口原点左上（ll=0）时 sy = y；左下（ll=1，NVN 缺省，PICO PARK 这样用）时上屏翻转，截图同样翻：sy = 1 - y（026f024f8 真机 U10：PICO 的 a_last.png 上下颠倒）
+    for (int ll = 0; ll < 2; ll++) {
+        nvn_be_set_present_lower_left(ll);
+        tex_t t = mk_tex(9721, 0, NVN_FORMAT_BGRA8, 4, 2, 1, 0); rt_gpu_tex(&t);
         const int nt0 = g_ntb, red0 = g_red_lines;
         const int rc = snap_grab_run(&t, &a); int same = rc == 0 && a.w == 4 && a.h == 2 && a.rgb != NULL;
         for (uint32_t y = 0; same && y < 2; y++) for (uint32_t x = 0; same && x < 4; x++) {
-            const uint8_t *p = a.rgb + (y * 4 + x) * 3;
-            same = p[0] == gpu_byte(0, 0, 0, 0, y, 4 * x + 2) && p[1] == gpu_byte(0, 0, 0, 0, y, 4 * x + 1) && p[2] == gpu_byte(0, 0, 0, 0, y, 4 * x); }
-        printf("snap-grab：rc=%d %ux%u 首像素 %02x %02x %02x（期望 %02x %02x %02x）读回 %d 次 红行 +%d\n", rc, a.w, a.h, a.rgb ? a.rgb[0] : 0, a.rgb ? a.rgb[1] : 0, a.rgb ? a.rgb[2] : 0,
-               gpu_byte(0, 0, 0, 0, 0, 2), gpu_byte(0, 0, 0, 0, 0, 1), gpu_byte(0, 0, 0, 0, 0, 0), g_ntb - nt0, g_red_lines - red0);
+            const uint8_t *p = a.rgb + (y * 4 + x) * 3; const uint32_t sy = ll ? 1 - y : y;
+            same = p[0] == gpu_byte(0, 0, 0, 0, sy, 4 * x + 2) && p[1] == gpu_byte(0, 0, 0, 0, sy, 4 * x + 1) && p[2] == gpu_byte(0, 0, 0, 0, sy, 4 * x); }
+        printf("snap-grab（原点%s）：rc=%d %ux%u 首像素 %02x %02x %02x（期望 %02x %02x %02x）读回 %d 次 红行 +%d\n", ll ? "左下" : "左上", rc, a.w, a.h, a.rgb ? a.rgb[0] : 0, a.rgb ? a.rgb[1] : 0, a.rgb ? a.rgb[2] : 0,
+               gpu_byte(0, 0, 0, 0, ll, 2), gpu_byte(0, 0, 0, 0, ll, 1), gpu_byte(0, 0, 0, 0, ll, 0), g_ntb - nt0, g_red_lines - red0);
         CHECK(same && g_ntb == nt0 + 1 && g_red_lines == red0); free(a.rgb);
+        if (!ll) { nvn_be_tex_release(&t); continue; }
         // snap-grab-idle：没有请求时过出图：替身读回一次也不发生
         const int nt1 = g_ntb; for (int i = 0; i < 3; i++) nvn_be_present_prepare(&t);
         CHECK(g_ntb == nt1);
@@ -3439,6 +3443,7 @@ static void t_snap_grab(void) {
         CHECK(rc == -1 && !a.rgb && g_ntb == nt0 && g_red_lines == red0 + 1 && strstr(g_last_red, "出图格式 0x3d 不出截图"));
         nvn_be_tex_release(&t); }
     nvn_be_alias_drop_pool(&g_tp); nvn_be_pool_del(g_tmem);
+    nvn_be_set_present_lower_left(-1);
     g_caps_readback[2] = rb2; g_buf_cpu_auto = cpu_auto; g_tb_fill = tb; g_auto_done = ad; rp_present_reset(); res_fresh();
 }
 uint64_t rp_tex_gland_skip_same(void);

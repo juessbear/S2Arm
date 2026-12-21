@@ -210,7 +210,11 @@ void rp_snap_grab_present(const tex_t *t) {
         rp_read_texels_lock_held(1); uint8_t *px = frec_present_px(t, &e); rp_read_texels_lock_held(0);   // 这里持着提交锁（hle_nvn.c nvnQueuePresentTexture，同帧录 frec_dump）
         if (!px) snprintf(why, sizeof why, "出图 %ux%u 读不回（%s）", w, h, e);
         else if (!(rgb = malloc((size_t)w * h * 3))) snprintf(why, sizeof why, "截图缓冲分配不了");
-        else for (size_t i = 0, n = (size_t)w * h; i < n; i++) { rgb[i * 3] = px[i * 4 + (bgr ? 2 : 0)]; rgb[i * 3 + 1] = px[i * 4 + 1]; rgb[i * 3 + 2] = px[i * 4 + (bgr ? 0 : 2)]; }
+        else {   // 窗口原点在左下（NVN 缺省，PICO PARK 这样用）时贴图按自下而上存、上屏翻转（rp_present.c flip_y）；截图同样翻，否则 a_last.png / thumb.png 上下颠倒（026f024f8 真机 U10）
+            const int ll = rp_present_lower_left() != 0;
+            for (size_t y = 0; y < h; y++) {
+                const uint8_t *s = px + (ll ? h - 1 - y : y) * (size_t)w * 4; uint8_t *o = rgb + y * (size_t)w * 3;
+                for (size_t x = 0; x < w; x++) { o[x * 3] = s[x * 4 + (bgr ? 2 : 0)]; o[x * 3 + 1] = s[x * 4 + 1]; o[x * 3 + 2] = s[x * 4 + (bgr ? 0 : 2)]; } } }
         free(px);
     }
     pthread_mutex_lock(&g_sg_mu);
