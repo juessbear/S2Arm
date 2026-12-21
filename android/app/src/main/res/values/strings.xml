@@ -527,8 +527,8 @@
     <string name="snap_delete_body">This snapshot takes about %1$s. Once deleted you can’t go back to that moment. Your game saves are not affected.</string>
     <string name="snap_deleted">Deleted. The space is free again</string>
     <string name="snap_delete_failed">Couldn’t delete it completely. Try again in a moment</string>
-    <string name="snap_toggle_on">Instant save: on</string>
-    <string name="snap_toggle_off">Instant save: off</string>
+    <string name="snap_toggle_on">Instant save: on (takes effect next start)</string>
+    <string name="snap_toggle_off">Instant save: off (takes effect next start)</string>
     <string name="snap_toggle_next_start">Takes effect the next time the game starts</string>
     <string name="snap_toggle_failed">Couldn’t change it this time. Try again in a moment</string>
     <string name="snap_restore_at">Go back to the saved moment (%1$s)</string>
@@ -540,7 +540,7 @@
     <string name="snap_restore_off_note">Instant save is off: after going back you can’t save a new moment in this session until you turn it on and restart the game.</string>
     <string name="snap_restore_failed">Couldn’t go back: %1$s</string>
     <string name="snap_relaunching">Going back to the saved moment…</string>
-    <string name="snap_relaunch_timeout">The game didn’t close within 20 seconds, so it couldn’t go back to that moment. Open the game again from the home screen, then tap “Go back to the saved moment” in the menu.</string>
+    <string name="snap_relaunch_timeout">The game didn’t close within 20 seconds, so it couldn’t go back to that moment. Open the game again, then tap “Go back to the saved moment” in the menu.</string>
     <string name="snap_restored">Back at the saved moment</string>
     <string name="snap_result_old">This moment was saved by an older version, and this version can’t continue from it. The snapshot is still there, not deleted; the game started as usual.</string>
     <string name="snap_result_elsewhere">This time the game couldn’t be put back at the memory location it had when the moment was saved. Close the game completely, open it again and try once more; the snapshot is still there.</string>

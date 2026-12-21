@@ -505,8 +505,8 @@
     <string name="snap_delete_body">Cet instantané occupe environ %1$s. Une fois supprimé, vous ne pourrez plus revenir à cet instant. Vos sauvegardes de jeu ne sont pas touchées.</string>
     <string name="snap_deleted">Supprimé. L’espace est libéré</string>
     <string name="snap_delete_failed">Suppression incomplète. Réessayez dans un instant</string>
-    <string name="snap_toggle_on">Sauvegarde instantanée : activée</string>
-    <string name="snap_toggle_off">Sauvegarde instantanée : désactivée</string>
+    <string name="snap_toggle_on">Sauvegarde instantanée : activée (pris en compte au prochain lancement)</string>
+    <string name="snap_toggle_off">Sauvegarde instantanée : désactivée (pris en compte au prochain lancement)</string>
     <string name="snap_toggle_next_start">Pris en compte au prochain lancement du jeu</string>
     <string name="snap_toggle_failed">Modification impossible cette fois. Réessayez dans un instant</string>
     <string name="snap_restore_at">Revenir à l’instant sauvegardé (%1$s)</string>
@@ -518,7 +518,7 @@
     <string name="snap_restore_off_note">La sauvegarde instantanée est désactivée : après le retour, vous ne pourrez pas sauvegarder de nouvel instant dans cette partie avant de l’activer et de redémarrer le jeu.</string>
     <string name="snap_restore_failed">Retour impossible : %1$s</string>
     <string name="snap_relaunching">Retour à l’instant sauvegardé…</string>
-    <string name="snap_relaunch_timeout">Le jeu ne s’est pas fermé en 20 secondes : impossible de revenir à cet instant. Rouvrez le jeu depuis l’écran d’accueil, puis touchez « Revenir à l’instant sauvegardé » dans le menu.</string>
+    <string name="snap_relaunch_timeout">Le jeu ne s’est pas fermé en 20 secondes : impossible de revenir à cet instant. Rouvrez le jeu, puis touchez « Revenir à l’instant sauvegardé » dans le menu.</string>
     <string name="snap_restored">De retour à l’instant sauvegardé</string>
     <string name="snap_result_old">Cet instant a été sauvegardé par une ancienne version, que cette version ne peut pas reprendre. L’instantané est toujours là, il n’a pas été supprimé ; le jeu a démarré normalement.</string>
     <string name="snap_result_elsewhere">Cette fois, le jeu n’a pas pu être replacé à l’emplacement mémoire qu’il avait lors de la sauvegarde. Quittez complètement le jeu, rouvrez-le et réessayez ; l’instantané est toujours là.</string>

@@ -770,7 +770,8 @@ s2a_gate_step "$PY" "$android_dir/tests/cheats_panel_test.py"
 # App 界面按 iOS 收口（读源码 / 资源核，含负对照）：右上三钮各开各的、手柄数跟设备表、设置面板分「App 设置 / 游戏设置」、空库给导入入口、
 #   游戏局加载页（调试面板只给诊断应用和调试构建）、玩家句不附原始异常串、写死文案收进资源、每个 R.string 中英都有
 s2a_gate_step "$PY" "$android_dir/tests/app_ui_wiring_test.py"
-# 即时存档游戏内入口（阶段 5）源码接线（含负对照）：恢复期间收局先等恢复做完（stop_game 在 1.5 秒期限之前等 s2a_snap_restore_busy，最多 8 秒）
+# 即时存档游戏内入口（阶段 5）源码接线（含负对照）：恢复期间收局先等恢复做完（stop_game 在 1.5 秒期限之前等 s2a_snap_restore_busy，整个 stop_game 绝对上限 9 秒）；
+#   游戏内菜单与开关行、游戏库开关与删游戏带走快照、回到这一刻（请求文件、转发页等旧进程、结果分类）、删快照时菜单不可点、长句失败提示用提示框、各语言文案
 s2a_gate_step "$PY" "$android_dir/tests/snap_entry_wiring_test.py"
 # 游戏内菜单入口按 iOS 补齐（读源码 / 资源核，含负对照）：左上角齿轮开 showTouchMenu、右边报修钮开 ReportDialog（导出 / 保存与游戏库共用 DiagnosticExportFlow）、
 #   同一套样式与安全区、淡出 0.9 → 3 s → 0.4 s → 0.35、手柄长按「+」1.5 s 开菜单且抬起前取消、编辑按键位置时收起

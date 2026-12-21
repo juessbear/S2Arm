@@ -505,8 +505,8 @@
     <string name="snap_delete_body">このスナップショットは約 %1$s を使っています。削除するとその瞬間には戻れません。ゲームのセーブデータには影響しません。</string>
     <string name="snap_deleted">削除しました。空き容量が増えました</string>
     <string name="snap_delete_failed">削除しきれませんでした。少し待ってからもう一度お試しください</string>
-    <string name="snap_toggle_on">即時セーブ：オン</string>
-    <string name="snap_toggle_off">即時セーブ：オフ</string>
+    <string name="snap_toggle_on">即時セーブ：オン（次回起動時に反映）</string>
+    <string name="snap_toggle_off">即時セーブ：オフ（次回起動時に反映）</string>
     <string name="snap_toggle_next_start">次にゲームを起動したときに反映されます</string>
     <string name="snap_toggle_failed">今回は変更できませんでした。少ししてからもう一度お試しください</string>
     <string name="snap_restore_at">保存した瞬間に戻る（%1$s）</string>
@@ -518,7 +518,7 @@
     <string name="snap_restore_off_note">即時セーブがオフになっています：戻ったあと、このプレイでは新しい瞬間を保存できません。オンにしてゲームを再起動すると保存できます。</string>
     <string name="snap_restore_failed">戻れませんでした：%1$s</string>
     <string name="snap_relaunching">保存した瞬間に戻っています…</string>
-    <string name="snap_relaunch_timeout">ゲームが 20 秒以内に終了しなかったため、その瞬間に戻れませんでした。ホーム画面からゲームを開き直し、メニューの「保存した瞬間に戻る」をタップしてください。</string>
+    <string name="snap_relaunch_timeout">ゲームが 20 秒以内に終了しなかったため、その瞬間に戻れませんでした。ゲームを開き直し、メニューの「保存した瞬間に戻る」をタップしてください。</string>
     <string name="snap_restored">保存した瞬間に戻りました</string>
     <string name="snap_result_old">この瞬間は古いバージョンで保存されたため、このバージョンでは続きから再開できません。スナップショットは削除せずに残っています。ゲームは通常どおり始まりました。</string>
     <string name="snap_result_elsewhere">今回は、保存したときと同じメモリ位置にゲームを配置できませんでした。ゲームを完全に終了してから開き直し、もう一度お試しください。スナップショットは残っています。</string>

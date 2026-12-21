@@ -242,6 +242,8 @@ public class MainActivity extends Activity
             powerState = new PowerStateSampler(this, lifecycleProbe, this::reportPowerState);
         }
         if (this instanceof SnapRelaunchActivity) {   // 「回到这一刻」的转发页（主进程、不导出、半透明）：只等旧 :game 退出再起，别的都不做
+            if (Build.VERSION.SDK_INT >= 34)   // 返回键同游戏页：34 起走登记的回调（清单 enableOnBackInvokedCallback），以下走 onBackPressed
+                getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::snapRelaunchBack);
             String titleId = getIntent().getStringExtra(GameActivity.TITLE_EXTRA);
             if (titleId != null && getIntent().hasExtra(SnapEntry.EXTRA)) snapRelaunch(titleId, 0);
             else finish();
@@ -1501,7 +1503,8 @@ public class MainActivity extends Activity
     // (the activity-level enableOnBackInvokedCallback only takes effect from API 34).
     @android.annotation.SuppressLint("GestureBackNavigation")
     @Override public void onBackPressed() {
-        if (Build.VERSION.SDK_INT < 34 && gameMode) onGameBack();
+        if (this instanceof SnapRelaunchActivity) snapRelaunchBack();
+        else if (Build.VERSION.SDK_INT < 34 && gameMode) onGameBack();
         else super.onBackPressed();
     }
     @Override public void onWindowFocusChanged(boolean focused) {
@@ -1680,7 +1683,7 @@ public class MainActivity extends Activity
             for (SnapEntry.Row row : SnapEntry.menu(snapState)) {
                 switch (row.item) {
                     case SAVE:   // 空间可能不够只写小字，照样能点（玩家操作原则：物理上做不下去才拦）
-                        labels.add(getString(R.string.snap_save)); actions.add(this::snapSave);
+                        labels.add(getString(R.string.snap_save)); actions.add(snapDeleting ? null : this::snapSave);
                         if (snapFree < snapBytes) {
                             labels.add(getString(R.string.snap_space_low, android.text.format.Formatter.formatShortFileSize(this, snapFree)));
                             actions.add(null);
@@ -1696,12 +1699,12 @@ public class MainActivity extends Activity
                         break;
                     case RESTORE: {   // 开关关着也列（Q8-A），确认框里讲后果
                         labels.add(getString(R.string.snap_restore_at, snapWhen(SnapEntry.when(snapPath))));
-                        actions.add(row.enabled ? this::snapRestoreAsk : null);
+                        actions.add(row.enabled && !snapDeleting ? this::snapRestoreAsk : null);
                         break;
                     }
                     case DELETE:
                         labels.add(getString(R.string.snap_delete_at, android.text.format.Formatter.formatShortFileSize(this, snapBytes)));
-                        actions.add(row.enabled ? this::snapDeleteAsk : null);
+                        actions.add(row.enabled && !snapDeleting ? this::snapDeleteAsk : null);
                         break;
                 }
             }
@@ -1809,6 +1812,7 @@ public class MainActivity extends Activity
     // ---- 即时存档：游戏内菜单（存下 / 回到 / 删除 / 开关）与存档进度提示条 ----
     private File snapDir;   // SnapEntry.dir(statePath)，第一次用时算一次
     private boolean snapRestoring;   // 这个进程是带着对上号的恢复请求起来的（已设 S2A_SNAP_RESTORE）
+    private volatile boolean snapDeleting;   // 删快照的工作线程在跑：菜单里存 / 回 / 删不可点，snapSave / snapRestoreAsk 直接说 snap_busy
     private TextView snapBanner;   // root 上方居中的「正在存下这一刻…」（Q6-A），第一次存时才建
     private final Runnable snapHide = () -> showSnapBanner(false);
     private final android.os.Handler snapProbe = new android.os.Handler(android.os.Looper.getMainLooper());
@@ -1834,6 +1838,7 @@ public class MainActivity extends Activity
     }
 
     private void snapSave() {
+        if (snapDeleting) { snapToast(R.string.snap_busy); return; }   // 正在删快照
         File dir = snapDir();
         if (dir == null || host == 0) return;
         long before = NativeBridge.snapResult();   // 先记结果计数，再发请求：存完 snapResult 变了才算这一次的
@@ -1841,7 +1846,7 @@ public class MainActivity extends Activity
         int rc = NativeBridge.snapRequestSave(dir.getPath());
         Log.i("S2Arm", "Snapshot save requested rc=" + rc);
         if (rc == -2) { snapToast(R.string.snap_busy); return; }
-        if (rc == -3) { snapToast(R.string.snap_not_saved_logcap); return; }
+        if (rc == -3) { snapNotice(R.string.snap_not_saved_logcap); return; }
         if (rc != 0) { snapToast(R.string.snap_not_saved); return; }
         showSnapBanner(true);
         snapWatch(before, prevBytes, android.os.SystemClock.elapsedRealtime() + 120000);
@@ -1863,7 +1868,7 @@ public class MainActivity extends Activity
                 }
                 showSnapBanner(false);
                 long free = getFilesDir().getUsableSpace();
-                if (free < prevBytes) snapToast(R.string.snap_no_space, android.text.format.Formatter.formatShortFileSize(this, free),
+                if (free < prevBytes) snapNotice(R.string.snap_no_space, android.text.format.Formatter.formatShortFileSize(this, free),
                     android.text.format.Formatter.formatShortFileSize(this, prevBytes));
                 else snapToast(R.string.snap_not_saved);
                 return;
@@ -1917,8 +1922,10 @@ public class MainActivity extends Activity
         File dir = snapDir();
         if (dir == null) return;
         String path = dir.getPath();
+        snapDeleting = true;   // 删完之前存 / 回 / 删都不点（同一个快照目录）
         new Thread(() -> {   // 删约 0.5 GB 的目录，不占主线程；结果提示回主线程
             int rc = NativeBridge.snapDelete(path);
+            snapDeleting = false;
             Log.i("S2Arm", "Snapshot delete rc=" + rc);
             runOnUiThread(() -> snapToast(rc == 0 ? R.string.snap_deleted : rc == -2 ? R.string.snap_busy : R.string.snap_delete_failed));
         }, "snap-delete").start();
@@ -1965,6 +1972,12 @@ public class MainActivity extends Activity
         snapProbe.postDelayed(() -> snapRelaunch(titleId, tries + 1), 500);
     }
 
+    /** 转发页上玩家按返回：记一行再关页（不再等、不起新进程；旧进程照常收完局）。 */
+    private void snapRelaunchBack() {
+        Log.i("S2Arm", "Snapshot restore relaunch: waiting page closed by player");
+        finish();
+    }
+
     /** 主进程把起局转给 GameActivity。fresh（回到这一刻）：再加 CLEAR_TASK，清掉旧进程留下的 singleTask 记录——
      *  不清会带着保存的状态重建（state != null，跳过恢复），新 intent 再走 onNewIntent 被拒。 */
     private void forwardToGame(String titleId, boolean fresh) {
@@ -1975,15 +1988,17 @@ public class MainActivity extends Activity
     }
 
     private void snapRestoreAsk() {
+        if (snapDeleting) { snapToast(R.string.snap_busy); return; }   // 正在删快照
         File dir = snapDir();
         if (dir == null || host == 0) return;
         String path = dir.getPath();
         new Thread(() -> {   // snapSaveChanged 要比对存档树，不占主线程；1 变了、0 没变、-1 说不准（按变了问）
-            int changed = NativeBridge.snapSaveChanged(path), state = NativeBridge.snapMenuState(path);
+            int changed = NativeBridge.snapSaveChanged(path);
             Log.i("S2Arm", "Snapshot restore asked: save changed=" + changed);
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed() || gameStopping) return;
-                snapRestoreDialog(changed != 0, SnapEntry.restoreWhileOff(state));
+                // 开关句看开关文件：新进程按它定开关（S2A_SNAP_MODE），不看这个进程构造期定下的开关位
+                snapRestoreDialog(changed != 0, !SnapEntry.enabled(getFilesDir()));
             });
         }, "snap-restore-ask").start();
     }
@@ -2012,7 +2027,7 @@ public class MainActivity extends Activity
             java.nio.file.Files.move(tmp.toPath(), request.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
         } catch (java.io.IOException error) {
             Log.e("S2Arm", "Snapshot restore request not written", error);
-            snapToast(R.string.snap_restore_failed, error.getMessage() != null ? error.getMessage() : error.toString());
+            snapNotice(R.string.snap_restore_failed, error.getMessage() != null ? error.getMessage() : error.toString());
             return;
         }
         File result = new File(dir.getParentFile(), SnapEntry.RESULT_FILE);   // 新进程写的才算这一次的结果
@@ -2025,7 +2040,7 @@ public class MainActivity extends Activity
         catch (RuntimeException error) {   // 起不了转发页就不收局：请求文件撤掉，游戏接着玩
             Log.e("S2Arm", "Snapshot restore relaunch not started", error);
             if (!request.delete()) Log.e("S2Arm", "Snapshot restore request not deleted: " + request);
-            snapToast(R.string.snap_restore_failed, error.getMessage() != null ? error.getMessage() : error.toString());
+            snapNotice(R.string.snap_restore_failed, error.getMessage() != null ? error.getMessage() : error.toString());
             return;
         }
         Log.i("S2Arm", "Snapshot restore relaunch requested (rollback=" + rollback + ")");
@@ -2068,8 +2083,8 @@ public class MainActivity extends Activity
         }, 1000);
     }
 
-    private void snapNotice(int res) {   // 游戏已照常开局：只讲发生了什么，按钮只有「好」
-        new android.app.AlertDialog.Builder(this).setMessage(res).setPositiveButton(android.R.string.ok, null).show();
+    private void snapNotice(int res, Object... args) {   // 只讲发生了什么，按钮只有「好」；长句用它不用 Toast（安卓 12+ Toast 只显示两行）
+        new android.app.AlertDialog.Builder(this).setMessage(getString(res, args)).setPositiveButton(android.R.string.ok, null).show();
     }
 
     // 四键布局（同 Mac 四键布局选单）：这一组手柄的「自动」、另一种常见布局（其余手柄 Switch 布局；任天堂手柄 Xbox 布局）、自定义…

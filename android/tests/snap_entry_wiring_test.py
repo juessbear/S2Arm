@@ -12,6 +12,8 @@
 - 回到这一刻（Task 7）：游戏进程每次装载原生库之前设 S2A_SNAP_MODE；全新启动且带随机串时读私有请求文件、对上才设 S2A_SNAP_RESTORE（确认过退回再设
   S2A_SNAP_SAVE_ROLLBACK）；没在恢复时先读一次 snap_result.tsv；菜单「回到…」先在后台问存档变没变再弹确认框；确认后写请求、删旧结果、起主进程，
   最后才收局；主进程等旧 :game 退出（500 ms × 40）再带 NEW_TASK | CLEAR_TASK 转给 GameActivity；onNewIntent 拒收；结果 7 个分类都有去处。
+- 终审修复：「回到…」确认框的开关句看开关文件；开关行写明下次启动生效（6 种语言）；超时提示不叫玩家从桌面打开；删快照的工作线程在跑时
+  存 / 回 / 删不可点、入口说 snap_busy；空间不够 / 记录超限 / 回不去三句长提示用只有「好」的提示框；转发页上按返回记一行再关。
 负对照：每条各改坏一次，必须红在对应那一条。
 """
 import re
@@ -121,7 +123,7 @@ def menu_problems(src):
     need(m is not None and 'this::snapSave' in m.group(1) and 'getUsableSpace()' in fn and 'snapFree < snapBytes' in m.group(1),
          'menu rows: SAVE calls snapSave and only adds the low-space hint (still clickable)')
     m = re.search(r'case DELETE:(.*?)break;', fn, re.S)
-    need(m is not None and 'row.enabled ? this::snapDeleteAsk : null' in m.group(1), 'menu rows: DELETE opens snapDeleteAsk (null when not clickable)')
+    need(m is not None and 'row.enabled && !snapDeleting ? this::snapDeleteAsk : null' in m.group(1), 'menu rows: DELETE opens snapDeleteAsk (null when not clickable)')
     need('R.string.snap_toggle_on' in fn and 'R.string.snap_toggle_off' in fn and 'SnapEntry.enabled(' in fn and 'this::snapToggle' in fn,
          'menu rows: the switch row reads SnapEntry.enabled and calls snapToggle')
     return bad
@@ -174,8 +176,22 @@ def toggle_problems(src):
     return bad
 
 
+# Q5-A：游戏内开关行写明「下次启动生效」（zh 原文；其余语言要带括号里的同义后缀）
+TOGGLE_ZH = {'snap_toggle_on': '即时存档：开（下次启动生效）', 'snap_toggle_off': '即时存档：关（下次启动生效）'}
+# 游戏库应用没有单款的桌面图标：超时提示不叫玩家「从桌面 / 主屏幕」打开
+HOME_WORDS = {'en': 'home screen', 'zh': '桌面', 'es': 'pantalla de inicio', 'fr': 'écran d’accueil', 'ja': 'ホーム画面', 'hant': '主畫面'}
+
+
 def string_problems(src):
     bad = []
+    for lang in ('en', 'zh', 'es', 'fr', 'ja', 'hant'):
+        table = strings(src[lang])
+        for name, zh in TOGGLE_ZH.items():
+            text = table.get(name) or ''
+            if (lang == 'zh' and text != zh) or re.search(r'[（(][^（()）]+[）)]$', text) is None:
+                bad.append('strings: %s %s does not say it takes effect next start' % (lang, name))
+        if HOME_WORDS[lang] in (table.get('snap_relaunch_timeout') or ''):
+            bad.append('strings: %s snap_relaunch_timeout still says to open the game from the home screen' % lang)
     for lang in ('en', 'zh'):
         table = strings(src[lang])
         for name, count in SNAP_STRINGS.items():
@@ -248,7 +264,7 @@ RESTORE_STRINGS = {
     'snap_restore_off_note': (0, '即时存档开关关着：回去之后这一局不能再存新的一刻，打开开关并重启游戏后才行。'),
     'snap_restore_failed': (1, '这次回不去：%1$s'),
     'snap_relaunching': (0, '正在回到存下的那一刻…'),
-    'snap_relaunch_timeout': (0, '游戏没在 20 秒内退出，没能回到那一刻。请从桌面重新打开游戏，再到菜单里点「回到上次存下的这一刻」。'),
+    'snap_relaunch_timeout': (0, '游戏没在 20 秒内退出，没能回到那一刻。请重新打开游戏，再到菜单里点「回到上次存下的这一刻」。'),
     'snap_restored': (0, '已回到存下的那一刻'),
     'snap_result_old': (0, '这一刻是旧版存的，这一版接不上。快照还在，没有删；游戏照常开始了。'),
     'snap_result_elsewhere': (0, '这次没能把游戏放回存的时候的内存位置。完全退出后重新打开游戏再试一次；快照还在。'),
@@ -356,15 +372,17 @@ def restore_problems(src):
     fn = code(body(src['main'], 'private void showTouchMenu()'))
     m = re.search(r'case RESTORE:(.*?)break;', fn, re.S)
     need(m is not None and 'R.string.snap_restore_at' in m.group(1) and 'snapWhen(SnapEntry.when(snapPath))' in m.group(1)
-         and 'row.enabled ? this::snapRestoreAsk : null' in m.group(1), 'restore row: RESTORE lists snap_restore_at (snapshot time) and opens snapRestoreAsk')
+         and 'row.enabled && !snapDeleting ? this::snapRestoreAsk : null' in m.group(1), 'restore row: RESTORE lists snap_restore_at (snapshot time) and opens snapRestoreAsk')
     sw = code(body(src['main'], 'private String snapWhen(long at)'))
     need(re.search(r'if \(!android\.text\.format\.DateUtils\.isToday\(at\)\)\s*flags \|= android\.text\.format\.DateUtils\.FORMAT_SHOW_DATE \| android\.text\.format\.DateUtils\.FORMAT_NUMERIC_DATE;', sw) is not None
          and 'int flags = android.text.format.DateUtils.FORMAT_SHOW_TIME;' in sw and 'DateUtils.formatDateTime(this, at, flags)' in sw,
          'restore row: snapWhen shows the time today, short date + time on other days (iOS snap_when_text)')
     ask = code(body(src['main'], 'private void snapRestoreAsk()'))
     t, c, ui = ask.find('new Thread('), ask.find('NativeBridge.snapSaveChanged('), ask.find('runOnUiThread(')
-    need(0 <= t < c < ui and 'SnapEntry.restoreWhileOff(' in ask and 'changed != 0' in ask,
-         'restore row: snapRestoreAsk asks snapSaveChanged off the UI thread, then shows the dialog on it (changed != 0, restoreWhileOff)')
+    need(0 <= t < c < ui and 'changed != 0' in ask, 'restore row: snapRestoreAsk asks snapSaveChanged off the UI thread, then shows the dialog on it (changed != 0)')
+    # 开关关着那一句看开关文件（新进程读的就是它），不看这个进程构造期定下的开关位（restoreWhileOff(snapMenuState)）
+    need('snapRestoreDialog(changed != 0, !SnapEntry.enabled(getFilesDir()))' in ask and 'restoreWhileOff' not in ask and 'snapMenuState' not in ask,
+         'restore row: the off note follows the switch file (!SnapEntry.enabled(getFilesDir())), not this process\'s switch bit')
     dlg = code(body(src['main'], 'private void snapRestoreDialog(boolean changed, boolean off)'))
     need(all('R.string.' + k in dlg for k in ('snap_restore_confirm_title', 'snap_restore_confirm_body', 'snap_save_changed_title', 'snap_save_changed_body',
                                               'snap_save_changed_go', 'snap_restore_off_note')) and 'android.R.string.cancel' in dlg
@@ -405,6 +423,53 @@ def restore_string_problems(src):
                 bad.append('restore strings: %s %s has the wrong placeholders' % (lang, name))
             elif lang == 'zh' and text != zh:
                 bad.append('restore strings: zh %s differs from the brief / iOS text' % name)
+    return bad
+
+
+def guard_problems(src):
+    bad = []
+
+    def need(ok, what):
+        if not ok:
+            bad.append(what)
+
+    main = code(src['main'])
+    # 删快照在工作线程上跑：跑着时菜单里存 / 回 / 删不可点，存 / 回的入口直接说 snap_busy
+    d = code(body(src['main'], 'private void snapDelete()'))
+    need(re.search(r'private volatile boolean snapDeleting;', main) is not None
+         and 0 <= d.find('snapDeleting = true;') < d.find('new Thread(') < d.find('NativeBridge.snapDelete(') < d.find('snapDeleting = false;') < d.find('runOnUiThread('),
+         'delete race: snapDeleting (volatile) is set before the delete worker starts and cleared when the native delete returns')
+    for sig in ('private void snapSave()', 'private void snapRestoreAsk()'):
+        fn = code(body(src['main'], sig))
+        g = fn.find('if (snapDeleting) { snapToast(R.string.snap_busy); return; }')
+        need(0 <= g < fn.find('snapDir()'), 'delete race: %s returns early with snap_busy while deleting' % sig)
+    fn = code(body(src['main'], 'private void showTouchMenu()'))
+    for item, ref in (('SAVE', 'snapDeleting ? null : this::snapSave'), ('RESTORE', 'row.enabled && !snapDeleting ? this::snapRestoreAsk : null'),
+                      ('DELETE', 'row.enabled && !snapDeleting ? this::snapDeleteAsk : null')):
+        m = re.search(r'case %s:(.*?)break;' % item, fn, re.S)
+        need(m is not None and ref in m.group(1), 'delete race: the %s row is not clickable while deleting' % item)
+    # 长句失败提示用只有「好」的提示框（安卓 12+ Toast 只显示两行）；短句照旧 Toast
+    for name, n in (('snap_no_space', 1), ('snap_not_saved_logcap', 1), ('snap_restore_failed', 2)):
+        need('snapToast(R.string.%s' % name not in main and main.count('snapNotice(R.string.%s' % name) == n,
+             'failure dialogs: %s is an OK-only dialog (snapNotice), not a Toast' % name)
+    nb = code(body(src['main'], 'private void snapNotice('))
+    need('AlertDialog.Builder(this)' in nb and 'getString(res, args)' in nb and 'setPositiveButton(android.R.string.ok, null)' in nb
+         and 'setNegativeButton' not in nb and 'setCancelable(false)' not in nb, 'failure dialogs: snapNotice shows a cancelable dialog with only OK')
+    need('snapToast(R.string.snap_busy)' in main and 'snapToast(R.string.snap_not_saved)' in main, 'failure dialogs: short notices stay Toasts')
+    # 转发页上按返回：记一行再关
+    back = code(body(src['main'], 'private void snapRelaunchBack()'))
+    need(0 <= back.find('Log.i("S2Arm", "Snapshot restore relaunch: waiting page closed by player")') < back.find('finish()'),
+         'relaunch back: snapRelaunchBack logs the player closing the waiting page, then finishes')
+    ob = code(body(src['main'], 'public void onBackPressed()'))
+    need(0 <= ob.find('if (this instanceof SnapRelaunchActivity) snapRelaunchBack();') < ob.find('onGameBack()'),
+         'relaunch back: onBackPressed (API < 34) sends the waiting page to snapRelaunchBack')
+    pb = code(body(src['main'], 'if (this instanceof SnapRelaunchActivity) {'))
+    need(re.search(r'if \(Build\.VERSION\.SDK_INT >= 34\)\s*getOnBackInvokedDispatcher\(\)\.registerOnBackInvokedCallback\([^;]*this::snapRelaunchBack\);', pb) is not None,
+         'relaunch back: the waiting page registers snapRelaunchBack as its back callback on API 34+')
+    acts = {n.attrib.get(A + 'name'): n for n in ET.fromstring(src['manifest']).findall('./application/activity')}
+    act = acts.get('.SnapRelaunchActivity')
+    need(act is not None and act.attrib.get(A + 'enableOnBackInvokedCallback') == 'true',
+         'relaunch back: the manifest opts SnapRelaunchActivity into OnBackInvokedCallback (same as the game page)')
     return bad
 
 
@@ -486,6 +551,15 @@ class SnapEntryWiringTest(unittest.TestCase):
     def test_restore_strings(self):
         self.assertEqual(restore_string_problems(self.sources()), [])
 
+    def test_delete_race(self):
+        self.assertEqual([b for b in guard_problems(self.sources()) if b.startswith('delete race')], [])
+
+    def test_failure_dialogs(self):
+        self.assertEqual([b for b in guard_problems(self.sources()) if b.startswith('failure dialogs')], [])
+
+    def test_relaunch_back(self):
+        self.assertEqual([b for b in guard_problems(self.sources()) if b.startswith('relaunch back')], [])
+
     def test_negative_controls(self):
         print('【负对照开始】', flush=True)   # 变异按设计红的输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
         self.addCleanup(lambda: print('【负对照结束】', flush=True))
@@ -534,7 +608,20 @@ class SnapEntryWiringTest(unittest.TestCase):
             ('main', 'snapProbe.postDelayed(snapHide, 2000);', 'snapProbe.postDelayed(snapHide, 0);', save_problems, 'save flow: success rewrites the banner'),
             ('main', 'new Thread(() -> {   // 删约', 'new Runnable(() -> {   // 删约', save_problems, 'delete: runs off the UI thread'),
             ('main', 'SnapEntry.setEnabled(getFilesDir(), !on);', 'on = !on;', toggle_problems, 'toggle: flips the shared switch file'),
-            ('main', 'actions.add(row.enabled ? this::snapDeleteAsk : null);', 'actions.add(this::snapDeleteAsk);', menu_problems, 'menu rows: DELETE opens snapDeleteAsk'),
+            ('main', 'actions.add(row.enabled && !snapDeleting ? this::snapDeleteAsk : null);', 'actions.add(this::snapDeleteAsk);', menu_problems, 'menu rows: DELETE opens snapDeleteAsk'),
+            ('zh', '即时存档：开（下次启动生效）', '即时存档：开', string_problems, 'strings: zh snap_toggle_on does not say'),
+            ('fr', 'Sauvegarde instantanée : désactivée (', 'Sauvegarde instantanée : désactivée [', string_problems, 'strings: fr snap_toggle_off does not say'),
+            ('en', 'Open the game again, then', 'Open the game again from the home screen, then', string_problems, 'strings: en snap_relaunch_timeout still says'),
+            ('main', '        snapDeleting = true;', '', guard_problems, 'delete race: snapDeleting (volatile) is set'),
+            ('main', '        snapDeleting = false;', '', guard_problems, 'delete race: snapDeleting (volatile) is set'),
+            ('main', 'if (snapDeleting) { snapToast(R.string.snap_busy); return; }   // 正在删快照\n        File dir = snapDir();\n        if (dir == null || host == 0) return;\n        long before',
+             'File dir = snapDir();\n        if (dir == null || host == 0) return;\n        long before', guard_problems, 'delete race: private void snapSave() returns early'),
+            ('main', 'row.enabled && !snapDeleting ? this::snapRestoreAsk : null', 'row.enabled ? this::snapRestoreAsk : null', guard_problems, 'delete race: the RESTORE row'),
+            ('main', 'snapNotice(R.string.snap_no_space,', 'snapToast(R.string.snap_no_space,', guard_problems, 'failure dialogs: snap_no_space'),
+            ('main', '{ snapNotice(R.string.snap_not_saved_logcap); return; }', '{ snapToast(R.string.snap_not_saved_logcap); return; }', guard_problems, 'failure dialogs: snap_not_saved_logcap'),
+            ('main', '        if (this instanceof SnapRelaunchActivity) snapRelaunchBack();\n        else if', '        if', guard_problems, 'relaunch back: onBackPressed'),
+            ('manifest', 'android:excludeFromRecents="true" android:enableOnBackInvokedCallback="true"\n            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode" />\n        <service',
+             'android:excludeFromRecents="true"\n            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode" />\n        <service', guard_problems, 'relaunch back: the manifest opts'),
             ('zh', '<string name="snap_delete_body">', '<string name="snap_delete_bodyX">', string_problems, 'strings: zh has no snap_delete_body'),
             ('lib', '        snapSetting.setChecked(SnapEntry.enabled(getFilesDir()));   // 游戏内菜单', '        // 游戏内菜单', library_problems, 'library toggle: onResume re-reads'),
             ('lib', 'button.setChecked(!checked);', 'button.getId();', library_problems, 'library toggle: a change writes'),
@@ -568,6 +655,7 @@ class SnapEntryWiringTest(unittest.TestCase):
             ([('android:name=".SnapRelaunchActivity" android:exported="false"', 'android:name=".SnapRelaunchActivity" android:exported="true"')], 'relaunch page'),   # 转发页导出
             ([('<item name="android:windowIsTranslucent">true</item>', '<item name="android:windowIsTranslucent">false</item>')], 'relaunch page'),   # 转发页不透明
             ([('                    getIntent().removeExtra(SnapEntry.EXTRA);\n', '                    snapRelaunch(titleId, 0);\n                    return;\n')], 'relaunch page'),   # 导出的 MainActivity 认随机串
+            ([('snapRestoreDialog(changed != 0, !SnapEntry.enabled(getFilesDir()));\n            });', 'snapRestoreDialog(changed != 0, SnapEntry.restoreWhileOff(NativeBridge.snapMenuState(path)));\n            });')], 'restore row'),   # 开关句改回看本进程开关位
             ([('                .setMessage(R.string.snap_relaunch_timeout)', '                .setMessage(R.string.snap_relaunching)'),
               ('            timeout.show();\n', '            timeout.show();\n            snapToast(R.string.snap_relaunch_timeout);\n')], 'relaunch page'),   # 超时改回 Toast
         ]:

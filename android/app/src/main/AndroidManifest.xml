@@ -80,7 +80,7 @@
              不写 screenOrientation：半透明页跟下面游戏的方向。 -->
         <activity android:name=".SnapRelaunchActivity" android:exported="false"
             android:theme="@style/SnapRelaunchTheme" android:taskAffinity="${applicationId}.snaprelaunch"
-            android:excludeFromRecents="true"
+            android:excludeFromRecents="true" android:enableOnBackInvokedCallback="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode" />
         <service android:name=".GameSessionService" android:process=":game" android:exported="false"
             android:foregroundServiceType="specialUse">

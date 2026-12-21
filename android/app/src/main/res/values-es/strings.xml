@@ -505,8 +505,8 @@
     <string name="snap_delete_body">Esta instantánea ocupa unos %1$s. Una vez eliminada, no podrás volver a ese momento. Tus partidas guardadas no se ven afectadas.</string>
     <string name="snap_deleted">Eliminado. El espacio vuelve a estar libre</string>
     <string name="snap_delete_failed">No se pudo eliminar del todo. Inténtalo de nuevo en un momento</string>
-    <string name="snap_toggle_on">Guardado instantáneo: activado</string>
-    <string name="snap_toggle_off">Guardado instantáneo: desactivado</string>
+    <string name="snap_toggle_on">Guardado instantáneo: activado (se aplica al próximo inicio)</string>
+    <string name="snap_toggle_off">Guardado instantáneo: desactivado (se aplica al próximo inicio)</string>
     <string name="snap_toggle_next_start">Se aplicará la próxima vez que inicies el juego</string>
     <string name="snap_toggle_failed">No se pudo cambiar esta vez. Inténtalo de nuevo en un momento</string>
     <string name="snap_restore_at">Volver al momento guardado (%1$s)</string>
@@ -518,7 +518,7 @@
     <string name="snap_restore_off_note">El guardado instantáneo está desactivado: después de volver no podrás guardar un momento nuevo en esta partida hasta que lo actives y reinicies el juego.</string>
     <string name="snap_restore_failed">No se pudo volver: %1$s</string>
     <string name="snap_relaunching">Volviendo al momento guardado…</string>
-    <string name="snap_relaunch_timeout">El juego no se cerró en 20 segundos, así que no se pudo volver a ese momento. Vuelve a abrir el juego desde la pantalla de inicio y toca «Volver al momento guardado» en el menú.</string>
+    <string name="snap_relaunch_timeout">El juego no se cerró en 20 segundos, así que no se pudo volver a ese momento. Vuelve a abrir el juego y toca «Volver al momento guardado» en el menú.</string>
     <string name="snap_restored">De vuelta en el momento guardado</string>
     <string name="snap_result_old">Este momento se guardó con una versión anterior y esta versión no puede continuar desde él. La instantánea sigue ahí, no se ha borrado; el juego empezó con normalidad.</string>
     <string name="snap_result_elsewhere">Esta vez no se pudo colocar el juego en la misma posición de memoria que tenía al guardar. Cierra el juego por completo, vuelve a abrirlo e inténtalo otra vez; la instantánea sigue ahí.</string>
