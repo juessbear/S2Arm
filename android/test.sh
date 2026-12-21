@@ -197,6 +197,8 @@ s2a_gate_step "$PY" "$android_dir/tests/community_patch_settings_test.py"
 # 仓内随码的社区补丁索引（android/cpatch/gfx）：有本款的行才加进索引目录、S2A_CPATCH=none 不打、走同一个 cpatch scan；负对照 2 处
 s2a_gate_step "$PY" "$android_dir/tests/builtin_cpatch_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/debug_environment_test.py"
+# :game 进程堆分配器策略：关大块缓存用 M_CACHE_SIZE_MAX=0，不用会与 scudo 释放竞态的 M_CACHE_COUNT_MAX=0（起局 Jit thread pool fault addr 0x18）
+s2a_gate_step "$PY" "$android_dir/tests/heap_tune_test.py"
 s2a_gate_step "$PY" "$android_dir/tests/debug_gate_test.py"
 # 通用层零专用配置（#1357）：native / gfx 源码不得出现具体游戏包名
 s2a_gate_step "$PY" "$android_dir/tests/common_layer_no_package_test.py"
