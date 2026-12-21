@@ -68,7 +68,9 @@ def win_case(label, case, env, need=None):
     return r
 win_case('off', 'off', {})
 for v in ['true', 'on', '01', '0']: win_case(f'prop-not-1/{v}', 'off', {'S2A_TEST_SNAP_PROP': v})
-win_case('pin', 'pin', {'S2A_TEST_SNAP_PROP': '1'}, '确定基址第 1 档')
+win_case('pin', 'pin', {'S2A_TEST_SNAP_PROP': '1'}, ['确定基址第 1 档', '依据 系统属性 debug.s2a.snap=1'])
+win_case('mode-pin', 'pin', {'S2A_SNAP_MODE': '1'}, ['确定基址第 1 档', '依据 玩家设置 S2A_SNAP_MODE=1'])
+win_case('mode-prop0', 'off', {'S2A_SNAP_MODE': '1', 'S2A_TEST_SNAP_PROP': '0'})
 win_case('pin-busy', 'pin-busy', {'S2A_TEST_SNAP_PROP': '1', 'S2A_TEST_BUSY': '0x1000000000'}, '第 2 档')
 win_case('trim-keeps-arena', 'trim-keeps-arena', {'S2A_TEST_SNAP_PROP': '1'}, '确定基址第 1 档')
 win_case('restore', 'restore', restore, ['窗口按快照原址占', '模块区按快照占在'])

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""即时存档开关（runtime/src/snapsw.c）：安卓按 debug.s2a.snap 决定能存（只认 1，缺省关），鸿蒙恒关。宿主单测读 S2A_TEST_SNAP_PROP。另查 thread.c 快照段在安卓 / 鸿蒙编出定义、snapsw.c 不再给句柄空实现（nm）。Linux 直接跑。"""
+"""即时存档开关（runtime/src/snapsw.c）：安卓按 debug.s2a.snap（1 强制开、0 强制关）、其余看玩家设置 S2A_SNAP_MODE 决定能存（只认恰好 1，缺省关），鸿蒙恒关。宿主单测读 S2A_TEST_SNAP_PROP。另查 thread.c 快照段在安卓 / 鸿蒙编出定义、snapsw.c 不再给句柄空实现（nm）。Linux 直接跑。"""
 import argparse, json, os, pathlib, subprocess
 p = argparse.ArgumentParser(); p.add_argument('--out', type=pathlib.Path, required=True); p.add_argument('--cc', default='cc'); p.add_argument('--lz4-dir', type=pathlib.Path); a = p.parse_args()
 root = pathlib.Path(__file__).resolve().parents[3]; out = a.out.resolve(); out.mkdir(parents=True, exist_ok=True)
@@ -26,10 +26,16 @@ r = run(droid, 'off-unset', {}); record('off-unset', r, r.returncode == 0)
 for v in ['0', 'true', 'on', '01', '']:
     r = run(droid, 'off-values', {'S2A_TEST_SNAP_PROP': v}); record(f'off-values/{v!r}', r, r.returncode == 0)
 r = run(droid, 'on', {'S2A_TEST_SNAP_PROP': '1'}); record('on', r, r.returncode == 0)
+# 玩家设置 S2A_SNAP_MODE（Java 在装载原生库前写）：属性 1 / 0 强制开 / 关，其余看设置，只认恰好 "1"
+r = run(droid, 'on', {'S2A_SNAP_MODE': '1'}); record('on/mode', r, r.returncode == 0)
+for v in ['0', '', 'true']: r = run(droid, 'off-values', {'S2A_SNAP_MODE': v}); record(f'off-values/mode{v!r}', r, r.returncode == 0)
+r = run(droid, 'off-values', {'S2A_TEST_SNAP_PROP': '0', 'S2A_SNAP_MODE': '1'}); record('prop0-beats-mode', r, r.returncode == 0)
+r = run(droid, 'on', {'S2A_TEST_SNAP_PROP': '1', 'S2A_SNAP_MODE': '0'}); record('prop1-beats-mode', r, r.returncode == 0)
 r = run(droid, 'restore-only', {'S2A_SNAP_RESTORE': '/x'}); record('restore-only', r, r.returncode == 0)
 # 鸿蒙：同样带单测宏，不带 __ANDROID__，设了 1 也不开。
 ohos = build('snap-engine-ohos', extra=['-D__OHOS__'])
 r = run(ohos, 'ohos-off', {'S2A_TEST_SNAP_PROP': '1'}); record('ohos-off', r, r.returncode == 0)
+r = run(ohos, 'ohos-off', {'S2A_SNAP_MODE': '1'}); record('ohos-off/mode', r, r.returncode == 0)
 
 # 线程段两端都编（thread.c 冻结 / 内核账 / 句柄日志；snapsw.c 不再给句柄空实现）：编成目标文件，nm 查符号。
 #   -Wno-misleading-indentation / -Wno-format-truncation：源码按 clang 写，thread.c 一行多句、snapfmt.h sl_printf 自己判截断的 snprintf 在宿主 gcc 上报这两条（同 writers-gate / shmem-source 的 runner），与本段无关
@@ -606,20 +612,23 @@ finally:
 for n, ok in neg: print(f'  negative control {n}:', 'PASS (rejected)' if ok else 'FAIL (not rejected)')
 if not all(ok for _, ok in neg): raise SystemExit('FAIL: 新用例的负对照没被拒掉：' + str([n for n, ok in neg if not ok]))
 
-# 负对照：判值换成「非空即开」，off-values 必须在这份上失败。
-old = 'v[0] == \'1\' && !v[1]'
-src = snapsw.read_text()
-if src.count(old) != 2: raise SystemExit(f'FAIL: snapsw.c 里 {old!r} 出现 {src.count(old)} 次（应为单测读环境变量、读系统属性各 1 次），负对照无法构造')
-mutant = out / 'snapsw-any-nonempty.c'
-mutant.write_text(src.replace(old, 'v[0]'))
+# 负对照：判值换成「非空即开」，off-values 必须在这份上失败；规则里去掉属性 "0" 强制关那一支，prop0-beats-mode 必须失败；去掉设置那一支（回到只看属性），on/mode 必须失败。
+mutants = [('snapsw-any-nonempty', 'prop && !strcmp(prop, "1")', 'prop && *prop', [('off-values', {'S2A_TEST_SNAP_PROP': v}) for v in ['0', 'true', 'on', '01']]),
+           ('snapsw-no-prop0', '    if (prop && !strcmp(prop, "0")) { *why = "系统属性 debug.s2a.snap=0"; return 0; }\n', '', [('off-values', {'S2A_TEST_SNAP_PROP': '0', 'S2A_SNAP_MODE': '1'})]),
+           ('snapsw-no-mode', 'if (mode && !strcmp(mode, "1"))', 'if (0)', [('on', {'S2A_SNAP_MODE': '1'})])]
+src = snapsw.read_text(); mrs = []
 print('【负对照开始】', flush=True)   # 变异按设计红的输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
 try:
-    bad = build('snap-engine-mutant', src=mutant, extra=['-D__ANDROID__'])
-    rs = [run(bad, 'off-values', {'S2A_TEST_SNAP_PROP': v}) for v in ['0', 'true', 'on', '01']]
+    for name, old, new, cases in mutants:
+        if src.count(old) != 1: raise SystemExit(f'FAIL: snapsw.c 里 {old!r} 出现 {src.count(old)} 次，负对照无法构造')
+        mutant = out / f'{name}.c'; mutant.write_text(src.replace(old, new))
+        bad = build(f'snap-engine-{name}', src=mutant, extra=['-D__ANDROID__'])
+        mrs.append((name, [run(bad, c, env) for c, env in cases]))
 finally:
     print('【负对照结束】', flush=True)
 (out / 'results.json').write_text(json.dumps(results, ensure_ascii=False, indent=2) + '\n')
 # 变异体只有「正常失败」才算被拒：退出码 1 且 stderr 有 CHECK 打的 FAIL。
-if not any(x.returncode == 1 and 'FAIL' in x.stderr for x in rs): raise SystemExit(f'FAIL: 「非空即开」变异体没有被 off-values 拒掉（{[x.returncode for x in rs]}）')
-print('负对照·预期：negative control: PASS (any-nonempty mutant rejected by off-values)')
+for name, rs in mrs:
+    if not any(x.returncode == 1 and 'FAIL' in x.stderr for x in rs): raise SystemExit(f'FAIL: {name} 变异体没有被对应用例拒掉（{[x.returncode for x in rs]}）')
+    print(f'负对照·预期：negative control: PASS ({name} mutant rejected)')
 if not all(x['passed'] for x in results): raise SystemExit(1)

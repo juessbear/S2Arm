@@ -47,23 +47,31 @@ int s2a_snap_mod_range(uint64_t *lo, uint64_t *n) {
 __attribute__((weak)) int s2a_snap_manifest_win(uint64_t *base, uint64_t *size) { (void)base; (void)size; return -1; }
 __attribute__((weak)) int s2a_snap_manifest_u64(const char *key, uint64_t *a, uint64_t *b) { (void)key; (void)a; (void)b; return -1; }
 
-// 开关 debug.s2a.snap：只认 1（true / on / 01 按关）。宿主单测读环境变量 S2A_TEST_SNAP_PROP；鸿蒙不接这个开关（兼容头能把 debug.s2a.* 接到环境变量 DEBUG_S2A_*，本阶段只在安卓验证），恒关，只看恢复局。
+// 开关：系统属性 debug.s2a.snap 为 1 强制开、为 0 强制关，其余看玩家设置 S2A_SNAP_MODE（Java 在装载原生库前写进环境，只认恰好 1 开 / 0 关），缺省关；规则在 snapsw.c。
+//   宿主单测读环境变量 S2A_TEST_SNAP_PROP / S2A_SNAP_MODE；鸿蒙不接这个开关（兼容头能把 debug.s2a.* 接到环境变量 DEBUG_S2A_*，本阶段只在安卓验证），恒关，只看恢复局。
+//   *why 回依据（开着时打开关来源行）
 int s2a_snap_prop_on(void);
-static int snap_pin_prop(void) {
+int s2a_snap_switch_rule(const char *prop, const char *mode, const char **why);
+static int snap_pin_prop(const char **why) {
 #if defined(S2A_UNIT_TEST)
-    const char *v = getenv("S2A_TEST_SNAP_PROP");
-    return v && v[0] == '1' && !v[1];
+    return s2a_snap_switch_rule(getenv("S2A_TEST_SNAP_PROP"), getenv("S2A_SNAP_MODE"), why);
 #elif defined(__ANDROID__)
-    return s2a_snap_prop_on();   // runtime/src/snapsw.c（开关的唯一定义处）
+    int on = s2a_snap_prop_on();   // runtime/src/snapsw.c（开关的唯一定义处）
+    *why = s2a_snap_source();
+    return on;
 #else
-    return 0;
+    *why = "缺省（关）"; return 0;
 #endif
 }
 
 // 即时存档地址：回窗口基址（已占 S2A_WIN_SIZE）；回 0 = 窗口照原来的占法占（vawin_reserve）。开关关且不是恢复局时什么都不做、不打行。
 static uint64_t snap_win_reserve(void) {
     int restoring = s2a_snap_restoring();
-    if (!restoring && !snap_pin_prop()) return 0;
+    const char *why = "";
+    if (!restoring) {
+        if (!snap_pin_prop(&why)) return 0;
+        LOG("即时存档：开关 开（依据 %s）", why);
+    }
     void *p = NULL;
     int error;
     if (restoring) {

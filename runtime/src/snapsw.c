@@ -2,6 +2,7 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #if defined(__ANDROID__) && !defined(S2A_UNIT_TEST)
 #include <sys/system_properties.h>
 #endif
@@ -11,7 +12,7 @@
 static int g_snap_sw = -1;   // 位 0 能存、位 1 恢复中
 static _Atomic int g_snap_live = -1;
 // 能存：苹果端缺省开（0.6.0：玩家要真能用快照，设置里能关），S2A_SNAP_MODE=0 关（iPhone App / Mac 启动器作业层按玩家设置写）；
-//   安卓按系统属性 debug.s2a.snap（s2a_snap_prop_on，只认 1，缺省关，不看 S2A_SNAP_MODE）；鸿蒙恒关
+//   安卓：系统属性 debug.s2a.snap 为 1 强制开、为 0 强制关，其余看玩家设置 S2A_SNAP_MODE（s2a_snap_switch_rule，只认恰好 1 / 0，缺省关）；鸿蒙恒关
 // iOS 上玩家在设置里关快照（键 S2ASnapshot = NO）：原先只由 ios/settings.m 在开局时（host_main → s2a_ios_load_graphics_settings）写 S2A_SNAP_MODE=0，
 //   而这个开关在进程启动的构造期（vawin.c vawin_boot：命令记录区 / 虚拟池区占不占、占多大）就第一次读并缓存了，玩家关了也照开、地址照占（11-21 #f0490a 读码）。
 //   启动环境没给 S2A_SNAP_MODE 时直接读设置（同 settings.m 的口径：显式存过且为假才关；启动环境 > 用户设置）
@@ -23,19 +24,39 @@ __attribute__((weak)) int s2a_ios_snap_pref_off(void) { return 0; }   // 弱缺�
 #endif
 static int snap_pref_off(void) { return s2a_ios_snap_pref_off(); }
 #endif
-// 系统属性 debug.s2a.snap：只认 "1"（0 / true / on / 01 / 空都按关）。仅安卓接；鸿蒙与其他平台回 0。
-//   宿主单测（S2A_UNIT_TEST，主机没有系统属性接口）改读环境变量 S2A_TEST_SNAP_PROP，判法相同；vawin_android.inc 的 snap_pin_prop 非单测时也调这里
-int s2a_snap_prop_on(void) {
+#if !defined(__APPLE__)
+// 安卓开关规则（单测直接调）：系统属性 debug.s2a.snap 恰好 "1" 强制开、恰好 "0" 强制关；其余看玩家设置 S2A_SNAP_MODE（Java 在装载原生库前写进环境），
+//   同样只认恰好 "1" 开、"0" 关；都不是（没设 / 空 / true / on / 01）→ 关。*why 回依据（开关来源日志用）
+int s2a_snap_switch_rule(const char *prop, const char *mode, const char **why) {
+    if (prop && !strcmp(prop, "1")) { *why = "系统属性 debug.s2a.snap=1"; return 1; }
+    if (prop && !strcmp(prop, "0")) { *why = "系统属性 debug.s2a.snap=0"; return 0; }
+    if (mode && !strcmp(mode, "1")) { *why = "玩家设置 S2A_SNAP_MODE=1"; return 1; }
+    if (mode && !strcmp(mode, "0")) { *why = "玩家设置 S2A_SNAP_MODE=0"; return 0; }
+    *why = "缺省（关）"; return 0;
+}
+#endif
+// 安卓：系统属性 + 玩家设置交给 s2a_snap_switch_rule；鸿蒙与其他平台回 0（仍写依据）。
+//   宿主单测（S2A_UNIT_TEST，主机没有系统属性接口）改读环境变量 S2A_TEST_SNAP_PROP；vawin_android.inc 的 snap_pin_prop 非单测时也调 s2a_snap_prop_on
+#if !defined(__APPLE__)
+static int snap_android_on(const char **why) {
 #if defined(__ANDROID__)
 #if defined(S2A_UNIT_TEST)
-    const char *v = getenv("S2A_TEST_SNAP_PROP");
-    return v && v[0] == '1' && !v[1];
+    const char *p = getenv("S2A_TEST_SNAP_PROP");
 #else
-    char v[PROP_VALUE_MAX];
-    return __system_property_get("debug.s2a.snap", v) > 0 && v[0] == '1' && !v[1];
+    char buf[PROP_VALUE_MAX];
+    const char *p = __system_property_get("debug.s2a.snap", buf) > 0 ? buf : NULL;
 #endif
+    return s2a_snap_switch_rule(p, getenv("S2A_SNAP_MODE"), why);
 #else
+    *why = "缺省（关）"; return 0;
+#endif
+}
+#endif
+int s2a_snap_prop_on(void) {
+#if defined(__APPLE__)
     return 0;
+#else
+    const char *why; return snap_android_on(&why);
 #endif
 }
 static const char *g_snap_src = "缺省";   // 「能存」这一位按什么定的（构造期日志 / 诊断用）
@@ -45,7 +66,7 @@ static int snap_save_on(const char *m) {
     g_snap_src = "启动环境 S2A_SNAP_MODE";
     return !(m && *m == '0');
 #else
-    (void)m; g_snap_src = "系统属性 debug.s2a.snap"; return s2a_snap_prop_on();
+    (void)m; return snap_android_on(&g_snap_src);
 #endif
 }
 static int snap_sw(void) {
