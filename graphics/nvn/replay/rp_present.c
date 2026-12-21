@@ -55,7 +55,7 @@ static pthread_mutex_t g_pmu = PTHREAD_MUTEX_INITIALIZER;
 static nvn_gpu_surface g_surf; static int g_hz;
 static uint64_t g_ticket;                     // 已发出的票号（从 1 起）
 static double g_shown[PT_RING];               // 票号 → 上屏时刻（秒）；0 = 还没结果，-1 = 丢了
-static uint64_t g_n_shown, g_n_dropped;
+static uint64_t g_n_shown, g_n_dropped, g_n_nowin;   // g_n_nowin：没有窗口丢掉的帧（只用来限频打日志）
 // 诊断读数：相邻两次交上屏隔了多久，按显示节拍分桶（30 帧的游戏在 120 Hz 屏上应当全落在 29–37.5 毫秒那一桶；
 // 落到 37.5–46 毫秒 = 这一帧晚了一个刷新周期）。平均帧率看不出「多数帧准点、少数帧晚一拍」和「每帧都慢一点」的区别。
 static uint64_t g_gap_last, g_gap_bucket[5];
@@ -403,7 +403,16 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
     uint64_t ticket = ++g_ticket; double zero = 0;
     __atomic_store(&g_shown[ticket % PT_RING], &zero, __ATOMIC_RELEASE);
     nvn_gpu_shown drop = {ticket, NVN_GPU_SHOWN_DROPPED, 0};
-    if (!g_surf || !t) { on_shown(NULL, &drop); g_n_dropped++; pthread_mutex_unlock(&g_pmu); if (t) nvn_unimpl("present", "no_window", t); return ticket; }
+    // 没有窗口（切后台把窗口收了；回前台新窗口已交给渲染线程、下一次上屏才接上）：丢掉这一帧、照常回票号。这是窗口生命周期里的正常状态，不是没接的功能：
+    //   不记「未接」、不报红，打一行普通日志（首帧，之后每 600 帧一行）。026f024f8 U7：存档冻在出图前、回前台一放开就出图，比接窗口早 13 毫秒
+    if (!g_surf || !t) {
+        on_shown(NULL, &drop); g_n_dropped++; const uint64_t nw = t ? ++g_n_nowin : 0; pthread_mutex_unlock(&g_pmu);
+        if (nw == 1 || (nw && nw % 600 == 0)) {
+            char b[200]; snprintf(b, sizeof b, "没有窗口可上屏（切后台 / 回前台窗口还没接上），丢掉这一帧（本局累计 %llu 帧）", (unsigned long long)nw);
+            nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b);
+        }
+        return ticket;
+    }
     nvn_gpu_view v = rp_present_view(t);   // 上屏视图不走可淘汰缓存：iOS present 直接拿贴图对象
     if (!v) { on_shown(NULL, &drop); g_n_dropped++; pthread_mutex_unlock(&g_pmu); return ticket; }
     nvn_gpu_err err = {0}; nvn_gpu_drawable dr; nvn_gpu_rc r = {NVN_GPU_OK};
@@ -843,4 +852,4 @@ void rp_present_tc_take(uint64_t out[4]) {
 void rp_present_stats(uint64_t *shown, uint64_t *dropped) { pthread_mutex_lock(&g_pmu); if (shown) *shown = g_n_shown; if (dropped) *dropped = g_n_dropped; pthread_mutex_unlock(&g_pmu); }
 void rp_present_reset(void) { atomic_store(&g_adpf_seq, 0);
     pthread_mutex_lock(&g_tc_mu); g_tc_have = 0; g_tc_wall = g_tc_cpu = g_tc_n = g_tc_cross = 0; pthread_mutex_unlock(&g_tc_mu);   // 新会话不与上一局的最后一次上屏配对
-    pthread_mutex_lock(&g_pmu); g_surf = NULL; g_hz = 0; g_ticket = 0; g_n_shown = g_n_dropped = 0; g_mp_bd_init = 0; memset(g_shown, 0, sizeof g_shown); memset(&g_fseg, 0, sizeof g_fseg); pthread_mutex_unlock(&g_pmu); }
+    pthread_mutex_lock(&g_pmu); g_surf = NULL; g_hz = 0; g_ticket = 0; g_n_shown = g_n_dropped = g_n_nowin = 0; g_mp_bd_init = 0; memset(g_shown, 0, sizeof g_shown); memset(&g_fseg, 0, sizeof g_fseg); pthread_mutex_unlock(&g_pmu); }

@@ -50,7 +50,8 @@ static int g_dl_unread, g_dl_lines;   // 逐笔日志（cls "draw"）：含「�
 static int g_mm_lines; static char g_mm_last[200];   // #1810：「贴图类型不符」行数与最近一行
 static char g_spill_line[300]; static const char *g_cs_note_stub;   // spill 派发日志行（回放层，cls "replay"）/ 后端给的「没走出库」原因替身
 const char *nvk_shader_cs_lib_note(const uint8_t key[8]) { (void)key; return g_cs_note_stub; }   // 弱符号的真实现在 nvk_shader.c；这里给回放核心用例一个可控替身
-void nvn_plat_log(int level, const char *cls, const char *text) { if (cls && text && !strcmp(cls, "replay") && strstr(text, "spill 派发")) snprintf(g_spill_line, sizeof g_spill_line, "%s", text); if (cls && text && !strcmp(cls, "tex") && strstr(text, "贴图类型不符")) { g_mm_lines++; snprintf(g_mm_last, sizeof g_mm_last, "%s", text); } if (cls && text && !strcmp(cls, "draw")) { if (strstr(text, "读不到")) g_dl_unread++; if (strstr(text, " 存")) g_dl_lines++; } if (cls && !strcmp(cls, "tex-reupload-summary")) { snprintf(g_tdiag_summary, sizeof g_tdiag_summary, "%s", text); g_tdiag_summaries++; return; } if (cls && !strcmp(cls, "tex-reupload")) { if (g_tdiag_n < 32) snprintf(g_tdiag_lines[g_tdiag_n], 320, "%s", text); g_tdiag_n++; return; } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "类型 3 句柄的采样器号")) { g_csd_lines++; snprintf(g_csd_line, sizeof g_csd_line, "%s", text); } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "常量缓冲句柄指向没登记的贴图号")) { g_ubo_zero_lines++; snprintf(g_ubo_zero_line, sizeof g_ubo_zero_line, "%s", text); } if (cls && !strcmp(cls, "poolstats")) { if (g_ps_n < 8) snprintf(g_ps_lines[g_ps_n], 320, "%s", text); g_ps_n++; return; } if(level == NVN_PLAT_LOG_RED && strstr(text,"后续不同原因详情省略（最多8）"))g_arena_truncated_lines++; if (level == NVN_PLAT_LOG_RED && strstr(text,"arena_alloc_failed rc=")) { if(g_arena_detail_lines<32)snprintf(g_arena697_lines[g_arena_detail_lines],256,"%s",text); g_arena_detail_lines++; snprintf(g_arena_detail,sizeof g_arena_detail,"%s",text); } if (level == NVN_PLAT_LOG_RED && text && strstr(text, "图形管线建失败")) { g_pf_red++; snprintf(g_pf_last, sizeof g_pf_last, "%s", text); } if (cls && text && !strcmp(cls, "snap") && level != NVN_PLAT_LOG_RED) snprintf(g_snap_info, sizeof g_snap_info, "%s", text); if (level == NVN_PLAT_LOG_RED) { g_red_lines++; g_red_play += text && strstr(text, "帧回放") != NULL; if (text && strstr(text, "只在 GPU 上的贴图读不回：序号")) { g_red_unread++; g_red_unread_frec += !strncmp(text, "【红】帧录：", strlen("【红】帧录：")); } memcpy(g_prev_red, g_last_red, sizeof g_prev_red); snprintf(g_last_red, sizeof g_last_red, "%s", text); } }
+static int g_nowin_lines;   // 上屏没有窗口时的普通日志行数（t_present_no_window）
+void nvn_plat_log(int level, const char *cls, const char *text) { if (level == NVN_PLAT_LOG_INFO && cls && text && !strcmp(cls, "present") && strstr(text, "没有窗口可上屏")) g_nowin_lines++; if (cls && text && !strcmp(cls, "replay") && strstr(text, "spill 派发")) snprintf(g_spill_line, sizeof g_spill_line, "%s", text); if (cls && text && !strcmp(cls, "tex") && strstr(text, "贴图类型不符")) { g_mm_lines++; snprintf(g_mm_last, sizeof g_mm_last, "%s", text); } if (cls && text && !strcmp(cls, "draw")) { if (strstr(text, "读不到")) g_dl_unread++; if (strstr(text, " 存")) g_dl_lines++; } if (cls && !strcmp(cls, "tex-reupload-summary")) { snprintf(g_tdiag_summary, sizeof g_tdiag_summary, "%s", text); g_tdiag_summaries++; return; } if (cls && !strcmp(cls, "tex-reupload")) { if (g_tdiag_n < 32) snprintf(g_tdiag_lines[g_tdiag_n], 320, "%s", text); g_tdiag_n++; return; } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "类型 3 句柄的采样器号")) { g_csd_lines++; snprintf(g_csd_line, sizeof g_csd_line, "%s", text); } if (level == NVN_PLAT_LOG_INFO && text && strstr(text, "常量缓冲句柄指向没登记的贴图号")) { g_ubo_zero_lines++; snprintf(g_ubo_zero_line, sizeof g_ubo_zero_line, "%s", text); } if (cls && !strcmp(cls, "poolstats")) { if (g_ps_n < 8) snprintf(g_ps_lines[g_ps_n], 320, "%s", text); g_ps_n++; return; } if(level == NVN_PLAT_LOG_RED && strstr(text,"后续不同原因详情省略（最多8）"))g_arena_truncated_lines++; if (level == NVN_PLAT_LOG_RED && strstr(text,"arena_alloc_failed rc=")) { if(g_arena_detail_lines<32)snprintf(g_arena697_lines[g_arena_detail_lines],256,"%s",text); g_arena_detail_lines++; snprintf(g_arena_detail,sizeof g_arena_detail,"%s",text); } if (level == NVN_PLAT_LOG_RED && text && strstr(text, "图形管线建失败")) { g_pf_red++; snprintf(g_pf_last, sizeof g_pf_last, "%s", text); } if (cls && text && !strcmp(cls, "snap") && level != NVN_PLAT_LOG_RED) snprintf(g_snap_info, sizeof g_snap_info, "%s", text); if (level == NVN_PLAT_LOG_RED) { g_red_lines++; g_red_play += text && strstr(text, "帧回放") != NULL; if (text && strstr(text, "只在 GPU 上的贴图读不回：序号")) { g_red_unread++; g_red_unread_frec += !strncmp(text, "【红】帧录：", strlen("【红】帧录：")); } memcpy(g_prev_red, g_last_red, sizeof g_prev_red); snprintf(g_last_red, sizeof g_last_red, "%s", text); } }
 static int g_flag_finish_lag;   // 用例设：开关 nvk_finish_lag 的值
 static int g_flag_spill = 1;    // 用例设：开关 nvk_spill（缺省同产品：开）
 static int g_flag_sync_lag;     // 用例设：开关 nvk_sync_lag 的值（产品缺省：鸿蒙 6、其他平台 1；用例固定 0，测的是「真等」这条契约）
@@ -13117,6 +13118,18 @@ static void t_present_cpatch_aspect(void) {
     rp_present_set_surface(NULL, 0); nvn_be_tex_release(&t); pass_fresh(); rp_present_reset();
 }
 
+// 没有窗口时上屏（切后台；回前台时新窗口已交给渲染线程、还没接上，026f024f8 U7）：丢掉这一帧、照常回票号，不记「未接」、不报红，
+//   只打一行普通日志（首帧，之后每 600 帧一行）。修前记成 nvn unimpl「present no_window」红行
+static void t_present_no_window(void) {
+    pass_fresh(); rp_present_reset(); rp_present_set_surface(NULL, 0);
+    tex_t t = mk_tex(74, 0, NVN_FORMAT_RGBA8, 64, 64, 1, 0);
+    const uint64_t un0 = nvn_unimpl_count("present", "no_window"); const int red0 = g_red_lines; g_nowin_lines = 0;
+    for (int i = 0; i < 601; i++) nvn_be_present(&t, 0, NULL);
+    printf("present no window: unimpl=%llu red=%d info_lines=%d expected 0/0/2\n", (unsigned long long)(nvn_unimpl_count("present", "no_window") - un0), g_red_lines - red0, g_nowin_lines);
+    CHECK(nvn_unimpl_count("present", "no_window") == un0 && g_red_lines == red0 && g_nowin_lines == 2);
+    nvn_be_tex_release(&t); pass_fresh(); rp_present_reset();
+}
+
 // 上屏线程 CPU（rp_present_tc_note / _take）：只把同一线程相邻两次上屏配对；第一次没有起点不计；跨线程、时间倒退的记成不计样本；
 // 取走即清零、起点保留；会话 reset 清起点。修前（没有这项）：新层没有任何「墙钟 vs 线程 CPU」读数（#1501 差距 9）。
 static void *tc_other_thread(void *p) { (void)p; rp_present_tc_note(500, 7); return NULL; }
@@ -13140,13 +13153,13 @@ static void t_present_thread_cpu(void) {
     rp_present_tc_take(tc); CHECK(tc[2] == 0 && tc[3] == 0);
     rp_present_reset();
 }
-static void t_present(void) {   // 上屏：没有窗口按丢帧报；有窗口时取图、按比例贴合、呈现；交换链过期先重建
+static void t_present(void) {   // 上屏：没有窗口按丢帧报（不记未接）；有窗口时取图、按比例贴合、呈现；交换链过期先重建
     g_fl_presents = 0;
     pass_fresh(); rp_present_reset(); g_diag_frames = 0; memset(g_acq_script, 0, sizeof g_acq_script); g_acq_i = g_rebuilds = g_presents = 0;
     tex_t t = mk_tex(71, 0, NVN_FORMAT_RGBA8, 640, 360, 1, 0);
     CHECK(nvn_be_has_window() == 0 && nvn_be_display_hz() == 0);
     uint64_t k1 = nvn_be_present(&t, 0, NULL);
-    CHECK(k1 == 1 && nvn_be_presented_time(1) == -1 && g_presents == 0 && nvn_unimpl_count("present", "no_window") == 1);
+    CHECK(k1 == 1 && nvn_be_presented_time(1) == -1 && g_presents == 0 && nvn_unimpl_count("present", "no_window") == 0);   // 丢帧照报（票号回 -1），不记「未接」（t_present_no_window）
     CHECK(g_diag_frames == 0);
     CHECK(nvn_be_presented_time(2) == 0);                           // 还没发出的票：没结果
     rp_present_set_surface(&g_fake_surf, 120);
@@ -15833,6 +15846,7 @@ int main(int argc, char **argv) {
     t_present(); t_present_adpf();
     { uint64_t tc[4]; rp_present_tc_take(tc); CHECK(tc[2] + tc[3] >= 1); }   // 真上屏路径接上了：t_present 里多次成功上屏至少配出一个样本
     t_present_cpatch_aspect();
+    t_present_no_window();
     t_framelog_fence();
     t_view_pin();
     t_view_storage_key();
