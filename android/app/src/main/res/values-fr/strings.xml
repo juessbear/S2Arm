@@ -524,6 +524,7 @@
     <string name="snap_result_elsewhere">Cette fois, le jeu n’a pas pu être replacé à l’emplacement mémoire qu’il avait lors de la sauvegarde. Quittez complètement le jeu, rouvrez-le et réessayez ; l’instantané est toujours là.</string>
     <string name="snap_result_broken">Cet instant est illisible (la sauvegarde n’a peut-être pas été terminée). Le jeu a démarré normalement.</string>
     <string name="snap_result_midway">Le retour à cet instant a échoué. Rouvrez le jeu ; si votre sauvegarde pose problème, une copie de sauvegarde se trouve dans snap_save_backup.</string>
+    <string name="snap_save_killed">La dernière fois, le système a fermé le jeu pendant la sauvegarde de cet instant : il n’a pas été sauvegardé.</string>
     <!-- 游戏库设置：即时存档开关（iOS settings.toggle.snapshot / settings.snapshot.note 原文，与游戏内菜单同一个开关文件） -->
     <string name="snap_setting">Instantanés de sauvegarde rapide</string>
     <string name="snap_setting_note">Pour tous les jeux : enregistrez le moment présent et revenez-y plus tard. S’applique au prochain lancement d’un jeu.</string>

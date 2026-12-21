@@ -524,6 +524,7 @@
     <string name="snap_result_elsewhere">這次沒能把遊戲放回存的時候的記憶體位置。完全結束後重新打開遊戲再試一次；快照還在。</string>
     <string name="snap_result_broken">這一刻讀不了（可能存的時候沒存完）。遊戲照常開始了。</string>
     <string name="snap_result_midway">回到這一刻沒成功，請重新打開遊戲；如果存檔有問題，存檔備份在 snap_save_backup。</string>
+    <string name="snap_save_killed">上次存這一刻時遊戲被系統結束了，這一刻沒存上</string>
     <!-- 游戏库设置：即时存档开关（iOS settings.toggle.snapshot / settings.snapshot.note 原文，与游戏内菜单同一个开关文件） -->
     <string name="snap_setting">即時快照</string>
     <string name="snap_setting_note">所有遊戲共用：可在遊戲中存下這一刻、之後回到這裡。下次啟動遊戲時生效。</string>

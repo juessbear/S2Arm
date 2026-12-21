@@ -15,6 +15,10 @@ final class SnapEntry {
     static final String MODE_FILE = "snapshot.mode";
     static final String DIR = "snapshot";
     static final String RESULT_FILE = "snap_result.tsv";
+    /** 存档在跑的标记（statePath 下，和快照同一组 snapshot* 名字，删游戏时一起删）：发请求前写、内容是请求时刻；
+     *  拿到结果或我们自己正常收局时删。下次开游戏还在 = 上一局存到一半被结束了（a76db89f8 U7：系统杀掉了存档中的进程）。 */
+    static final String SAVING_FILE = DIR + ".saving";
+    /** 缺省关：026f024f8 P1/P2 每款开关各 3 局取中位，PICO PARK 每帧 CPU 8.65 → 9.11 ms（+5.37%），超 5% 门槛。 */
     static final boolean DEFAULT_ON = false;
 
     private SnapEntry() {}
@@ -93,6 +97,24 @@ final class SnapEntry {
             case "恢复中途失败": return Outcome.MIDWAY;
             default: return Outcome.UNKNOWN;
         }
+    }
+    private static File savingFile(File dir) { return new File(dir.getParentFile(), SAVING_FILE); }
+    static void markSaving(File dir, long at) throws IOException { Files.write(savingFile(dir).toPath(), ("v1\t" + at + "\n").getBytes(StandardCharsets.UTF_8)); }
+    static void clearSaving(File dir) { //noinspection ResultOfMethodCallIgnored: 不在也是要的状态
+        savingFile(dir).delete();
+    }
+    /** 开游戏时调一次：有标记就删掉（只说一次）。回 true = 上一局存到一半被结束、这一刻没存上；
+     *  快照不比请求旧（存完了，只是结果还没读到进程就没了）或标记读不懂，回 false。 */
+    static boolean takeKilledSave(File dir) {
+        File f = savingFile(dir);
+        String t = read(f);
+        if (t == null) return false;
+        clearSaving(dir);
+        String[] p = t.trim().split("\t");
+        long at;
+        try { if (p.length != 2 || !p[0].equals("v1")) return false; at = Long.parseLong(p[1]); }
+        catch (NumberFormatException bad) { return false; }
+        return when(dir) < at;
     }
     static long when(File dir) { // 同 ios/vpad.m snap_thumb：thumb.png、a_last.png，最后 manifest.tsv
         for (String n : new String[] {"thumb.png", "a_last.png", "manifest.tsv"}) {

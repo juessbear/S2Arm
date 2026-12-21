@@ -546,6 +546,7 @@
     <string name="snap_result_elsewhere">This time the game couldn’t be put back at the memory location it had when the moment was saved. Close the game completely, open it again and try once more; the snapshot is still there.</string>
     <string name="snap_result_broken">This moment can’t be read (saving may not have finished). The game started as usual.</string>
     <string name="snap_result_midway">Going back to this moment didn’t work. Please open the game again; if your save has a problem, a save backup is in snap_save_backup.</string>
+    <string name="snap_save_killed">Last time, the system closed the game while this moment was being saved, so it wasn’t saved.</string>
     <!-- 游戏库设置：即时存档开关（iOS settings.toggle.snapshot / settings.snapshot.note 原文，与游戏内菜单同一个开关文件） -->
     <string name="snap_setting">Quick save snapshots</string>
     <string name="snap_setting_note">Applies to every game: save the current moment in a game and come back to it later. Takes effect next time you start a game.</string>

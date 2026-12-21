@@ -524,6 +524,7 @@
     <string name="snap_result_elsewhere">Esta vez no se pudo colocar el juego en la misma posición de memoria que tenía al guardar. Cierra el juego por completo, vuelve a abrirlo e inténtalo otra vez; la instantánea sigue ahí.</string>
     <string name="snap_result_broken">Este momento no se puede leer (puede que no terminara de guardarse). El juego empezó con normalidad.</string>
     <string name="snap_result_midway">No se pudo volver a este momento. Vuelve a abrir el juego; si tu partida tiene algún problema, hay una copia de seguridad en snap_save_backup.</string>
+    <string name="snap_save_killed">La última vez, el sistema cerró el juego mientras se guardaba este momento, así que no se guardó.</string>
     <!-- 游戏库设置：即时存档开关（iOS settings.toggle.snapshot / settings.snapshot.note 原文，与游戏内菜单同一个开关文件） -->
     <string name="snap_setting">Instantáneas de guardado rápido</string>
     <string name="snap_setting_note">Para todos los juegos: guarda el momento actual y vuelve a él más tarde. Se aplica la próxima vez que inicies un juego.</string>

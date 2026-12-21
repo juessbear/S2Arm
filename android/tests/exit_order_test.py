@@ -163,6 +163,8 @@ public class ExitOrderFixture extends ParentActivity {
     boolean gameMode=true, gameStopping, snapRelaunching;
     static final long SNAP_NONE = Long.MIN_VALUE;
     long snapSaveBefore = SNAP_NONE, snapSaveDeadline;
+    int snapClears;   // snapClearSaving 次数（U7-B 标记）：我们自己正常收局、存档结果到了才删
+    void snapClearSaving() { ++snapClears; }
     long host=7;
     Session gameSession;
     TouchPad touchPad=new TouchPad();
@@ -226,6 +228,7 @@ public class ExitOrderFixture extends ParentActivity {
             "cold finish must mark the session end, then admit native exit before scheduling fallback");
         check(!cold.getIntent().hasExtra("s2arm.finish"),"cold finish extra must be consumed");
         check(cold.gameStopping && cold.host==7 && NativeBridge.lastNormal,"stop must latch admission without freeing host");
+        check(cold.snapClears==1, "a clean stop of our own clears the mid-save mark");
 
         ExitOrderFixture live=fresh(); live.gameSession=new Session();
         android.content.Intent command=new android.content.Intent().put("s2arm.finish",true);
@@ -284,6 +287,7 @@ public class ExitOrderFixture extends ParentActivity {
         destroyed.onDestroy();
         check(events.equals(List.of("session_stop","native_stop_admitted","fallback_queued","library_close"))
                 && destroyed.host==0 && NativeBridge.destroys==0 && !NativeBridge.lastNormal, "destroy admits native stop before closing library");
+        check(destroyed.snapClears==0, "a system destroy is not a clean stop of our own: the mid-save mark stays");
         // a76db89f8 U7：存档途中 activity 被系统销毁（task 被裁）：先留着原生会话、前台服务和 host，存完（结果计数变了）再走原生优先的收局
         ExitOrderFixture saving=fresh(); saving.gameSession=new Session(); saving.snapSaveBefore=5; saving.snapSaveDeadline=1000L+120000; NativeBridge.result=5;
         saving.onDestroy();
@@ -295,10 +299,12 @@ public class ExitOrderFixture extends ParentActivity {
         check(NativeBridge.stops==1 && saving.host==0 && saving.gameStopping && GameSessionService.ended && !NativeBridge.lastNormal
                 && saving.snapSaveBefore==SNAP_NONE && events.contains("session_stop") && events.get(events.size()-1).equals("fallback_queued"),
             "save finished: same native-first stop as an ordinary destroy");
+        check(saving.snapClears==1, "save result arrived after destroy: the mid-save mark is cleared");
         ExitOrderFixture late=fresh(); late.gameSession=new Session(); late.snapSaveBefore=5; late.snapSaveDeadline=1000L+500; NativeBridge.result=5;
         late.onDestroy();
         android.os.SystemClock.nowMs=1000L+500; deferred.remove(0).run();
         check(NativeBridge.stops==1 && late.host==0, "save past its deadline: stop the session anyway");
+        check(late.snapClears==0, "save still running at the deadline: the mid-save mark stays for the next launch");
         ExitOrderFixture stoppingSave=fresh(); stoppingSave.gameSession=new Session(); stoppingSave.snapSaveBefore=5; stoppingSave.gameStopping=true;
         stoppingSave.onDestroy();
         check(events.equals(List.of("library_close")) && stoppingSave.host==0 && deferred.isEmpty(), "player already exiting during a save: no wait (U8 unchanged)");

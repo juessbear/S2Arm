@@ -150,7 +150,8 @@ final class GameLibrary {
         if (saves) return new File[] {GameSession.saveRoot(context.getFilesDir(), titleId)};
         File state = GameSession.statePath(context.getFilesDir(), titleId);
         return new File[] {new File(state, GameMods.DIR), new File(state, GameSession.CHEATS_DIR),
-                           new File(state, SnapEntry.DIR), new File(state, SnapEntry.DIR + ".new"), new File(state, SnapEntry.DIR + ".old")};
+                           new File(state, SnapEntry.DIR), new File(state, SnapEntry.DIR + ".new"), new File(state, SnapEntry.DIR + ".old"),
+                           new File(state, SnapEntry.SAVING_FILE)};
     }
 
     /** 删一款游戏（游戏库长按「删除游戏」）：排在 worker 上，和扫描 / 导入串行；mod 和金手指跟着删，saves 为 false 时存档不动（见 GameInstall.uninstall）。 */

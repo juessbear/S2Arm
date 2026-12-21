@@ -115,6 +115,27 @@ def problems(src):
     need('NativeBridge.snapResult()' in sa and 'deadline' in sa and 'postDelayed(this, 250)' in sa
          and 0 <= sa.find('stopGame("activity destroyed", false);') < sa.find('host = 0;'),
          'save survives destroy: stopAfterSave polls the save result until it changes or the deadline, then stops the game')
+    # 存到一半被结束（U7-B）：发请求前写标记、拿到结果或自己正常收局时删；下次开游戏（不是恢复局）读一次，没存上才说
+    need(0 <= sv.find('SnapEntry.markSaving(dir, System.currentTimeMillis())') < sv.find('NativeBridge.snapRequestSave(')
+         < sv.find('if (rc != 0) SnapEntry.clearSaving(dir);') < sv.find('if (rc == -2)'),
+         'killed save notice: snapSave marks the save before the request and clears it when the request is refused')
+    sw_hit = sw.find('if (now != before) {')
+    need(sw_hit >= 0 and 'SnapEntry.clearSaving(' in sw[sw_hit:sw.find('return;', sw_hit)],
+         'killed save notice: snapWatch clears the mark when the result arrives')
+    ch = sa.find('if (now != before) snapClearSaving();')
+    need(0 <= ch < sa.find('stopGame("activity destroyed", false);'),
+         'killed save notice: stopAfterSave clears the mark only when the save result arrived')
+    sg = code(body(src['main'], 'private void stopGame(String why, boolean normal, boolean cleanEnd)'))
+    need('if (cleanEnd) snapClearSaving();' in sg, 'killed save notice: a clean stop of our own clears the mark')
+    rr = main.find('if (gameMode && !snapRestoring) readSnapResult();')
+    need(0 <= rr < main.find('if (gameMode && !snapRestoring) readSnapKilled();'),
+         'killed save notice: onCreate reads the mark after the restore result, not in a restore process')
+    rk = code(body(src['main'], 'private void readSnapKilled()'))
+    need(0 <= rk.find('SnapEntry.takeKilledSave(') < rk.find('snapNotice(R.string.snap_save_killed)'),
+         'killed save notice: readSnapKilled consumes the mark and shows the notice only when the save was cut off')
+    need(all('name="snap_save_killed"' in src[k] for k in ('en', 'zh', 'hant', 'es', 'fr', 'ja')),
+         'killed save notice: snap_save_killed in all six languages')
+    need('new File(state, SnapEntry.SAVING_FILE)' in src['games'], 'killed save notice: deleting a game also deletes the mark')
     # 构造期的开关来源行 / 确定基址行：会话日志开了以后补打（s2a_selfcheck 在会话日志开了之后跑，打「Android 自检」那行之后补）
     sc = code(body(src['selfcheck'], 'int s2a_selfcheck(void)'))
     need(0 <= sc.find('LOG("Android 自检：持有窗口') < sc.find('s2a_snap_addr_report()'),
@@ -543,6 +564,9 @@ class SnapEntryWiringTest(unittest.TestCase):
     def test_save_survives_destroy(self):
         self.assertEqual([b for b in problems(self.sources()) if b.startswith('save survives destroy')], [])
 
+    def test_killed_save_notice(self):
+        self.assertEqual([b for b in problems(self.sources()) if b.startswith('killed save notice')], [])
+
     def test_restore_stop_quiet(self):
         self.assertEqual([b for b in problems(self.sources()) if b.startswith('restore stop is quiet')], [])
 
@@ -651,6 +675,12 @@ class SnapEntryWiringTest(unittest.TestCase):
             ('main', 'boolean saving = gameMode && !gameStopping && host != 0 && snapSaveBefore != SNAP_NONE;', 'boolean saving = false;', 'save survives destroy: onDestroy keeps'),
             ('main', '        if (!saving) host = 0;', '        host = 0;', 'save survives destroy: onDestroy keeps'),
             ('main', 'h.postDelayed(this, 250); return;', 'return;', 'save survives destroy: stopAfterSave polls'),
+            ('main', '        if (rc != 0) SnapEntry.clearSaving(dir);\n', '', 'killed save notice: snapSave marks'),
+            ('main', 'if (now != before) snapClearSaving();', 'snapClearSaving();', 'killed save notice: stopAfterSave clears'),
+            ('main', 'if (cleanEnd) snapClearSaving();', '', 'killed save notice: a clean stop'),
+            ('main', 'if (gameMode && !snapRestoring) readSnapKilled();', 'if (gameMode) readSnapKilled();', 'killed save notice: onCreate reads'),
+            ('ja', 'name="snap_save_killed"', 'name="snap_save_killed_x"', 'killed save notice: snap_save_killed in all six'),
+            ('games', 'new File(state, SnapEntry.SAVING_FILE)', 'new File(state, SnapEntry.DIR)', 'killed save notice: deleting a game'),
         ]:
             with self.subTest(mutant=key + ': ' + want):
                 src = self.sources()

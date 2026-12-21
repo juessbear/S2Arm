@@ -294,6 +294,8 @@ public class MainActivity extends Activity
         }
         // 上一个进程恢复中途失败（随后直接退出）或核对没过后被杀，结果留在 snap_result.tsv，这次起来读
         if (gameMode && !snapRestoring) readSnapResult();
+        // 上一局存到一半被结束（系统杀掉了存档中的进程，不是我们自己收的局）：说一次「这一刻没存上」；恢复局不读，留给下次普通打开
+        if (gameMode && !snapRestoring) readSnapKilled();
         // 即时存档恢复调试入口：S2A_SNAP_RESTORE 必须在装载原生库（loadRuntime）之前写进进程环境
         if (gameMode && state == null && !snapRestoring) {   // 只在全新启动时处理：进程被杀后系统带原 intent 重建 Activity（state 非 null），重复处理会再回滚一次存档
             String snapExtra = getIntent().getStringExtra(DebugSnapRestore.EXTRA);
@@ -884,6 +886,7 @@ public class MainActivity extends Activity
         gameStopping = true;
         GameSessionService.end();
         if (cleanEnd && host != 0) sessionMark(LastSession.ENDING);
+        if (cleanEnd) snapClearSaving();   // 我们自己正常收的局（玩家退出、游戏退出、回到这一刻）：存到一半也不算「被系统结束」，下次不提示
         if (frameRate != null) frameRate.setResumed(false);
         saveAtomicProbe.removeCallbacks(saveAtomicSample);
         if (gameAudioFocus != null) gameAudioFocus.pause();
@@ -1854,8 +1857,12 @@ public class MainActivity extends Activity
         if (dir == null || host == 0) return;
         long before = NativeBridge.snapResult();   // 先记结果计数，再发请求：存完 snapResult 变了才算这一次的
         long prevBytes = SnapEntry.bytes(dir);   // 上一份快照的大小，存失败时拿来对剩余空间
+        // 存到一半被结束的标记（U7-B）：发请求前写（快照截图在请求之后写，存完的快照不会比它旧），拿到结果或自己正常收局时删
+        try { SnapEntry.markSaving(dir, System.currentTimeMillis()); }
+        catch (java.io.IOException error) { Log.w("S2Arm", "Snapshot save mark not written", error); }
         int rc = NativeBridge.snapRequestSave(dir.getPath());
         Log.i("S2Arm", "Snapshot save requested rc=" + rc);
+        if (rc != 0) SnapEntry.clearSaving(dir);
         if (rc == -2) { snapToast(R.string.snap_busy); return; }
         if (rc == -3) { snapNotice(R.string.snap_not_saved_logcap); return; }
         if (rc != 0) { snapToast(R.string.snap_not_saved); return; }
@@ -1880,6 +1887,7 @@ public class MainActivity extends Activity
                 Log.i("S2Arm", now == before ? "Snapshot save still running at its deadline after activity destroy: stopping the session"
                     : "Snapshot save result ok=" + (now & 1) + " after activity destroy: stopping the session");
                 snapSaveBefore = SNAP_NONE;
+                if (now != before) snapClearSaving();   // 到期限还没存完：标记留着，下次开游戏照实说
                 stopGame("activity destroyed", false);
                 host = 0;
             }
@@ -1893,6 +1901,7 @@ public class MainActivity extends Activity
             long now = NativeBridge.snapResult();
             if (now != before) {
                 snapSaveBefore = SNAP_NONE;
+                SnapEntry.clearSaving(snapDir());
                 Log.i("S2Arm", "Snapshot save result ok=" + (now & 1));
                 if ((now & 1) != 0) {   // Q6-A：提示条自己换成「已存下这一刻（时间）」，2 秒后收起；时间取快照自己的时刻
                     long at = SnapEntry.when(snapDir());
@@ -2109,6 +2118,17 @@ public class MainActivity extends Activity
         }
         return true;
     }
+
+    /** 读并删掉「存档在跑」的标记（SnapEntry.takeKilledSave）：上一局存到一半被结束、这一刻没存上时提示一次。
+     *  存完了、存失败（已当场提示过）、我们自己正常收局（玩家退出 / 游戏退出 / 回到这一刻）都会先删标记，不会走到这里。 */
+    private void readSnapKilled() {
+        File dir = snapDir();
+        if (dir == null || !SnapEntry.takeKilledSave(dir)) return;
+        Log.i("S2Arm", "Snapshot save: the previous session ended in the middle of a save; notice shown");
+        snapNotice(R.string.snap_save_killed);
+    }
+
+    private void snapClearSaving() { File dir = snapDir(); if (dir != null) SnapEntry.clearSaving(dir); }
 
     /** 恢复局：每 1 秒读一次结果，最多 120 秒（引擎没链上时 runtime.c 不写这个文件）。 */
     private void watchSnapResult(int tries) {

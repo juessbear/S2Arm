@@ -115,6 +115,29 @@ public final class SnapEntryTest {
         check(SnapEntry.bytes(d) == 5, "bytes after rm");
         check(SnapEntry.bytes(new File(tmp, "nope")) == 0, "bytes missing dir");
 
+        // 存到一半被结束（U7-B）：发请求前写标记（记请求时刻），拿到结果或我们自己正常收局时删；下次开游戏读一次、删掉
+        File st = new File(tmp, "state"); check(st.mkdir(), "mkdir state");
+        File sd = SnapEntry.dir(st), flag = new File(st, SnapEntry.SAVING_FILE);
+        check(SnapEntry.SAVING_FILE.startsWith(SnapEntry.DIR), "saving flag is a snapshot* name (deleted with the game's snapshots)");
+        check(!SnapEntry.takeKilledSave(sd), "no flag -> nothing to say");
+        SnapEntry.markSaving(sd, 5000000L);
+        check(flag.isFile(), "markSaving writes the flag");
+        SnapEntry.clearSaving(sd);
+        check(!flag.exists() && !SnapEntry.takeKilledSave(sd), "clearSaving removes it: nothing to say");
+        SnapEntry.markSaving(sd, 5000000L);
+        check(SnapEntry.takeKilledSave(sd), "flag left, no snapshot -> the save was cut off");
+        check(!flag.exists() && !SnapEntry.takeKilledSave(sd), "said once: flag consumed");
+        check(sd.mkdir(), "mkdir snapshot");
+        File sth = new File(sd, "thumb.png"); write(sth, "t");
+        check(sth.setLastModified(4000000L), "older snapshot");
+        SnapEntry.markSaving(sd, 5000000L);
+        check(SnapEntry.takeKilledSave(sd) && !flag.exists(), "only an older snapshot -> the save was cut off");
+        check(sth.setLastModified(5000000L), "snapshot as new as the request");
+        SnapEntry.markSaving(sd, 5000000L);
+        check(!SnapEntry.takeKilledSave(sd) && !flag.exists(), "snapshot not older than the request -> it finished (killed before the result was read): nothing to say");
+        write(flag, "garbage");
+        check(!SnapEntry.takeKilledSave(sd) && !flag.exists(), "unreadable flag -> nothing to say, consumed");
+
         System.out.println("SnapEntryTest: " + checks + " checks ok");
     }
 }
