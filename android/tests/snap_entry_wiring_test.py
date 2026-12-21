@@ -18,18 +18,22 @@ import re
 import subprocess
 import sys
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from app_ui_wiring_test import body, code, strings  # noqa: E402
 
 ANDROID = Path(__file__).resolve().parents[1]
+A = '{http://schemas.android.com/apk/res/android}'
 FILES = {'bridge': ANDROID / 'native/bridge.cpp', 'java': ANDROID / 'app/src/main/java/org/s2arm/android/NativeBridge.java',
          'snapshot': ANDROID.parent / 'runtime/src/snapshot.c', 'main': ANDROID / 'app/src/main/java/org/s2arm/android/MainActivity.java',
          'en': ANDROID / 'app/src/main/res/values/strings.xml', 'zh': ANDROID / 'app/src/main/res/values-zh/strings.xml',
          'lib': ANDROID / 'app/src/main/java/org/s2arm/android/LibraryActivity.java', 'games': ANDROID / 'app/src/main/java/org/s2arm/android/GameLibrary.java',
          'es': ANDROID / 'app/src/main/res/values-es/strings.xml', 'fr': ANDROID / 'app/src/main/res/values-fr/strings.xml',
-         'ja': ANDROID / 'app/src/main/res/values-ja/strings.xml', 'hant': ANDROID / 'app/src/main/res/values-b+zh+Hant/strings.xml'}
+         'ja': ANDROID / 'app/src/main/res/values-ja/strings.xml', 'hant': ANDROID / 'app/src/main/res/values-b+zh+Hant/strings.xml',
+         'manifest': ANDROID / 'app/src/main/AndroidManifest.xml', 'styles': ANDROID / 'app/src/main/res/values/styles.xml',
+         'relaunch': ANDROID / 'app/src/main/java/org/s2arm/android/SnapRelaunchActivity.java'}
 # Java 声明 → (引擎函数, 诊断段回值)；snapResult 只读 g_snap_result，没有引擎函数
 JNI = {'snapMenuState': ('s2a_snap_menu_state', '-1'), 'snapRequestSave': ('s2a_snap_request_save', '-1'), 'snapResult': ('g_snap_result', '0'),
        'snapSaveChanged': ('s2a_snap_save_changed', '-1'), 'snapDelete': ('s2a_snap_delete', '-1')}
@@ -295,22 +299,49 @@ def restore_problems(src):
     stop = now.find('stopGame("snapshot restore", true)')
     write, move, result, start = now.find('SnapEntry.requestText(nonce, titleId, rollback)'), now.find('Files.move('), now.find('SnapEntry.RESULT_FILE'), now.find('startActivity(')
     need(stop >= 0 and 0 <= write < move < stop and 0 <= result < stop and 0 <= start < stop and 'SnapEntry.REQUEST_FILE' in now
-         and 'UUID.randomUUID()' in now and '.putExtra(SnapEntry.EXTRA, nonce)' in now and 'MainActivity.class' in now,
-         'request before stop: snapRestoreNow writes the request (tmp + move), deletes the old result and starts MainActivity before stopGame')
+         and 'UUID.randomUUID()' in now and '.putExtra(SnapEntry.EXTRA, nonce)' in now and 'setClass(this, SnapRelaunchActivity.class)' in now and 'MainActivity.class' not in now,
+         'request before stop: snapRestoreNow writes the request (tmp + move), deletes the old result and starts SnapRelaunchActivity before stopGame')
+    guard = now[now.rfind('try {', 0, start):stop] if 0 <= start < stop else ''
+    need(re.search(r'try \{ startActivity\(i\); \}\s*catch \(RuntimeException', guard) is not None and 'R.string.snap_restore_failed' in guard
+         and 'request.delete()' in guard and 'return;' in guard, 'request before stop: a failed startActivity deletes the request, says snap_restore_failed and does not stop the game')
     catch = now[now.find('catch (java.io.IOException'):start] if 0 <= now.find('catch (java.io.IOException') < start else ''
     need('R.string.snap_restore_failed' in catch and 'return;' in catch, 'request before stop: a failed write says snap_restore_failed and does not stop the game')
     need(all(k in now for k in ('removeExtra(GameResume.EXTRA)', 'removeExtra(GameActivity.SWITCH_EXTRA)', 'FLAG_ACTIVITY_NEW_TASK'))
-         and 'Snapshot restore requested' in now, 'request before stop: the forwarded intent drops GameResume / SWITCH, is NEW_TASK, and is logged')
+         and 'Snapshot restore relaunch requested (rollback=" + rollback + ")' in now and 'Snapshot restore requested' not in now,
+         'request before stop: the forwarded intent drops GameResume / SWITCH, is NEW_TASK, and is logged as relaunch requested')
     # 主进程等旧 :game 退出
+    page = create.find('if (this instanceof SnapRelaunchActivity) {')
+    pb = code(body(create, 'if (this instanceof SnapRelaunchActivity) {')) if page >= 0 else ''
+    need(0 <= page < create.find('if (!gameMode) {') and 'getIntent().hasExtra(SnapEntry.EXTRA)' in pb and 'snapRelaunch(titleId, 0)' in pb
+         and 'finish()' in pb and pb.rstrip('}').rstrip().endswith('return;'),
+         'wait old process: only SnapRelaunchActivity hands a SnapEntry.EXTRA launch to snapRelaunch (otherwise finishes) and returns before any other start-up')
     branch = create[create.find('if (!gameMode) {'):load]
     snap, fwd = branch.find('getIntent().hasExtra(SnapEntry.EXTRA)'), branch.find('forwardToGame(titleId, false)')
-    need(0 <= snap < fwd and re.search(r'snapRelaunch\(titleId, 0\);\s*return;', branch[snap:fwd]) is not None,
-         'wait old process: the non-game branch hands a SnapEntry.EXTRA launch to snapRelaunch and returns before forwarding')
+    need(0 <= snap < fwd and 'getIntent().removeExtra(SnapEntry.EXTRA)' in branch[snap:fwd] and 'snapRelaunch(' not in branch,
+         'relaunch page: the exported MainActivity ignores SnapEntry.EXTRA (drops it, logs, starts normally)')
     wait = code(body(src['main'], 'private void snapRelaunch(String titleId, int tries)'))
     need('GameActivity.runningPid(this) == 0' in wait and 'tries >= 40' in wait and 'R.string.snap_relaunch_timeout' in wait
          and re.search(r'postDelayed\(\(\) -> snapRelaunch\(titleId, tries \+ 1\), 500\)', wait) is not None and 'forwardToGame(titleId, true)' in wait
          and 'R.string.snap_relaunching' in wait and 'finish()' in wait[wait.find('tries >= 40'):],
          'wait old process: snapRelaunch polls runningPid every 500 ms, at most 40 times, then forwards fresh or says snap_relaunch_timeout and finishes')
+    tail = wait[wait.find('tries >= 40'):wait.find('tries == 0')] if 0 <= wait.find('tries >= 40') < wait.find('tries == 0') else ''
+    need('AlertDialog.Builder(this)' in tail and '.setMessage(R.string.snap_relaunch_timeout)' in tail and '(d, w) -> finish()' in tail
+         and 'setOnCancelListener(d -> finish())' in tail and 'setCanceledOnTouchOutside(false)' in tail and 'Toast' not in tail,
+         'relaunch page: the 20 s timeout is a dialog (OK / back finish, outside touch does not), not a Toast')
+    first = wait[wait.find('tries == 0'):] if wait.find('tries == 0') >= 0 else ''
+    need('0xCC000000' in first and 'Gravity.CENTER' in first and 'WRAP_CONTENT' in first and 'Color.BLACK' not in first,
+         'relaunch page: the waiting text is a small centred translucent panel, not a full-screen opaque page')
+    acts = {n.attrib.get(A + 'name'): n for n in ET.fromstring(src['manifest']).findall('./application/activity')}
+    act = acts.get('.SnapRelaunchActivity')
+    styles = {n.attrib['name']: {i.attrib['name']: (i.text or '').strip() for i in n.findall('item')} for n in ET.fromstring(src['styles']).findall('style')}
+    theme = styles.get('SnapRelaunchTheme', {})
+    need(act is not None and act.attrib.get(A + 'exported') == 'false' and A + 'process' not in act.attrib and act.attrib.get(A + 'excludeFromRecents') == 'true'
+         and act.attrib.get(A + 'theme') == '@style/SnapRelaunchTheme' and act.attrib.get(A + 'taskAffinity') not in (None, '', '${applicationId}.game')
+         and A + 'screenOrientation' not in act.attrib and theme.get('android:windowIsTranslucent') == 'true'
+         and theme.get('android:windowBackground') == '@android:color/transparent',
+         'relaunch page: manifest declares SnapRelaunchActivity in the main process, not exported, translucent theme, own task, excluded from recents')
+    need(re.search(r'public final class SnapRelaunchActivity extends MainActivity\b', code(src['relaunch'])) is not None,
+         'relaunch page: SnapRelaunchActivity extends MainActivity')
     fw = code(body(src['main'], 'private void forwardToGame(String titleId, boolean fresh)'))
     need(re.search(r'if \(fresh\)[^;]*FLAG_ACTIVITY_NEW_TASK \| android\.content\.Intent\.FLAG_ACTIVITY_CLEAR_TASK', fw) is not None
          and 'GameActivity.launch(this, getIntent(), titleId)' in fw and 'startActivity(' in fw and 'finish()' in fw,
@@ -324,8 +355,12 @@ def restore_problems(src):
     # 菜单「回到…」与确认
     fn = code(body(src['main'], 'private void showTouchMenu()'))
     m = re.search(r'case RESTORE:(.*?)break;', fn, re.S)
-    need(m is not None and 'R.string.snap_restore_at' in m.group(1) and 'SnapEntry.when(snapPath)' in m.group(1)
+    need(m is not None and 'R.string.snap_restore_at' in m.group(1) and 'snapWhen(SnapEntry.when(snapPath))' in m.group(1)
          and 'row.enabled ? this::snapRestoreAsk : null' in m.group(1), 'restore row: RESTORE lists snap_restore_at (snapshot time) and opens snapRestoreAsk')
+    sw = code(body(src['main'], 'private String snapWhen(long at)'))
+    need(re.search(r'if \(!android\.text\.format\.DateUtils\.isToday\(at\)\)\s*flags \|= android\.text\.format\.DateUtils\.FORMAT_SHOW_DATE \| android\.text\.format\.DateUtils\.FORMAT_NUMERIC_DATE;', sw) is not None
+         and 'int flags = android.text.format.DateUtils.FORMAT_SHOW_TIME;' in sw and 'DateUtils.formatDateTime(this, at, flags)' in sw,
+         'restore row: snapWhen shows the time today, short date + time on other days (iOS snap_when_text)')
     ask = code(body(src['main'], 'private void snapRestoreAsk()'))
     t, c, ui = ask.find('new Thread('), ask.find('NativeBridge.snapSaveChanged('), ask.find('runOnUiThread(')
     need(0 <= t < c < ui and 'SnapEntry.restoreWhileOff(' in ask and 'changed != 0' in ask,
@@ -344,7 +379,11 @@ def restore_problems(src):
         m = re.search(r'case %s:(.*?)break;' % o, rd, re.S)
         need(m is not None and k in m.group(1), 'result outcomes: %s says %s' % (o, k))
     m = re.search(r'case NEEDS_CONFIRM:(.*?)break;', rd, re.S)
-    need(m is not None and 'snapRestoreDialog(true, false)' in m.group(1), 'result outcomes: NEEDS_CONFIRM asks again with the save-changed dialog (confirm → snapRestoreNow(true))')
+    need(m is not None and 'snapRestoreDialog(true, !SnapEntry.enabled(getFilesDir()))' in m.group(1),
+         'result outcomes: NEEDS_CONFIRM asks again with the save-changed dialog, with the off note when the switch is off (confirm → snapRestoreNow(true))')
+    m = re.search(r'case OK:(.*?)break;', rd, re.S)
+    need(m is not None and re.search(r'if \(snapRestoring\) snapToast\(R\.string\.snap_restored\)', m.group(1)) is not None,
+         'result outcomes: OK is only said in the restoring process (a leftover OK on a normal start is just logged)')
     need(re.search(r'outcome == SnapEntry\.Outcome\.MIDWAY && snapRestoring\)[^;]*return true;', rd) is not None and rd.find('Outcome.MIDWAY && snapRestoring') < rd.find('.delete()'),
          'result outcomes: MIDWAY seen by the restoring process is kept for the next start (not deleted)')
     need('isEmpty()' in rd and rd.find('isEmpty()') < rd.find('SnapEntry.parseResult('), 'result outcomes: an empty file (engine still writing) is not consumed')
@@ -428,6 +467,9 @@ class SnapEntryWiringTest(unittest.TestCase):
 
     def test_fresh_task(self):
         self.assertEqual(self.restore('fresh task'), [])
+
+    def test_relaunch_page(self):
+        self.assertEqual(self.restore('relaunch page'), [])
 
     def test_new_intent_rejects(self):
         self.assertEqual(self.restore('new intent rejects'), [])
@@ -514,20 +556,27 @@ class SnapEntryWiringTest(unittest.TestCase):
         src0 = self.sources()
         mode = '            try { android.system.Os.setenv("S2A_SNAP_MODE", SnapEntry.modeEnv(SnapEntry.enabled(getFilesDir())), true); }\n'
         fresh = '        if (gameMode && state == null && getIntent().hasExtra(SnapEntry.EXTRA)) {\n'
-        start = '        startActivity(i);\n'
+        start = '        try { startActivity(i); }\n'
         stop = '        stopGame("snapshot restore", true);\n'
         for edits, want in [
             ([(mode, ''), (fresh, fresh + mode)], 'mode env every load'),   # S2A_SNAP_MODE 挪进 state == null
-            ([(start, ''), (stop, stop + start)], 'request before stop'),   # startActivity 挪到 stopGame 之后
+            ([(start, '        try { }\n'), (stop, stop + '        startActivity(i);\n')], 'request before stop'),   # startActivity 挪到 stopGame 之后
             ([('if (tries >= 40) {', 'if (false) {')], 'wait old process'),   # 去掉 40 次上限
             ([(' | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK', '')], 'fresh task'),   # 去掉 CLEAR_TASK
             ([('        if (gameMode && !snapRestoring) readSnapResult();', '')], 'result every start'),   # 删掉 readSnapResult() 调用
+            ([('setClass(this, SnapRelaunchActivity.class)', 'setClass(this, MainActivity.class)')], 'request before stop'),   # 游戏进程起不透明的 MainActivity
+            ([('android:name=".SnapRelaunchActivity" android:exported="false"', 'android:name=".SnapRelaunchActivity" android:exported="true"')], 'relaunch page'),   # 转发页导出
+            ([('<item name="android:windowIsTranslucent">true</item>', '<item name="android:windowIsTranslucent">false</item>')], 'relaunch page'),   # 转发页不透明
+            ([('                    getIntent().removeExtra(SnapEntry.EXTRA);\n', '                    snapRelaunch(titleId, 0);\n                    return;\n')], 'relaunch page'),   # 导出的 MainActivity 认随机串
+            ([('                .setMessage(R.string.snap_relaunch_timeout)', '                .setMessage(R.string.snap_relaunching)'),
+              ('            timeout.show();\n', '            timeout.show();\n            snapToast(R.string.snap_relaunch_timeout);\n')], 'relaunch page'),   # 超时改回 Toast
         ]:
             with self.subTest(mutant='main: ' + want):
                 src = dict(src0)
                 for old, new in edits:
-                    self.assertEqual(src['main'].count(old), 1, old)
-                    src['main'] = src['main'].replace(old, new)
+                    key = 'manifest' if 'android:exported' in old else 'styles' if 'windowIsTranslucent' in old else 'main'
+                    self.assertEqual(src[key].count(old), 1, old)
+                    src[key] = src[key].replace(old, new)
                 bad = restore_problems(src)
                 hit = [x for x in bad if x.startswith(want)]
                 self.assertTrue(hit, 'not red at %r; got %s' % (want, bad))

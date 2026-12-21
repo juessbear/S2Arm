@@ -75,6 +75,13 @@
             android:screenOrientation="${screenOrientation}" tools:ignore="DiscouragedApi"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode" android:enableOnBackInvokedCallback="true">
         </activity>
+        <!-- 即时存档「回到这一刻」的转发页（SnapRelaunchActivity.java）：主进程、不导出；半透明，游戏窗口留在下面只到 onPause，收局时 Surface 不被撤销。
+             单独的 taskAffinity：NEW_TASK 起它时开一个新 task 盖在游戏上，不把游戏库的 task 带到前台（那样游戏窗口会被盖死）。
+             不写 screenOrientation：半透明页跟下面游戏的方向。 -->
+        <activity android:name=".SnapRelaunchActivity" android:exported="false"
+            android:theme="@style/SnapRelaunchTheme" android:taskAffinity="${applicationId}.snaprelaunch"
+            android:excludeFromRecents="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode" />
         <service android:name=".GameSessionService" android:process=":game" android:exported="false"
             android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"

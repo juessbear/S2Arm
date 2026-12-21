@@ -12,6 +12,15 @@
         <item name="android:alertDialogTheme">@style/S2ArmDialogTheme</item>
     </style>
 
+
+    <!-- 即时存档「回到这一刻」转发页（SnapRelaunchActivity）：窗口透明、不压暗、无切换动画，只在中间显示一行「正在回到存下的那一刻…」；对话框照 AppTheme -->
+    <style name="SnapRelaunchTheme" parent="AppTheme">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
     <!-- 系统对话框主题：深色圆角卡片，取值逐项对应 iOS 端 shell/Sources/ShellUI/ShellStyle.swift
          与安卓端 org.s2arm.android.ShellStyle。父主题是完整的 Material 对话框主题，不继承 AppTheme 的
          windowFullscreen / windowBackground；窗口背景是不透明的 shape drawable，盖在游戏画面上不透底。 -->
