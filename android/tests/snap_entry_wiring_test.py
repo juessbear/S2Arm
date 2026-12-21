@@ -29,7 +29,8 @@ from app_ui_wiring_test import body, code, strings  # noqa: E402
 ANDROID = Path(__file__).resolve().parents[1]
 A = '{http://schemas.android.com/apk/res/android}'
 FILES = {'bridge': ANDROID / 'native/bridge.cpp', 'java': ANDROID / 'app/src/main/java/org/s2arm/android/NativeBridge.java',
-         'snapshot': ANDROID.parent / 'runtime/src/snapshot.c', 'main': ANDROID / 'app/src/main/java/org/s2arm/android/MainActivity.java',
+         'snapshot': ANDROID.parent / 'runtime/src/snapshot.c', 'thread': ANDROID.parent / 'runtime/src/thread.c',
+         'selfcheck': ANDROID / 'native/runtime/platform/selfcheck_android.inc', 'main': ANDROID / 'app/src/main/java/org/s2arm/android/MainActivity.java',
          'en': ANDROID / 'app/src/main/res/values/strings.xml', 'zh': ANDROID / 'app/src/main/res/values-zh/strings.xml',
          'lib': ANDROID / 'app/src/main/java/org/s2arm/android/LibraryActivity.java', 'games': ANDROID / 'app/src/main/java/org/s2arm/android/GameLibrary.java',
          'es': ANDROID / 'app/src/main/res/values-es/strings.xml', 'fr': ANDROID / 'app/src/main/res/values-fr/strings.xml',
@@ -65,6 +66,43 @@ def problems(src):
     need('hard_cap = std::chrono::steady_clock::now() + std::chrono::milliseconds(9000)' in stop
          and 0 <= stop.find('hard_cap =') < stop.find('cooperative_exit'),
          'stop waits restore: one absolute 9 s cap from stop_game entry (before cooperative_exit)')
+    # 026f024f8 U6：JNI stopGame 一进来就锁存停局（关游戏线程准入），恢复出来的线程准入拿到 STOPPING 没就位，恢复 2 秒后判失败。
+    #   恢复忙时 stopGame 不锁存、不走合作退出，交给 stop_game 等恢复做完再锁存
+    jni = code(body(src['bridge'], 'Java_org_s2arm_android_NativeBridge_stopGame('))
+    hold, req, coop = jni.find('host->stop_deferred.store(s2a_snap_restore_busy())'), jni.find('api->stop->request_stop('), jni.find('bool cooperative =')
+    need(0 <= hold < coop < req and '!host->stop_deferred.load() &&' in jni[coop:jni.find(';', coop)]
+         and re.search(r'if \(!cooperative && !host->stop_deferred\.load\(\)\)', jni) is not None,
+         'stop defers while restoring: JNI stopGame latches the stop (and tries the cooperative exit) only when no restore is running')
+    late = pre.find('if (host->stop_deferred.load())')
+    need(0 <= late and 0 <= pre.find('request_stop(', late) and 0 <= pre.find('s2a_android_runtime_request_stop(1)', late)
+         and pre.find('usleep(10000)') < late,
+         'stop defers while restoring: stop_game latches the deferred stop right after the restore wait, before the deadline loop')
+    # 准入时拿到 STOPPING 的线程等停局标志时登记安全等待：收局点名（writer epoch）不等它，不再卡到 1500 ms 兜底
+    adm = code(body(src['thread'], 'static void guest_admit_android(void)'))
+    st = adm.find('S2A_GUEST_ADMIT_STOPPING')
+    need(0 <= st < adm.find('vm_wait_safe = 1') < adm.find('while (!atomic_load(&g_session_stop))'),
+         'admit stopping is census-safe: the STOPPING wait publishes vm_wait_safe before it loops')
+    need(0 <= st < adm.find('atomic_fetch_add(&g_snap_admit_stopped, 1)') < adm.find('while (!atomic_load(&g_session_stop))'),
+         'admit stopping is census-safe: the STOPPING path counts itself for the restore')
+    ts = code(body(src['thread'], 'int s2a_snap_threads_start(void)'))
+    need('atomic_load(&g_snap_settled) < started && !atomic_load(&g_snap_admit_stopped)' in ts
+         and 0 <= ts.find('if (atomic_load(&g_snap_admit_stopped))') < ts.find('2 秒内没就位'),
+         'admit stopping is census-safe: the restore stops waiting at once and reports the stop (not red) before the 2 s check')
+    # 玩家点「回到这一刻」：本进程自己发起的收局，HostApi 回显的 onSessionStop 不弹英文调试 Toast（026f024f8 U4 盖在「正在回到…」上），其他退出照旧
+    main = code(src['main'])
+    rn = code(body(src['main'], 'private void snapRestoreNow(boolean rollback)'))
+    need(0 <= rn.find('snapRelaunching = true;') < rn.find('stopGame("snapshot restore", true);'),
+         'restore stop is quiet: snapRestoreNow marks snapRelaunching before it stops the game')
+    ss = code(body(src['main'], 'public void onSessionStop(int reason, String detail)'))
+    q = ss.find('if (snapRelaunching)')
+    need(0 <= q < ss.find('Toast.makeText') and 0 <= q < ss.find('status.setText') and 'return;' in ss[q:ss.find('Toast.makeText')]
+         and 'stopGame(' in ss[q:ss.find('return;', q)],
+         'restore stop is quiet: onSessionStop skips the status line and Toast (but still stops) while relaunching')
+    need('private volatile boolean snapRelaunching;' in main, 'restore stop is quiet: snapRelaunching is a volatile field')
+    # 构造期的开关来源行 / 确定基址行：会话日志开了以后补打（s2a_selfcheck 在会话日志开了之后跑，打「Android 自检」那行之后补）
+    sc = code(body(src['selfcheck'], 'int s2a_selfcheck(void)'))
+    need(0 <= sc.find('LOG("Android 自检：持有窗口') < sc.find('s2a_snap_addr_report()'),
+         'early snap lines replayed: s2a_selfcheck calls s2a_snap_addr_report after its own log line')
     return bad
 
 
@@ -480,6 +518,15 @@ class SnapEntryWiringTest(unittest.TestCase):
     def test_stop_waits_restore(self):
         self.assertEqual([b for b in problems(self.sources()) if b.startswith('stop waits restore')], [])
 
+    def test_stop_defers_while_restoring(self):
+        self.assertEqual([b for b in problems(self.sources()) if b.startswith(('stop defers while restoring', 'admit stopping is census-safe'))], [])
+
+    def test_early_snap_lines_replayed(self):
+        self.assertEqual([b for b in problems(self.sources()) if b.startswith('early snap lines replayed')], [])
+
+    def test_restore_stop_quiet(self):
+        self.assertEqual([b for b in problems(self.sources()) if b.startswith('restore stop is quiet')], [])
+
     def test_jni_pairs(self):
         self.assertEqual(jni_problems(self.sources()), [])
         r = subprocess.run([sys.executable, str(ANDROID / 'native/jni_abi.py'), str(FILES['java']), str(ANDROID / 'app/src/main/java/org/s2arm/android/TouchInputBridge.java')],
@@ -574,6 +621,13 @@ class SnapEntryWiringTest(unittest.TestCase):
             ('bridge', '        if (host->run_returned.load()) return nullptr;   // 启动 worker 已转交 shared shutdown。\n        struct s2a_android_runtime_status status{};',
              '        if (!hold && std::chrono::steady_clock::now() >= deadline) break;\n        if (host->run_returned.load()) return nullptr;\n        struct s2a_android_runtime_status status{};', 'stop waits restore: run_returned / GUEST_RUNNING are checked before'),
             ('bridge', 'bool raw_busy = s2a_snap_restore_busy();', 'bool raw_busy = false;', 'stop waits restore: the deadline loop also checks busy'),
+            ('bridge', 'if (!cooperative && !host->stop_deferred.load())', 'if (!cooperative)', 'stop defers while restoring: JNI stopGame'),
+            ('bridge', '    if (host->stop_deferred.load()) {', '    if (false) {', 'stop defers while restoring: stop_game latches'),
+            ('thread', 'glock(); self->vm_wait_safe = 1; pthread_mutex_unlock(&G);', '', 'admit stopping is census-safe: the STOPPING wait'),
+            ('thread', '        if (atomic_load(&g_snap_admit_stopped)) {', '        if (0) {', 'admit stopping is census-safe: the restore stops'),
+            ('selfcheck', 's2a_snap_addr_report()', 's2a_snap_addr_report_x()', 'early snap lines replayed'),
+            ('main', '        snapRelaunching = true;\n', '', 'restore stop is quiet: snapRestoreNow marks'),
+            ('main', '        if (snapRelaunching) {', '        if (false) {', 'restore stop is quiet: onSessionStop skips'),
         ]:
             with self.subTest(mutant=key + ': ' + want):
                 src = self.sources()

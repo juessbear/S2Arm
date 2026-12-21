@@ -1092,6 +1092,7 @@ static void thread_host_android(thr_t *t) {
     if (!t->is_main && t->mask == (1ull << 3) && s2a_capacity_pin_little) s2a_capacity_pin_little();
     else if (s2a_capacity_pin_guest_cluster) s2a_capacity_pin_guest_cluster();
 }
+static _Atomic int g_snap_admit_stopped;   // 准入时拿到 STOPPING 的线程数（s2a_snap_threads_start 看：恢复被停局打断）
 // 服务层挂接线程、缺页自检、跟踪准入（新线程与恢复的线程共用）。须在 sw_xstack_thread_init 之后调：NativeAOT 不能在独立映射的栈上调用（同 guest_main.c）
 static void guest_admit_android(void) {
 #if (defined(__ANDROID__) || defined(__OHOS__))
@@ -1099,6 +1100,10 @@ static void guest_admit_android(void) {
     int admit = s2a_android_runtime_enter_guest_thread();
     if (admit == S2A_GUEST_ADMIT_STOPPING) {   // 玩家正在退出：宿主已请求停局，服务层不收新线程。等停局标志立起来，照常收掉本线程，不当故障停
         void s2a_thread_terminal_stop_point(void);
+        // 等的时候登记安全等待（此后不碰客体内存）：安卓收局不立 g_session_stop，不登记的话收局点名（writer epoch）一直等它，卡到 1500 ms 原生兜底（026f024f8 U6）
+        thr_t *self = thread_current_or_null();
+        if (self) { glock(); self->vm_wait_safe = 1; pthread_mutex_unlock(&G); }
+        atomic_fetch_add(&g_snap_admit_stopped, 1);   // 即时存档恢复起线程时看它：不再干等 2 秒
         while (!atomic_load(&g_session_stop)) usleep(1000);
         s2a_thread_terminal_stop_point();   // 不返回
     }
@@ -3448,8 +3453,15 @@ int s2a_snap_threads_start(void) {
         if (r->state != SNAP_T_UNSTARTED) started++;
         // 等它就位再起下一条（等待先后不乱）
         uint64_t dl = now_ns() + 2000000000ull;
+#if defined(__APPLE__)
         while (atomic_load(&g_snap_settled) < started && now_ns() < dl) usleep(50);
-#if !defined(__APPLE__)
+#else
+        while (atomic_load(&g_snap_settled) < started && !atomic_load(&g_snap_admit_stopped) && now_ns() < dl) usleep(50);
+        // 准入时宿主已在停局（玩家收局）：不干等 2 秒、不报红，恢复中止，由 runtime.c 记「被停局请求打断」
+        if (atomic_load(&g_snap_admit_stopped)) {
+            LOG("即时存档恢复：线程 id %llu 准入时宿主已在停局，恢复中止", (unsigned long long)t->id);
+            free(ord); return -1;
+        }
         // 没就位（准入时已在停局、线程在就位前收掉，或 2 秒内没走到就位）：恢复失败，不起剩下的线程、不报全部就位
         if (atomic_load(&g_snap_settled) < started) {
             LOG("【红】即时存档恢复：线程 id %llu 2 秒内没就位（停局标志 %d），恢复失败", (unsigned long long)t->id, (int)atomic_load(&g_session_stop));

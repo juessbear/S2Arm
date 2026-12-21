@@ -255,6 +255,8 @@ struct AndroidHost {
     const bool game_runtime;
 #ifdef S2A_ANDROID_GAME_RUNTIME
     std::atomic<bool> launch_accepted{false}, run_returned{false}, stop_started{false}, cooperative_exit{false};
+    // 收局请求到时即时存档恢复正忙：先不锁存停局（锁存会关游戏线程准入，恢复出来的线程进不来、恢复失败），由 stop_game 等恢复做完再锁存
+    std::atomic<bool> stop_deferred{false};
     std::atomic<bool> stop_normal{false};   // 本次 stop 是否为正常收局（用户/游戏主动停止）
     jobject asset_manager_owner = nullptr;
     AAssetManager *assets = nullptr;
@@ -813,6 +815,13 @@ static void *stop_game(void *context) {
         while (s2a_snap_restore_busy() && std::chrono::steady_clock::now() < hard_cap) usleep(10000);
         if (s2a_snap_restore_busy()) __android_log_print(ANDROID_LOG_INFO, "S2Arm", "stop_game: 等了 %lld ms，恢复还没做完（没等到），照旧走期限", ms_since(wait0));
         else __android_log_print(ANDROID_LOG_INFO, "S2Arm", "stop_game: 等了 %lld ms，恢复做完", ms_since(wait0));
+    }
+    // 恢复期间收到的收局请求（stopGame 没锁存）：恢复做完（或到了绝对上限）在这里补锁存，之后同普通收局——恢复成了客体进 GUEST_RUNNING，下面走有序收尾
+    if (host->stop_deferred.load()) {
+        __android_log_print(ANDROID_LOG_INFO, "S2Arm", "stop_game: 恢复期间收到的收局请求现在发出");
+        const s2a_host_api_v1 *api = s2a_host_get();
+        if (api && api->stop) api->stop->request_stop(api->host, S2A_HOST_STOP_USER, host->stop_reason.c_str());
+        s2a_android_runtime_request_stop(1);
     }
     auto deadline = std::min(std::chrono::steady_clock::now() + std::chrono::milliseconds(1500), hard_cap);   // 预循环等到上限时，新的 1.5 秒也不越过 9 秒绝对上限
     bool loop_wait = false;
@@ -1411,10 +1420,13 @@ Java_org_s2arm_android_NativeBridge_stopGame(JNIEnv *env, jclass, jlong handle, 
     // 后台冻着的客机先放开（同 Mac display_focus_publish_ex(NO, NO) 的「收尾只报不冻」）：
     // 合作退出要客机应答，停机线程也要等客机线程退出。
     foreground_unfreeze();
-    bool cooperative = host->launch_accepted.load() && s2a_gfx_mode() == 1 && s2a_android_services_request_applet_exit(1) == 0;
+    // 即时存档恢复正忙：不锁存停局、不发合作退出（锁存关掉游戏线程准入，恢复出来的线程准入拿到 STOPPING、没就位，恢复判失败，026f024f8 U6），
+    //   stop_game 等恢复做完再锁存。ponytail: 判忙与恢复起头不在同一把锁下，恢复刚过准入、还没置忙的几微秒里到的收局仍照旧锁存，恢复按「被停局打断」干净中止
+    host->stop_deferred.store(s2a_snap_restore_busy());
+    bool cooperative = !host->stop_deferred.load() && host->launch_accepted.load() && s2a_gfx_mode() == 1 && s2a_android_services_request_applet_exit(1) == 0;
     host->cooperative_exit.store(cooperative);
     const s2a_host_api_v1 *api = s2a_host_get();
-    if (!cooperative) {
+    if (!cooperative && !host->stop_deferred.load()) {
         if (api && api->stop) api->stop->request_stop(api->host, S2A_HOST_STOP_USER, host->stop_reason.c_str());
         s2a_android_runtime_request_stop(1);   // 仅锁存；尚未进入 runtime 时由 HostApi 锁阻止准入。
     }
