@@ -8,6 +8,7 @@
   s2a_snap_menu_state 先看 busy 再读快照（busy 时只读，不调会改名 / 删 .old 的 s2a_snap_exists）。
 - 游戏内菜单（Task 6）：showTouchMenu 在 gameMode 且 host != 0 时按 SnapEntry.menu 列「存下 / 删除」与开关行（不可点的行 action 为 null）；
   snapSave 先读 snapResult 再发请求，-2 / -3 各有说法；开关写 SnapEntry.setEnabled 并提示下次启动生效；新字符串在 values 与 values-zh 都有、占位符个数对。
+- 游戏库（Task 8）：设置面板有「即时快照」勾选项（同一个开关文件，onResume 重读，写失败恢复勾选并提示）；删游戏保留存档时快照目录（含 .new / .old）一起删，snap_save_backup 不删；6 种语言都有新文案。
 负对照：每条各改坏一次，必须红在对应那一条。
 """
 import re
@@ -22,7 +23,10 @@ from app_ui_wiring_test import body, code, strings  # noqa: E402
 ANDROID = Path(__file__).resolve().parents[1]
 FILES = {'bridge': ANDROID / 'native/bridge.cpp', 'java': ANDROID / 'app/src/main/java/org/s2arm/android/NativeBridge.java',
          'snapshot': ANDROID.parent / 'runtime/src/snapshot.c', 'main': ANDROID / 'app/src/main/java/org/s2arm/android/MainActivity.java',
-         'en': ANDROID / 'app/src/main/res/values/strings.xml', 'zh': ANDROID / 'app/src/main/res/values-zh/strings.xml'}
+         'en': ANDROID / 'app/src/main/res/values/strings.xml', 'zh': ANDROID / 'app/src/main/res/values-zh/strings.xml',
+         'lib': ANDROID / 'app/src/main/java/org/s2arm/android/LibraryActivity.java', 'games': ANDROID / 'app/src/main/java/org/s2arm/android/GameLibrary.java',
+         'es': ANDROID / 'app/src/main/res/values-es/strings.xml', 'fr': ANDROID / 'app/src/main/res/values-fr/strings.xml',
+         'ja': ANDROID / 'app/src/main/res/values-ja/strings.xml', 'hant': ANDROID / 'app/src/main/res/values-b+zh+Hant/strings.xml'}
 # Java 声明 → (引擎函数, 诊断段回值)；snapResult 只读 g_snap_result，没有引擎函数
 JNI = {'snapMenuState': ('s2a_snap_menu_state', '-1'), 'snapRequestSave': ('s2a_snap_request_save', '-1'), 'snapResult': ('g_snap_result', '0'),
        'snapSaveChanged': ('s2a_snap_save_changed', '-1'), 'snapDelete': ('s2a_snap_delete', '-1')}
@@ -177,6 +181,36 @@ def string_problems(src):
     return bad
 
 
+def library_problems(src):
+    bad = []
+    def need(ok, what):
+        if not ok: bad.append(what)
+    create = code(body(src['lib'], 'public void onCreate(Bundle state)'))
+    resume = code(body(src['lib'], 'protected void onResume()'))
+    need('SnapEntry.enabled(getFilesDir())' in create and 'R.string.snap_setting)' in create and 'R.string.snap_setting_note' in create
+         and 'appSection.addView(snapSetting)' in create and create.find('appSection.addView(fpsOverlay)') < create.find('appSection.addView(snapSetting)'),
+         'library toggle: onCreate adds a CheckBox (snap_setting + snap_setting_note) after the fps row, checked from SnapEntry.enabled')
+    need('SnapEntry.setEnabled(getFilesDir(), checked)' in create and 'R.string.snap_toggle_failed' in create and 'setChecked(!checked)' in create,
+         'library toggle: a change writes SnapEntry.setEnabled; a write failure restores the box and says snap_toggle_failed')
+    need('snapSetting.setChecked(SnapEntry.enabled(getFilesDir()))' in resume, 'library toggle: onResume re-reads the switch file')
+    games = code(src['games'])
+    ad = code(body(src['games'], 'private File[] alsoDelete('))
+    fp = code(body(src['games'], 'void footprint('))
+    need('SnapEntry.DIR' in ad.split('return new File[] {new File(state')[1] and '.new"' in ad and '.old"' in ad, 'uninstall snapshot: the keep-saves branch of alsoDelete also returns snapshot, snapshot.new, snapshot.old')
+    need('extra[0]' not in fp and 'extra[1]' not in fp and 'keptBytes(GameSession.saveRoot(context.getFilesDir(), titleId), deleted)' in fp and 'File[] deleted' in fp,
+         'uninstall snapshot: footprint passes the whole deleted set to keptBytes (not extra[0], extra[1])')
+    need('snap_save_backup' not in games, 'uninstall snapshot: snap_save_backup is not deleted')
+    return bad
+
+def library_string_problems(src):
+    bad = []
+    for lang in ('en', 'zh', 'es', 'fr', 'ja', 'hant'):
+        t = strings(src[lang])
+        for n in ('snap_setting', 'snap_setting_note'):
+            if not t.get(n): bad.append('library strings: %s has no %s' % (lang, n))
+    return bad
+
+
 class SnapEntryWiringTest(unittest.TestCase):
     def sources(self):
         return {k: p.read_text(encoding='utf-8') for k, p in FILES.items()}
@@ -206,6 +240,15 @@ class SnapEntryWiringTest(unittest.TestCase):
 
     def test_toggle(self):
         self.assertEqual(toggle_problems(self.sources()), [])
+
+    def test_library_toggle(self):
+        self.assertEqual([b for b in library_problems(self.sources()) if b.startswith('library toggle')], [])
+
+    def test_uninstall_snapshot(self):
+        self.assertEqual([b for b in library_problems(self.sources()) if b.startswith('uninstall snapshot')], [])
+
+    def test_library_strings(self):
+        self.assertEqual(library_string_problems(self.sources()), [])
 
     def test_strings(self):
         self.assertEqual(string_problems(self.sources()), [])
@@ -260,6 +303,13 @@ class SnapEntryWiringTest(unittest.TestCase):
             ('main', 'SnapEntry.setEnabled(getFilesDir(), !on);', 'on = !on;', toggle_problems, 'toggle: flips the shared switch file'),
             ('main', 'actions.add(row.enabled ? this::snapDeleteAsk : null);', 'actions.add(this::snapDeleteAsk);', menu_problems, 'menu rows: DELETE opens snapDeleteAsk'),
             ('zh', '<string name="snap_delete_body">', '<string name="snap_delete_bodyX">', string_problems, 'strings: zh has no snap_delete_body'),
+            ('lib', '        snapSetting.setChecked(SnapEntry.enabled(getFilesDir()));   // 游戏内菜单', '        // 游戏内菜单', library_problems, 'library toggle: onResume re-reads'),
+            ('lib', 'button.setChecked(!checked);', 'button.getId();', library_problems, 'library toggle: a change writes'),
+            ('lib', 'appSection.addView(snapSetting);', 'snapSetting.getId();', library_problems, 'library toggle: onCreate adds a CheckBox'),
+            ('games', 'new File(state, SnapEntry.DIR + ".old")', 'new File(state, "snapshot.o")', library_problems, 'uninstall snapshot: the keep-saves branch'),
+            ('games', 'GameInstall.keptBytes(GameSession.saveRoot(context.getFilesDir(), titleId), deleted)',
+             'GameInstall.keptBytes(GameSession.saveRoot(context.getFilesDir(), titleId), cache, extra[0], extra[1])', library_problems, 'uninstall snapshot: footprint passes'),
+            ('es', '<string name="snap_setting_note">', '<string name="snap_setting_noteX">', library_string_problems, 'library strings: es has no snap_setting_note'),
         ]:
             with self.subTest(mutant=key + ': ' + want):
                 src = self.sources()

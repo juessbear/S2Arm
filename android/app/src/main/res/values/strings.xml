@@ -531,4 +531,7 @@
     <string name="snap_toggle_off">Instant save: off</string>
     <string name="snap_toggle_next_start">Takes effect the next time the game starts</string>
     <string name="snap_toggle_failed">Couldn’t change it this time. Try again in a moment</string>
+    <!-- 游戏库设置：即时存档开关（iOS settings.toggle.snapshot / settings.snapshot.note 原文，与游戏内菜单同一个开关文件） -->
+    <string name="snap_setting">Quick save snapshots</string>
+    <string name="snap_setting_note">Applies to every game: save the current moment in a game and come back to it later. Takes effect next time you start a game.</string>
 </resources>

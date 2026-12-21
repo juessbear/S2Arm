@@ -136,16 +136,21 @@ final class GameLibrary {
         new Thread(() -> {
             File cache = shaderCache(titleId);
             File[] extra = alsoDelete(titleId, false);
+            File[] deleted = new File[extra.length + 1];   // keptBytes 要「会被删的全部」：着色器缓存加 alsoDelete 回的
+            deleted[0] = cache;
+            System.arraycopy(extra, 0, deleted, 1, extra.length);
             out.sizes(GameInstall.footprint(gamesDir, mediaGames(), cache, extra, titleId),
-                      GameInstall.keptBytes(GameSession.saveRoot(context.getFilesDir(), titleId), cache, extra[0], extra[1]));
+                      GameInstall.keptBytes(GameSession.saveRoot(context.getFilesDir(), titleId), deleted));
         }, "S2Arm-footprint").start();
     }
 
-    /** 删游戏时跟着删的（#2915，对齐 iOS / Mac「删游戏只留存档」）：这款的 mod 和金手指；勾了「同时删除存档」就是整个存档根。 */
+    /** 删游戏时跟着删的（#2915，对齐 iOS / Mac「删游戏只留存档」）：这款的 mod、金手指和即时存档快照（含存到一半的 .new、换名中的 .old）；
+     *  勾了「同时删除存档」就是整个存档根。快照不是存档，snap_save_backup（退回前的存档备份）当存档留着。 */
     private File[] alsoDelete(String titleId, boolean saves) {
         if (saves) return new File[] {GameSession.saveRoot(context.getFilesDir(), titleId)};
         File state = GameSession.statePath(context.getFilesDir(), titleId);
-        return new File[] {new File(state, GameMods.DIR), new File(state, GameSession.CHEATS_DIR)};
+        return new File[] {new File(state, GameMods.DIR), new File(state, GameSession.CHEATS_DIR),
+                           new File(state, SnapEntry.DIR), new File(state, SnapEntry.DIR + ".new"), new File(state, SnapEntry.DIR + ".old")};
     }
 
     /** 删一款游戏（游戏库长按「删除游戏」）：排在 worker 上，和扫描 / 导入串行；mod 和金手指跟着删，saves 为 false 时存档不动（见 GameInstall.uninstall）。 */

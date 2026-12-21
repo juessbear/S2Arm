@@ -509,4 +509,7 @@
     <string name="snap_toggle_off">Guardado instantáneo: desactivado</string>
     <string name="snap_toggle_next_start">Se aplicará la próxima vez que inicies el juego</string>
     <string name="snap_toggle_failed">No se pudo cambiar esta vez. Inténtalo de nuevo en un momento</string>
+    <!-- 游戏库设置：即时存档开关（iOS settings.toggle.snapshot / settings.snapshot.note 原文，与游戏内菜单同一个开关文件） -->
+    <string name="snap_setting">Instantáneas de guardado rápido</string>
+    <string name="snap_setting_note">Para todos los juegos: guarda el momento actual y vuelve a él más tarde. Se aplica la próxima vez que inicies un juego.</string>
 </resources>

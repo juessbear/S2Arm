@@ -56,6 +56,7 @@ public final class LibraryActivity extends Activity {
     private LibraryShelf shelf;
     private FirstRunGuide guide;   // 首次进入游戏库的引导（同 iOS S2ArmGuideView）：看过就是 null
     private CheckBox fpsOverlay;
+    private CheckBox snapSetting;
     private final Set<String> listed = new HashSet<>();
     private final Set<String> imageMissing = new HashSet<>();   // 装过、但 game.img 不见了的款：照常列着，点开说怎么放回
     private final java.util.Map<String, Integer> unusable = new java.util.HashMap<>();   // 装着、但包起不来的款 → 原因那句（R.string）：照常列着，点开说原因和办法
@@ -203,6 +204,25 @@ public final class LibraryActivity extends Activity {
                 display.edit().putBoolean("fps", checked).apply();
         });
         appSection.addView(fpsOverlay);
+        // 即时存档开关（全部游戏共用，与游戏内菜单同一个文件 SnapEntry）：下次起局生效；写失败把勾选恢复成文件里的值
+        snapSetting = new CheckBox(this);
+        snapSetting.setText(R.string.snap_setting);
+        snapSetting.setTextColor(0xFFFFFFFF);
+        snapSetting.setChecked(SnapEntry.enabled(getFilesDir()));
+        snapSetting.setOnCheckedChangeListener((button, checked) -> {
+            if (SnapEntry.enabled(getFilesDir()) == checked) return;
+            try {
+                SnapEntry.setEnabled(getFilesDir(), checked);
+            } catch (IOException error) {
+                android.util.Log.w("S2Arm", "Snapshot switch write failed: " + error.getMessage());
+                button.setChecked(!checked);
+                android.widget.Toast.makeText(this, R.string.snap_toggle_failed, android.widget.Toast.LENGTH_SHORT).show();
+            }
+        });
+        appSection.addView(snapSetting);
+        TextView snapNote = new TextView(this); snapNote.setText(R.string.snap_setting_note);
+        snapNote.setTextColor(0xFFB0B0B0); snapNote.setTextSize(12);
+        appSection.addView(snapNote);
         // 浮层位置（#2993）：上中（缺省，原位置）/ 四角，存 display/fps_pos，游戏进程开局与回前台时读（MainActivity.placeFrameRate）
         android.widget.LinearLayout fpsPosRow = new android.widget.LinearLayout(this);
         fpsPosRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
@@ -1168,6 +1188,7 @@ public final class LibraryActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         fpsOverlay.setChecked(getSharedPreferences("display", MODE_PRIVATE).getBoolean("fps", false));
+        snapSetting.setChecked(SnapEntry.enabled(getFilesDir()));   // 游戏内菜单改过同一个文件：回到页面重读
         // 回到页面先收起上一轮的状态行（启动中、切换等待、诊断已导出、导入结果…），再重新扫描。
         status.setVisibility(android.view.View.GONE);
         importLines.clear();
