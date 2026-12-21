@@ -4,7 +4,7 @@
 局目录 = android/tools/run_game.py 的产出（frames.tsv / run-manifest.json / thermal.txt / battery.txt / host_logs/）。
 读数口径照 android/AGENTS.md §5：平均帧率、超 1.5 倍目标帧间隔的帧占比、最差 5% 窗口帧率、
 长帧超出目标间隔的总时长（每分钟秒数）、每帧 CPU 毫秒；每局标热状态和充电。
-末行打 JSON：{"verdict", "metrics": {名: {off, on, off_range, on_range}}, "why"}。
+末行打 JSON：{"verdict", "metrics": {名: {off, on, off_range, on_range}}, "why", "runs": {off / on: [每局 {dir, thermal_status, charging, powered, battery_temp_c}]}}。
 
 用法：python3 android/tools/snap_ab.py --off 局目录… --on 局目录… [--target 30|60] [--skip 60]
 """
@@ -75,6 +75,7 @@ def load_run(run_dir):
     thermal = re.search(r"Thermal Status:\s*(-?\d+)", _read(os.path.join(run_dir, "thermal.txt")) or "")
     battery = _read(os.path.join(run_dir, "battery.txt")) or ""
     temp = re.search(r"temperature:\s*(-?\d+)", battery)
+    powered = re.findall(r"(AC|USB|Wireless|Dock) powered:\s*true", battery)
     win = manifest.get("frame_window_us")
     cover = (manifest.get("frame_log") or {}).get("cover")
     return {
@@ -85,7 +86,7 @@ def load_run(run_dir):
         "dir": run_dir, "ts": ts, "cpu": manifest.get("cpu"), "pss_kb": manifest.get("pss_kb"),
         "w0_ns": win[0] * 1000 if win else (ts[0] if ts else 0),
         "thermal": int(thermal.group(1)) if thermal else None,
-        "charging": bool(re.search(r"(?:AC|USB|Wireless|Dock) powered:\s*true", battery)),
+        "charging": bool(powered), "powered": powered,
         "temp_c": int(temp.group(1)) / 10 if temp else None,
     }
 
@@ -147,12 +148,15 @@ def _r(x):
 
 def judge(off_dirs, on_dirs, target=None, skip_s=SKIP_DEFAULT):
     arms = {"off": off_dirs, "on": on_dirs}
+    tags = {}   # 每局的热状态 / 充电 / 电池温度（设计 §6：每局都标），判不了时也列
     for name, dirs in arms.items():
         if len(dirs) < MIN_RUNS:
-            return {"verdict": "判不了", "metrics": {},
+            return {"verdict": "判不了", "metrics": {}, "runs": tags,
                     "why": f"{'关' if name == 'off' else '开'}臂只有 {len(dirs)} 局，至少要 {MIN_RUNS} 局"}
     try:
         runs = {n: [load_run(d) for d in dirs] for n, dirs in arms.items()}
+        tags = {n: [{"dir": r["dir"], "thermal_status": r["thermal"], "charging": r["charging"], "powered": r["powered"],
+                     "battery_temp_c": r["temp_c"]} for r in rs] for n, rs in runs.items()}
         allruns = runs["off"] + runs["on"]
         hot = [r["dir"] for r in allruns if r["thermal"] is not None and r["thermal"] >= HOT_THERMAL]
         if hot:
@@ -180,7 +184,7 @@ def judge(off_dirs, on_dirs, target=None, skip_s=SKIP_DEFAULT):
         if bad:
             raise CannotJudge(f"每帧 CPU 判不了：{bad[0]}")
     except CannotJudge as e:
-        return {"verdict": "判不了", "metrics": {}, "why": str(e)}
+        return {"verdict": "判不了", "metrics": {}, "why": str(e), "runs": tags}
 
     names = ("avg_fps", "long_frame_pct", "long_frame_count", "worst5_fps", "long_over_s_per_min",
              "cpu_ms_per_frame", "pss_mb", "thermal_status", "battery_temp_c")
@@ -214,9 +218,9 @@ def judge(off_dirs, on_dirs, target=None, skip_s=SKIP_DEFAULT):
     if up > Q1_CPU_UP_MAX + 1e-9:
         fails.append(f"④ 每帧 CPU 时间中位增幅 {up * 100:.2f}% > {Q1_CPU_UP_MAX * 100:g}%（关 {co:.3f} → 开 {cn:.3f} ms）")
     if fails:
-        return {"verdict": "缺省关", "metrics": metrics, "why": "；".join(fails + notes)}
+        return {"verdict": "缺省关", "metrics": metrics, "why": "；".join(fails + notes), "runs": tags}
     return {"verdict": "可缺省开", "metrics": metrics,
-            "why": "；".join(["Q1 四条门槛（①帧率 ②长帧 ③最差 5% 窗口 ④每帧 CPU）都过"] + notes)}
+            "why": "；".join(["Q1 四条门槛（①帧率 ②长帧 ③最差 5% 窗口 ④每帧 CPU）都过"] + notes), "runs": tags}
 
 
 def main(argv=None):

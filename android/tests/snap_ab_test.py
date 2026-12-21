@@ -3,8 +3,9 @@
 按 Q1-A（无人段读数不退步）四条门槛判开关两臂。用例：
   steady-60 两臂稳定 → 可缺省开 | on-hitches 开臂每秒插 2 帧 60 ms → 占比项不过 | on-cpu 开臂每帧 CPU 多 10% |
   fps-overlap 开臂中位低 3%、区间重叠仍不过 | worst5 最差 5% 窗口等于手算值 | skip 前 60 秒加载段不计 |
-  two-runs 一臂 2 局判不了 | hot Thermal Status 3 判不了 | charge 两臂充电状态不同判不了 | low-fps 关臂低于目标 ÷ 1.5 改比长帧超出总时长。
-负对照（脚本内变异）：最差 5% 改取平均 → worst5 必须红；--skip 不生效 → skip 必须红。
+  two-runs 一臂 2 局判不了 | hot Thermal Status 3 判不了 | charge 两臂充电状态不同判不了 | low-fps 关臂低于目标 ÷ 1.5 改比长帧超出总时长 |
+  runs 每局的热状态、充电（哪路供电）、电池温度逐局列进 JSON（设计 §6）。
+负对照（脚本内变异）：最差 5% 改取平均 → worst5 必须红；--skip 不生效 → skip 必须红；逐局标签丢了供电来源 → runs 必须红。
 """
 import contextlib, importlib.util, io, json, math, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
@@ -296,6 +297,23 @@ class SnapAbTest(unittest.TestCase):
         self.assertIn("长帧超出总时长", r["why"])
         self.assertIn("改用", r["why"])
 
+    # ---- 每局标热状态和充电（设计 §6）----
+    def test_runs_are_tagged_with_thermal_and_charging(self):
+        off = self.arm("off", lambda i: (steady(90), {"thermal": i, "ac": True, "temp": 300 + i}))
+        on = self.arm("on", lambda i: (steady(90), {"thermal": 2 - i, "ac": True, "temp": 310 + i}))
+        r = self.judge(off, on)
+        self.assertEqual("可缺省开", r["verdict"], r["why"])
+        self.assertEqual([{"dir": off[i], "thermal_status": i, "charging": True, "powered": ["AC"], "battery_temp_c": 30.0 + i / 10} for i in range(3)],
+                         r["runs"]["off"])
+        self.assertEqual([2, 1, 0], [x["thermal_status"] for x in r["runs"]["on"]])
+        # 判不了的也逐局列（热的那局看得到是哪一局）
+        hot = self.arm("hot", lambda i: (steady(90), {"thermal": 3 if i == 1 else 0}))
+        r = self.judge(hot, on)
+        self.assertEqual("判不了", r["verdict"])
+        self.assertEqual([0, 3, 0], [x["thermal_status"] for x in r["runs"]["off"]])
+        self.assertEqual([False] * 3, [x["charging"] for x in r["runs"]["off"]])
+        self.assertEqual([[]] * 3, [x["powered"] for x in r["runs"]["off"]])
+
     # ---- 命令行 ----
     def test_cli_last_line_is_json(self):
         off = self.arm("off", lambda i: (steady(90), {}))
@@ -304,7 +322,8 @@ class SnapAbTest(unittest.TestCase):
                             "--off", *off, "--on", *on], capture_output=True, text=True)
         self.assertEqual(0, p.returncode, p.stderr)
         res = json.loads(p.stdout.strip().splitlines()[-1])
-        self.assertEqual({"verdict", "metrics", "why"}, set(res))
+        self.assertEqual({"verdict", "metrics", "why", "runs"}, set(res))
+        self.assertEqual(3, len(res["runs"]["on"]))
         self.assertEqual("可缺省开", res["verdict"])
 
 
@@ -325,6 +344,11 @@ def negative_controls():
     ignore_skip = lambda ts, w0, skip: ([t for t in ts if t >= w0], w0)
     if not red("test_skip_drops_loading_window", mock.patch.object(snap_ab, "kept_frames", ignore_skip)):
         print("负对照失败：skip 不生效后 skip 仍绿"); ok = False
+    # 逐局标签不带供电来源（只留充电真假）
+    real_load = snap_ab.load_run
+    no_powered = lambda d: dict(real_load(d), powered=[])
+    if not red("test_runs_are_tagged_with_thermal_and_charging", mock.patch.object(snap_ab, "load_run", no_powered)):
+        print("负对照失败：逐局标签丢了供电来源仍绿"); ok = False
     return ok
 
 

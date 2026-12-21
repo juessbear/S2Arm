@@ -1,4 +1,5 @@
-// 即时存档开关（跨平台：苹果、安卓、鸿蒙都编）：苹果按 S2A_SNAP_MODE / 玩家设置；安卓按系统属性 debug.s2a.snap（只认 1，缺省关）；鸿蒙恒关
+// 即时存档开关（跨平台：苹果、安卓、鸿蒙都编）：苹果按 S2A_SNAP_MODE / 玩家设置；安卓系统属性 debug.s2a.snap=1 强制开、=0 强制关，
+//   其余看 Java 在装载原生库之前写进环境的 S2A_SNAP_MODE（玩家开关），缺省关；鸿蒙恒关
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>

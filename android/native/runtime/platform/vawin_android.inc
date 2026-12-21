@@ -1,5 +1,5 @@
 // vawin.c 的 Android 平台实现；保留同一 guest 窗口接口，不伪装 Mach 地址表。
-// 即时存档地址（debug.s2a.snap，缺省关；snap_win_reserve）：开快照的局把窗口与其后的命令记录区、虚拟池区、模块区连成一块占在确定基址；
+// 即时存档地址（开关见 snap_pin_prop：debug.s2a.snap=1 / =0 强制开 / 关，其余看 S2A_SNAP_MODE，缺省关；snap_win_reserve）：开快照的局把窗口与其后的命令记录区、虚拟池区、模块区连成一块占在确定基址；
 //   恢复局（S2A_SNAP_RESTORE）在构造期按快照清单原址占窗口与命令记录区，模块区紧接清单「命令记录区」之后占。恢复局占窗口的长度取 S2A_WIN_SIZE 而不是清单里的长度：
 //   清单记的是收尾（s2a_window_trim）之后的长度，自检（selfcheck_android.inc）要求整 72 GiB，布局之后同样会收尾。
 #include "native.h"
@@ -50,6 +50,7 @@ __attribute__((weak)) int s2a_snap_manifest_u64(const char *key, uint64_t *a, ui
 // 开关：系统属性 debug.s2a.snap 为 1 强制开、为 0 强制关，其余看玩家设置 S2A_SNAP_MODE（Java 在装载原生库前写进环境，只认恰好 1 开 / 0 关），缺省关；规则在 snapsw.c。
 //   宿主单测读环境变量 S2A_TEST_SNAP_PROP / S2A_SNAP_MODE；鸿蒙不接这个开关（兼容头能把 debug.s2a.* 接到环境变量 DEBUG_S2A_*，本阶段只在安卓验证），恒关，只看恢复局。
 //   *why 回依据（开着时打开关来源行）
+//   开关在构造期（vawin_reserve，constructor(101)）读一次就定了：装载之后才写的 S2A_SNAP_MODE 不算，与这时占不占地址一致。
 int s2a_snap_prop_on(void);
 int s2a_snap_switch_rule(const char *prop, const char *mode, const char **why);
 static int snap_pin_prop(const char **why) {
