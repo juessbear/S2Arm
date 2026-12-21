@@ -65,39 +65,56 @@ static int snap_pin_prop(const char **why) {
 #endif
 }
 
+// 构造期（101）安卓会话日志还没开（runtime 准入后才开私有文件，这时 LOG 写进进程 stderr，系统丢掉；026f024f8 U2 主机日志里一行都没有）：
+//   下面这几行另记一份，会话日志开了以后由 s2a_selfcheck 调 s2a_snap_addr_report 原样补打一遍。超出缓冲的行只照常 LOG、不补打
+static char g_snap_early[2048];
+static size_t g_snap_early_n;
+#define SNAP_LOG(...) do { LOG(__VA_ARGS__); \
+    if (g_snap_early_n < sizeof g_snap_early) { int n_ = snprintf(g_snap_early + g_snap_early_n, sizeof g_snap_early - g_snap_early_n, __VA_ARGS__); \
+        if (n_ > 0 && g_snap_early_n + (size_t)n_ + 1 < sizeof g_snap_early) { g_snap_early_n += (size_t)n_; g_snap_early[g_snap_early_n++] = '\n'; } \
+        else g_snap_early[g_snap_early_n] = 0; } } while (0)
+// 回补打了几行；只打一次（之后回 0）
+int s2a_snap_addr_report(void) {
+    static int done; if (done++) return 0;   // 只在起局线程上调（s2a_selfcheck）
+    int n = 0;
+    for (char *p = g_snap_early, *e; p < g_snap_early + g_snap_early_n && (e = memchr(p, '\n', (size_t)(g_snap_early + g_snap_early_n - p))); p = e + 1, n++)
+        LOG("%.*s", (int)(e - p), p);
+    return n;
+}
+
 // 即时存档地址：回窗口基址（已占 S2A_WIN_SIZE）；回 0 = 窗口照原来的占法占（vawin_reserve）。开关关且不是恢复局时什么都不做、不打行。
 static uint64_t snap_win_reserve(void) {
     int restoring = s2a_snap_restoring();
     const char *why = "";
     if (!restoring) {
         if (!snap_pin_prop(&why)) return 0;
-        LOG("即时存档：开关 开（依据 %s）", why);
+        SNAP_LOG("即时存档：开关 开（依据 %s）", why);
     }
     void *p = NULL;
     int error;
     if (restoring) {
         // 恢复局：窗口按清单「窗口」基址占；占不到退回原来的占法，恢复由清单核对拒绝。命令记录区只按清单占。
         uint64_t b = 0, n = 0, at = 0, len = 0;
-        if (s2a_snap_manifest_win(&b, &n)) { LOG("【红】即时存档恢复：快照清单里读不出窗口，按普通局占"); b = 0; }
+        if (s2a_snap_manifest_win(&b, &n)) { SNAP_LOG("【红】即时存档恢复：快照清单里读不出窗口，按普通局占"); b = 0; }
         else if ((b & ((1ull << 30) - 1)) || b > (1ull << 39) - S2A_WIN_SIZE) {
-            LOG("【红】即时存档恢复：窗口占不到快照时的地址 %#llx（%s），按普通局占，恢复会被清单核对拒绝", (unsigned long long)b, "不在 39 位 / 没按 1 GB 对齐");
+            SNAP_LOG("【红】即时存档恢复：窗口占不到快照时的地址 %#llx（%s），按普通局占，恢复会被清单核对拒绝", (unsigned long long)b, "不在 39 位 / 没按 1 GB 对齐");
             b = 0;
         } else if ((error = s2a_android_reserve_at(b, S2A_WIN_SIZE, &p))) {
-            LOG("【红】即时存档恢复：窗口占不到快照时的地址 %#llx（%s），按普通局占，恢复会被清单核对拒绝", (unsigned long long)b, strerror(error));
+            SNAP_LOG("【红】即时存档恢复：窗口占不到快照时的地址 %#llx（%s），按普通局占，恢复会被清单核对拒绝", (unsigned long long)b, strerror(error));
             b = 0;
-        } else LOG("即时存档恢复：窗口按快照原址占 %#llx +%llu MB", (unsigned long long)b, (unsigned long long)(S2A_WIN_SIZE >> 20));
+        } else SNAP_LOG("即时存档恢复：窗口按快照原址占 %#llx +%llu MB", (unsigned long long)b, (unsigned long long)(S2A_WIN_SIZE >> 20));
         if (!s2a_snap_manifest_u64("命令记录区", &at, &len) && at && len > CMD_ARENA) {
             if ((error = s2a_android_reserve_at(at, len, &p)))
-                LOG("【红】即时存档恢复：命令记录区占不到快照时的地址 %#llx +%llu MB（%s）", (unsigned long long)at, (unsigned long long)(len >> 20), strerror(error));
+                SNAP_LOG("【红】即时存档恢复：命令记录区占不到快照时的地址 %#llx +%llu MB（%s）", (unsigned long long)at, (unsigned long long)(len >> 20), strerror(error));
             else {
                 g_ca_base = at; g_ca_cut = 1; g_va_cap = len - CMD_ARENA;
-                LOG("即时存档恢复：命令记录区按快照占在 %#llx +%llu MB（其后虚拟池区 +%llu GB）", (unsigned long long)at, (unsigned long long)(CMD_ARENA >> 20), (unsigned long long)(g_va_cap >> 30));
+                SNAP_LOG("即时存档恢复：命令记录区按快照占在 %#llx +%llu MB（其后虚拟池区 +%llu GB）", (unsigned long long)at, (unsigned long long)(CMD_ARENA >> 20), (unsigned long long)(g_va_cap >> 30));
                 // 模块区紧接其后（开快照的局块里同样的位置）；占不到时模块照旧 mmap(NULL)，恢复由清单核对模块落点拒绝
                 if ((error = s2a_android_reserve_at(at + len, SNAP_MOD_ARENA, &p)))
-                    LOG("【红】即时存档恢复：模块区占不到快照时的地址 %#llx +%llu MB（%s），模块退回任意放，恢复会被清单核对拒绝", (unsigned long long)(at + len), (unsigned long long)(SNAP_MOD_ARENA >> 20), strerror(error));
+                    SNAP_LOG("【红】即时存档恢复：模块区占不到快照时的地址 %#llx +%llu MB（%s），模块退回任意放，恢复会被清单核对拒绝", (unsigned long long)(at + len), (unsigned long long)(SNAP_MOD_ARENA >> 20), strerror(error));
                 else {
                     g_mod_base = at + len;
-                    LOG("即时存档恢复：模块区按快照占在 %#llx +%llu MB", (unsigned long long)g_mod_base, (unsigned long long)(SNAP_MOD_ARENA >> 20));
+                    SNAP_LOG("即时存档恢复：模块区按快照占在 %#llx +%llu MB", (unsigned long long)g_mod_base, (unsigned long long)(SNAP_MOD_ARENA >> 20));
                 }
             }
         }
@@ -109,7 +126,7 @@ static uint64_t snap_win_reserve(void) {
     int laddered = !s2a_android_reserve_ladder(blk, 1ull << 30, 1ull << 39, &p, &rung);
     if (!laddered && plat_vm_reserve(blk, 1ull << 30, 1ull << 39, &p)) {
         // 没有模块区，模块落点随 ASLR 变，存下的快照恢复不了：这一局关存档
-        LOG("【红】即时存档地址：放不下窗口加命令记录区、虚拟池区、模块区（%llu GB），这一局不占命令记录区、不能存档", (unsigned long long)(blk >> 30));
+        SNAP_LOG("【红】即时存档地址：放不下窗口加命令记录区、虚拟池区、模块区（%llu GB），这一局不占命令记录区、不能存档", (unsigned long long)(blk >> 30));
         s2a_snap_disable(S2A_SNAP_OFF_ADDRESS);
         return 0;
     }
@@ -117,10 +134,10 @@ static uint64_t snap_win_reserve(void) {
     if (!b || (b & ((1ull << 30) - 1)) || b > (1ull << 39) - blk)
         die("Android 即时存档地址：窗口加命令记录区不符合 39 位 / 1 GB 对齐契约");
     if (laddered)
-        LOG("即时存档地址：确定基址第 %u 档 窗口 %#llx 命令记录区 %#llx +%llu MB", rung, (unsigned long long)b,
+        SNAP_LOG("即时存档地址：确定基址第 %u 档 窗口 %#llx 命令记录区 %#llx +%llu MB", rung, (unsigned long long)b,
             (unsigned long long)(b + S2A_WIN_SIZE), (unsigned long long)(CMD_ARENA >> 20));
     else
-        LOG("【黄】即时存档地址：确定基址各档都占不到，退回任意放 窗口 %#llx 命令记录区 %#llx", (unsigned long long)b, (unsigned long long)(b + S2A_WIN_SIZE));
+        SNAP_LOG("【黄】即时存档地址：确定基址各档都占不到，退回任意放 窗口 %#llx 命令记录区 %#llx", (unsigned long long)b, (unsigned long long)(b + S2A_WIN_SIZE));
     g_ca_base = b + S2A_WIN_SIZE; g_ca_cut = 1; g_va_cap = SNAP_VP_ARENA;
     g_mod_base = g_ca_base + CMD_ARENA + SNAP_VP_ARENA;
     return b;

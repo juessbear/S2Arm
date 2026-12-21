@@ -37,6 +37,8 @@ int s2a_selfcheck(void) {
         (unsigned long long)(memory.total_bytes >> 20), (unsigned long long)(memory.available_bytes >> 20),
         memory.flags & 1 ? "HostApi 明示硬上限" : "瞬时估计，非单进程硬上限",
         (unsigned long long)(memory.process_rss_bytes >> 20));
+    // 即时存档地址的构造期行（vawin_android.inc）：那时会话日志还没开，这里补打。弱引用：鸿蒙 / 不链安卓窗口层的单测没有它
+    { extern int s2a_snap_addr_report(void) __attribute__((weak)); if (s2a_snap_addr_report) (void)s2a_snap_addr_report(); }
 #if S2A_MEM_NEED_MB > 0
     if (memory.available_bytes < (uint64_t)S2A_MEM_NEED_MB * (1ull << 20))
         return selfcheck_fail("当前可用内存低于本构建明确声明的起局预算");

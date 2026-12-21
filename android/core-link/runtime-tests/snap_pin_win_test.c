@@ -209,11 +209,32 @@ static int t_restore_noman(void) {
     return 0;
 }
 
+// 构造期这几行打的时候安卓会话日志还没开（真机上进 stderr 就丢了，026f024f8 U2）：会话日志开了以后 s2a_snap_addr_report 要原样补打。
+//   这里把日志 fd 换成临时文件当「会话日志」，补打后核文件里有开关来源行和确定基址行，且补打只打一遍
+int s2a_snap_addr_report(void);
+static int t_report(void) {
+    char path[] = "/tmp/s2a-snap-report-XXXXXX"; int fd = mkstemp(path), keep = g_s2a_logfd;
+    CHECK(fd >= 0); unlink(path);
+    g_s2a_logfd = fd; int n = s2a_snap_addr_report(); n += s2a_snap_addr_report(); g_s2a_logfd = keep;
+    char buf[4096] = {0}; CHECK(lseek(fd, 0, SEEK_SET) == 0); ssize_t got = read(fd, buf, sizeof buf - 1); close(fd);
+    CHECK(got > 0);
+    fprintf(stderr, "补打：%s", buf);
+    CHECK(n == 2);   // 两行，第二次调用不再打
+    CHECK(strstr(buf, "即时存档：开关 开（依据 玩家设置 S2A_SNAP_MODE=1）") != NULL);
+    CHECK(strstr(buf, "即时存档地址：确定基址第 1 档") != NULL);
+    return 0;
+}
+static int t_report_off(void) {   // 开关关、不是恢复局：构造期什么都没打，补打也什么都不打
+    CHECK(s2a_snap_addr_report() == 0);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; int (*fn)(void); } cases[] = {
         {"off", t_off}, {"pin", t_pin}, {"pin-busy", t_pin_busy}, {"trim-keeps-arena", t_trim_keeps_arena},
         {"restore", t_restore}, {"restore-busy", t_restore_busy}, {"restore-ca-busy", t_restore_ca_busy},
         {"restore-noman", t_restore_noman}, {"restore-mod-busy", t_restore_mod_busy},
+        {"report", t_report}, {"report-off", t_report_off},
         {"mod-arena-full", t_mod_arena_full}, {"mod-arena-huge", t_mod_arena_huge}, {"mod-arena-none", t_mod_arena_none},
     };
     if (argc != 2) { fprintf(stderr, "用法: %s <用例>\n", argv[0]); return 2; }

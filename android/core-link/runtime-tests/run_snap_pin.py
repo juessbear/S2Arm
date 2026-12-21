@@ -71,6 +71,9 @@ for v in ['true', 'on', '01', '0']: win_case(f'prop-not-1/{v}', 'off', {'S2A_TES
 win_case('pin', 'pin', {'S2A_TEST_SNAP_PROP': '1'}, ['确定基址第 1 档', '依据 系统属性 debug.s2a.snap=1'])
 win_case('mode-pin', 'pin', {'S2A_SNAP_MODE': '1'}, ['确定基址第 1 档', '依据 玩家设置 S2A_SNAP_MODE=1'])
 win_case('mode-prop0', 'off', {'S2A_SNAP_MODE': '1', 'S2A_TEST_SNAP_PROP': '0'})
+# 构造期的开关来源行 / 确定基址行在安卓会话日志开了以后补打（026f024f8 U2 主机日志里一行都没有）
+win_case('report', 'report', {'S2A_SNAP_MODE': '1'}, ['补打：', '依据 玩家设置 S2A_SNAP_MODE=1'])
+win_case('report-off', 'report-off', {})
 win_case('pin-busy', 'pin-busy', {'S2A_TEST_SNAP_PROP': '1', 'S2A_TEST_BUSY': '0x1000000000'}, '第 2 档')
 win_case('trim-keeps-arena', 'trim-keeps-arena', {'S2A_TEST_SNAP_PROP': '1'}, '确定基址第 1 档')
 win_case('restore', 'restore', restore, ['窗口按快照原址占', '模块区按快照占在'])
