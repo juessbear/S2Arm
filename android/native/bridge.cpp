@@ -753,7 +753,7 @@ static void *stop_game(void *context) {
         if (s2a_snap_restore_busy()) __android_log_print(ANDROID_LOG_INFO, "S2Arm", "stop_game: 等了 %lld ms，恢复还没做完（没等到），照旧走期限", ms_since(wait0));
         else __android_log_print(ANDROID_LOG_INFO, "S2Arm", "stop_game: 等了 %lld ms，恢复做完", ms_since(wait0));
     }
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    auto deadline = std::min(std::chrono::steady_clock::now() + std::chrono::milliseconds(1500), hard_cap);   // 预循环等到上限时，新的 1.5 秒也不越过 9 秒绝对上限
     bool loop_wait = false;
     std::chrono::steady_clock::time_point loop_wait0;
     for (;;) {
@@ -766,13 +766,14 @@ static void *stop_game(void *context) {
             loop_wait = false;
             __android_log_print(ANDROID_LOG_INFO, "S2Arm", raw_busy ? "stop_game: 等了 %lld ms，恢复还没做完（没等到），照旧走期限" : "stop_game: 等了 %lld ms，恢复做完", ms_since(loop_wait0));
         }
-        if (!hold && std::chrono::steady_clock::now() >= deadline) break;
         if (host->run_returned.load()) return nullptr;   // 启动 worker 已转交 shared shutdown。
         struct s2a_android_runtime_status status{};
         if (s2a_android_runtime_status(1, &status) == 0 && status.last_phase == S2A_RUNTIME_GUEST_RUNNING) {
             s2a_host_shutdown(host->stop_reason.c_str());
             return nullptr;
         }
+        // 期限判断放在上面两个检查之后：恢复在循环里才开始、过了原 1.5 秒窗才做完时，客体已进 GUEST_RUNNING，要走有序收尾而不是 _exit(124)
+        if (!hold && std::chrono::steady_clock::now() >= deadline) break;
         usleep(10000);
     }
     __android_log_print(ANDROID_LOG_FATAL, "S2Arm", "Stop deadline during game initialization; no cleanup completion claimed");

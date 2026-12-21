@@ -34,6 +34,10 @@ def problems(src):
     need('hard_cap' in pre and 'usleep(10000)' in pre, 'stop waits restore: the pre-loop wait polls every 10 ms and stops at the absolute cap')
     need('s2a_snap_restore_busy()' in loop and 'hard_cap' in loop and '>= deadline' in loop,
          'stop waits restore: the deadline loop also checks busy and holds the 1.5 s deadline until the cap')
+    need('deadline = std::min(' in stop[deadline:] and 'hard_cap)' in stop[deadline:stop.find('\n', deadline)],
+         'stop waits restore: the 1.5 s deadline is clamped to the absolute cap')
+    need(0 <= loop.find('run_returned') < loop.find('last_phase == S2A_RUNTIME_GUEST_RUNNING') < loop.find('>= deadline'),
+         'stop waits restore: run_returned / GUEST_RUNNING are checked before the deadline break')
     need('hard_cap = std::chrono::steady_clock::now() + std::chrono::milliseconds(9000)' in stop
          and 0 <= stop.find('hard_cap =') < stop.find('cooperative_exit'),
          'stop waits restore: one absolute 9 s cap from stop_game entry (before cooperative_exit)')
@@ -56,6 +60,10 @@ class SnapEntryWiringTest(unittest.TestCase):
         for key, old, new, want in [
             ('bridge', src0['bridge'][start:end], '', 'stop waits restore: s2a_snap_restore_busy() is checked'),
             ('bridge', 'milliseconds(9000)', 'milliseconds(90000)', 'stop waits restore: one absolute 9 s cap'),
+            ('bridge', 'auto deadline = std::min(std::chrono::steady_clock::now() + std::chrono::milliseconds(1500), hard_cap);',
+             'auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);', 'stop waits restore: the 1.5 s deadline is clamped'),
+            ('bridge', '        if (host->run_returned.load()) return nullptr;   // 启动 worker 已转交 shared shutdown。\n        struct s2a_android_runtime_status status{};',
+             '        if (!hold && std::chrono::steady_clock::now() >= deadline) break;\n        if (host->run_returned.load()) return nullptr;\n        struct s2a_android_runtime_status status{};', 'stop waits restore: run_returned / GUEST_RUNNING are checked before'),
             ('bridge', 'bool raw_busy = s2a_snap_restore_busy();', 'bool raw_busy = false;', 'stop waits restore: the deadline loop also checks busy'),
         ]:
             with self.subTest(mutant=key + ': ' + want):
