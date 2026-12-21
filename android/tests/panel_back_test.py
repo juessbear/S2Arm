@@ -73,6 +73,7 @@ class Params { int marginEnd; void setMarginEnd(int m) { marginEnd=m; } }
 class Notice { Params params; void setLayoutParams(Params p) { params=p; } }
 class Shelf { String selectedId() { return "g"; } }
 class TouchPad { boolean editing; boolean editing() { return editing; } }
+class SnapRelaunchActivity extends PanelBackFixture.GameFixture {}   // 替身：MainActivity.onBackPressed 先认「回到这一刻」的转发页（这里的游戏页不是它）
 public class PanelBackFixture {
     static class LibraryFixture extends ActivityBase {
         static final int PANEL_APP=0, PANEL_GAME=1;
@@ -98,6 +99,7 @@ public class PanelBackFixture {
         void endTouchEdit() { touchPad.editing=false; events.add("end_edit"); }
         void loadTouchLayout() { events.add("load_layout"); }
         void stopGame(String why, boolean user) { events.add("stop"); }
+        void snapRelaunchBack() { events.add("snap_relaunch_back"); }   // 替身：转发页按返回（MainActivity.snapRelaunchBack）
         @@GAME_BACK@@
         @@GAME_BACK_PRESSED@@
     }
