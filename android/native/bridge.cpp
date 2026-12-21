@@ -5,8 +5,8 @@
 #include <dlfcn.h>
 #include <sys/system_properties.h>
 #include <malloc.h>   // mallopt：:game 进程的堆分配器策略（JNI_OnLoad 前的 s2a_tune_heap_for_game）
-#ifndef M_CACHE_COUNT_MAX
-#define M_CACHE_COUNT_MAX (-200)   // bionic 的选项号（次级分配器空闲大块缓存的条数）；NDK 的 malloc.h 未必带这个宏
+#ifndef M_CACHE_SIZE_MAX
+#define M_CACHE_SIZE_MAX (-201)   // bionic 的选项号（次级分配器可缓存的最大块长）；NDK 的 malloc.h 未必带这个宏
 #endif
 
 #include "capture_jpeg.h"
@@ -1749,8 +1749,15 @@ extern "C" void __wrap_exit(int code) { s2a_log_exit("exit", code); __real_exit(
 // 每次 vkCmdBeginRenderPass / vkCmdEndRenderPass 里 calloc 出来的块：scudo 在 free 后按间隔把空闲页还给系统，下一次 calloc
 // 清零时又要重新缺页。
 //   M_DECAY_TIME = -1：不按时间归还空闲页（取 1 在读数上没有效果，缺页不降）。
-//   M_CACHE_COUNT_MAX = 0：次级分配器不留空闲大块的缓存。只设上一条时，缓存里的大块一直不归还、每次复用都要 calloc 整块清零，
+//   次级分配器不留空闲大块的缓存。只设上一条时，缓存里的大块一直不归还、每次复用都要 calloc 整块清零，
 //     Native Heap 的 PSS 会多约 205 MB；关掉缓存后大块一释放就还，常驻只多约 18 MB（同包同局 A/B，见 docs/坑记录.md）。
+//   关缓存用 M_CACHE_SIZE_MAX = 0（可缓存的块长上限 0），不用 M_CACHE_COUNT_MAX = 0（条数上限 0）：scudo 释放大块时先在锁外
+//     查 canCache（条数 != 0 且块长 <= 上限），再进锁 store；条数上限在两步之间被改成 0 时，store 里
+//     「while (缓存条数 >= 条数上限) 淘汰表尾」把表清空后再取表尾得到空指针，读 Entry->MemMap（偏移 0x18）。
+//     JNI_OnLoad 在主线程设选项时，ART 的 Jit thread pool 正在析构 CodeGeneratorARM64、释放大块：崩在 Jit thread pool，
+//     SIGSEGV fault addr 0x18，栈 #00 scudo::MapAllocator::deallocate ← #03 art::arm64::CodeGeneratorARM64::~CodeGeneratorARM64，
+//     在 heap 日志行之后 0–2 ms（小米 24122RKC7C，Android 17，修前两款游戏冷启各 20 次，分别崩 5 次、8 次）。
+//     块长上限改成 0 时，竞态里已过 canCache 的那一块照常进缓存，不会取空表。
 // mallopt 是进程级的；JNI_OnLoad 在每个加载本库的进程里都会跑，启动器进程不需要这个策略，所以按进程名只在 :game 进程设。
 static bool s2a_is_game_process() {
     char name[256] = {0};
@@ -1765,9 +1772,11 @@ static bool s2a_is_game_process() {
 static void s2a_tune_heap_for_game() {
     if (!s2a_is_game_process()) return;
     const int rc_decay = mallopt(M_DECAY_TIME, -1);
-    const int rc_cache = mallopt(M_CACHE_COUNT_MAX, 0);
+    const int rc_cache = mallopt(M_CACHE_SIZE_MAX, 0);
     // mallopt 返回 1 = 生效，0 = 这台设备的分配器不认这个选项（照常往下走，只是没有这条优化）。
-    __android_log_print(ANDROID_LOG_INFO, "S2Arm", "heap: M_DECAY_TIME=-1 rc=%d, M_CACHE_COUNT_MAX=0 rc=%d", rc_decay, rc_cache);
+    const bool off = rc_decay != 1 || rc_cache != 1;
+    __android_log_print(off ? ANDROID_LOG_WARN : ANDROID_LOG_INFO, "S2Arm", "%sheap: M_DECAY_TIME=-1 rc=%d, M_CACHE_SIZE_MAX=0 rc=%d%s",
+                        off ? "【黄】" : "", rc_decay, rc_cache, off ? "（rc=0 的那条分配器不认，大块缓存 / 归还策略没生效，Native Heap 常驻会偏高）" : "");
 }
 
 // JNI 装载即重定向 stderr（debug.s2a.stderr）并注册 exit 探针（debug.s2a.exitlog），
