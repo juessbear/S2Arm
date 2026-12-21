@@ -23,7 +23,10 @@ static inline void s2a_thread_name(const char *name) {
 
 // 原生层日志写到起局最早时刻 dup 出来的原始 stderr（os.c 构造函数）：C# 侧（Ryujinx 日志器）会把 fd 2 重定向进自己的异步日志线程，
 // 原生层的行会被加前缀（测试层按字面匹配标记）、崩溃时还没写出的全丢
+#ifndef S2A_LOGFD_DEF   // graphics/track/track.c 也带同一份弱定义（Mach-O 不认未定义弱引用）；同一编译单元两个都引时只定义一次
+#define S2A_LOGFD_DEF
 __attribute__((weak)) int g_s2a_logfd = 2;   // 各编译单元一份弱定义、链接后同一个；os.c 构造函数改成 dup 出的 fd
+#endif
 // 控制台副本（iOS 起局带 S2A_LOG_CONSOLE=1 时 = 起局时原始 stdout 的 dup；-1 = 不写）：执行器用 devicectl … launch --console 实时收原生层日志行，
 //   局中不再靠拷 host.log（10-21 测试出包线：手机端文件服务常挂十几分钟，列进程 / 起进程那条通道一直是好的）。写法见 logcon.c（环形缓冲 + 写线程）
 __attribute__((weak)) int g_s2a_confd = -1;

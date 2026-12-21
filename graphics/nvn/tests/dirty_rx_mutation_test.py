@@ -95,7 +95,7 @@ MUTANTS = [
     ('tr_key', '账面键退回记账保护 lastp（合法 NONE↔READ 往返里不变）', TRACK,
      [('const unsigned n = rx_note(pn, seq);', 'const unsigned n = rx_note(pn, lp);')], 'FAIL H2b 负对照：两次之间一轮'),
     ('tr_logfd', '红行写 fd 2（不走宿主日志 fd）', TRACK,
-     [('ssize_t w = write(&g_s2a_logfd ? g_s2a_logfd : 2, b, (size_t)k);', 'ssize_t w = write(2, b, (size_t)k);')], 'FAIL H2b 红行（日志 fd）'),
+     [('ssize_t w = write(g_s2a_logfd, b, (size_t)k);', 'ssize_t w = write(2, b, (size_t)k);')], 'FAIL H2b 红行（日志 fd）'),
 ]
 
 

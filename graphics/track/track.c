@@ -514,7 +514,13 @@ static void rfq_put(uintptr_t pn) {
 // 信号上下文：原子量、clock_gettime、pthread_self、write；不分配、不加锁、不碰线程局部变量。
 // 红行写宿主日志 fd（g_s2a_logfd）：安卓上是会话日志文件的直写 fd（os.c s2a_android_session_log_start）；fd 2 会被 C# StdErrAdapter 接成管道、
 //   异步转写，紧接着崩溃时这行可能丢。crash.c 的原始现场同样直写这个 fd
-extern int g_s2a_logfd __attribute__((weak));   // 只弱声明、不定义：定义在 runtime/src/native.h（os.c 构造函数改成 dup 出的 fd）；同一编译单元先引本文件再引 native.h 的夹具（readback-registration-tests/native_fixture.c）不能有第二份定义。没链进时取 2
+// 自带弱定义（同 runtime/src/native.h，链接后同一个，os.c 构造函数改成 dup 出的 fd）：只弱声明不定义时，ELF 允许未定义弱引用，
+//   Mach-O 的 ld 不允许，单独把本文件链成 dylib 的单测（tests/drain_readflush、ryucmp、fifodrain）在 Mac 上报 Undefined symbols _g_s2a_logfd。
+//   S2A_LOGFD_DEF 防同一编译单元两份定义（readback-registration-tests/native_fixture.c 先引本文件再引 native.h）
+#ifndef S2A_LOGFD_DEF
+#define S2A_LOGFD_DEF
+__attribute__((weak)) int g_s2a_logfd = 2;
+#endif
 // ponytail: 64 格固定散列表，两条线程相撞同一格只会让计数重来（晚一次自愈）
 enum { RX_N = 64, RX_LOGS = 32 };
 #define RX_GAP_NS 10000000ull
@@ -548,7 +554,7 @@ static void rx_red(void *addr, unsigned st, unsigned lp, unsigned seq, unsigned 
     rx_put(b, &k, "缺页重执行【红】H2b track READFLUSH：地址 "); rx_num(b, &k, (uintptr_t)addr, 1);
     rx_put(b, &k, " 读 账面 state="); rx_num(b, &k, st, 1); rx_put(b, &k, " lastp="); rx_num(b, &k, lp, 1); rx_put(b, &k, " 序号="); rx_num(b, &k, seq, 1);
     rx_put(b, &k, " 连续 "); rx_num(b, &k, n, 0); rx_put(b, &k, " 次，"); rx_put(b, &k, what); b[k++] = '\n';
-    ssize_t w = write(&g_s2a_logfd ? g_s2a_logfd : 2, b, (size_t)k); (void)w;
+    ssize_t w = write(g_s2a_logfd, b, (size_t)k); (void)w;
 }
 int s2a_track_fault(void *addr, int is_write) {
     if (!g_pg) return 0;
