@@ -1769,6 +1769,7 @@ public class MainActivity extends Activity
     // ---- 即时存档：游戏内菜单（存下 / 删除 / 开关）与存档进度提示条 ----
     private File snapDir;   // SnapEntry.dir(statePath)，第一次用时算一次
     private TextView snapBanner;   // root 上方居中的「正在存下这一刻…」（Q6-A），第一次存时才建
+    private final Runnable snapHide = () -> showSnapBanner(false);
     private final android.os.Handler snapProbe = new android.os.Handler(android.os.Looper.getMainLooper());
 
     private File snapDir() {
@@ -1789,6 +1790,7 @@ public class MainActivity extends Activity
         long before = NativeBridge.snapResult();   // 先记结果计数，再发请求：存完 snapResult 变了才算这一次的
         long prevBytes = SnapEntry.bytes(dir);   // 上一份快照的大小，存失败时拿来对剩余空间
         int rc = NativeBridge.snapRequestSave(dir.getPath());
+        Log.i("S2Arm", "Snapshot save requested rc=" + rc);
         if (rc == -2) { snapToast(R.string.snap_busy); return; }
         if (rc == -3) { snapToast(R.string.snap_not_saved_logcap); return; }
         if (rc != 0) { snapToast(R.string.snap_not_saved); return; }
@@ -1802,11 +1804,16 @@ public class MainActivity extends Activity
             if (host == 0 || isFinishing()) { showSnapBanner(false); return; }
             long now = NativeBridge.snapResult();
             if (now != before) {
-                showSnapBanner(false);
-                if ((now & 1) != 0) {
-                    snapToast(R.string.snap_saved_at, java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(new java.util.Date()));
+                Log.i("S2Arm", "Snapshot save result ok=" + (now & 1));
+                if ((now & 1) != 0) {   // Q6-A：提示条自己换成「已存下这一刻（时间）」，2 秒后收起；时间取快照自己的时刻
+                    long at = SnapEntry.when(snapDir());
+                    String time = java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(new java.util.Date(at > 0 ? at : System.currentTimeMillis()));
+                    showSnapBanner(true);
+                    snapBanner.setText(getString(R.string.snap_saved_at, time));
+                    snapProbe.postDelayed(snapHide, 2000);
                     return;
                 }
+                showSnapBanner(false);
                 long free = getFilesDir().getUsableSpace();
                 if (free < prevBytes) snapToast(R.string.snap_no_space, android.text.format.Formatter.formatShortFileSize(this, free),
                     android.text.format.Formatter.formatShortFileSize(this, prevBytes));
@@ -1835,7 +1842,9 @@ public class MainActivity extends Activity
                 FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
                 android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL));
         }
+        snapProbe.removeCallbacks(snapHide);   // 上一次「已存下」的 2 秒收起不能收掉这一次的提示
         if (show) {
+            snapBanner.setText(R.string.snap_saving);
             int gap = Math.round(8 * getResources().getDisplayMetrics().density);
             int warm = warmNotice != null && warmNotice.getVisibility() == android.view.View.VISIBLE ? warmNotice.getHeight() + gap : 0;   // 预热提示开着时排在它下面
             ((FrameLayout.LayoutParams) snapBanner.getLayoutParams()).topMargin = windowInsets[1] + gap + warm;
@@ -1859,17 +1868,22 @@ public class MainActivity extends Activity
     private void snapDelete() {
         File dir = snapDir();
         if (dir == null) return;
-        int rc = NativeBridge.snapDelete(dir.getPath());
-        snapToast(rc == 0 ? R.string.snap_deleted : rc == -2 ? R.string.snap_busy : R.string.snap_delete_failed);
+        String path = dir.getPath();
+        new Thread(() -> {   // 删约 0.5 GB 的目录，不占主线程；结果提示回主线程
+            int rc = NativeBridge.snapDelete(path);
+            Log.i("S2Arm", "Snapshot delete rc=" + rc);
+            runOnUiThread(() -> snapToast(rc == 0 ? R.string.snap_deleted : rc == -2 ? R.string.snap_busy : R.string.snap_delete_failed));
+        }, "snap-delete").start();
     }
 
     private void snapToggle() {
         boolean on = SnapEntry.enabled(getFilesDir());
         try {
             SnapEntry.setEnabled(getFilesDir(), !on);
+            Log.i("S2Arm", "Snapshot switch set " + (on ? 0 : 1));
             snapToast(R.string.snap_toggle_next_start);
         } catch (java.io.IOException e) {
-            Log.w("S2Arm", "Instant save switch not written: " + e);
+            Log.w("S2Arm", "Snapshot switch write failed: " + e.getMessage());
             snapToast(R.string.snap_toggle_failed);
         }
     }

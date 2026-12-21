@@ -135,9 +135,16 @@ def save_problems(src):
     need('postDelayed(' in w and ', 250)' in w and '120000' in fn and 'Log.w(' in w and '!= before' in w, 'save flow: polls every 250 ms for a changed result, gives up after 120 s with a log line')
     need('(now & 1) != 0' in w and 'R.string.snap_saved_at' in w and 'R.string.snap_no_space' in w and 'free < prevBytes' in w and 'getUsableSpace()' in w,
          'save flow: lowest bit picks saved / failed; failure with free space < previous snapshot says snap_no_space')
+    need(re.search(r'snapBanner\.setText\(getString\(R\.string\.snap_saved_at,', w) is not None and 'snapProbe.postDelayed(snapHide, 2000)' in w
+         and 'SnapEntry.when(' in w and 'showSnapBanner(false)' in code(src['main']).split('snapHide =')[1].split(';')[0],
+         'save flow: success rewrites the banner to snap_saved_at (snapshot time) and hides it 2000 ms later')
+    need('Toast' not in w.split('(now & 1) != 0')[1].split('return;')[0] and 'snapToast(R.string.snap_saved_at' not in w, 'save flow: success is not a Toast')
     banner = code(body(src['main'], 'private void showSnapBanner('))
     need('R.string.snap_saving' in banner and 'root.addView(snapBanner' in banner and 'Gravity.TOP' in banner, 'save flow: top banner shows snap_saving on root')
     need('snapProbe.removeCallbacksAndMessages(null)' in code(body(src['main'], 'protected void onDestroy()')), 'save flow: onDestroy stops the poll')
+    need('Snapshot save requested rc=' in fn and 'Snapshot save result ok=' in w, 'logs: save requested (rc) and save result (ok) go to logcat')
+    need('new Thread(' in code(body(src['main'], 'private void snapDelete()')) and 'runOnUiThread(' in code(body(src['main'], 'private void snapDelete()'))
+         and 'Snapshot delete rc=' in code(body(src['main'], 'private void snapDelete()')), 'delete: runs off the UI thread, result Toast posted back, rc logged')
     d = code(body(src['main'], 'private void snapDeleteAsk()')) + code(body(src['main'], 'private void snapDelete()'))
     need(all(k in d for k in ('R.string.snap_delete_title', 'R.string.snap_delete_body', 'R.string.snap_delete,', 'android.R.string.cancel', 'NativeBridge.snapDelete(',
                               'R.string.snap_deleted', 'R.string.snap_busy', 'R.string.snap_delete_failed')), 'delete: asks first, then 0 / -2 / other say deleted / busy / failed')
@@ -149,6 +156,8 @@ def save_problems(src):
 def toggle_problems(src):
     fn = code(body(src['main'], 'private void snapToggle()'))
     bad = []
+    if 'Snapshot switch set ' not in fn or 'Snapshot switch write failed: ' not in fn:
+        bad.append('toggle: logs the new value and a write failure')
     if not ('SnapEntry.setEnabled(getFilesDir(), !on)' in fn and 'R.string.snap_toggle_next_start' in fn and 'R.string.snap_toggle_failed' in fn
             and fn.find('SnapEntry.setEnabled(') < fn.find('R.string.snap_toggle_next_start') < fn.find('R.string.snap_toggle_failed')):
         bad.append('toggle: flips the shared switch file, says next start on success and failed when the write throws')
@@ -246,6 +255,8 @@ class SnapEntryWiringTest(unittest.TestCase):
             ('main', 'rc == -3', 'rc == -99', save_problems, 'save flow: -3 says snap_not_saved_logcap'),
             ('main', 'if (gameMode && host != 0 && snapDir() != null)', 'if (gameMode && snapDir() != null)', menu_problems, 'menu rows: snapMenuState / SnapEntry.menu are called under'),
             ('main', 'long before = NativeBridge.snapResult();', 'long before = 0;', save_problems, 'save flow: snapResult() is read before'),
+            ('main', 'snapProbe.postDelayed(snapHide, 2000);', 'snapProbe.postDelayed(snapHide, 0);', save_problems, 'save flow: success rewrites the banner'),
+            ('main', 'new Thread(() -> {   // 删约', 'new Runnable(() -> {   // 删约', save_problems, 'delete: runs off the UI thread'),
             ('main', 'SnapEntry.setEnabled(getFilesDir(), !on);', 'on = !on;', toggle_problems, 'toggle: flips the shared switch file'),
             ('main', 'actions.add(row.enabled ? this::snapDeleteAsk : null);', 'actions.add(this::snapDeleteAsk);', menu_problems, 'menu rows: DELETE opens snapDeleteAsk'),
             ('zh', '<string name="snap_delete_body">', '<string name="snap_delete_bodyX">', string_problems, 'strings: zh has no snap_delete_body'),
