@@ -711,6 +711,7 @@ static void *run_game(void *context) {
 static void *stop_game(void *context) {
     auto *host = static_cast<AndroidHost *>(context);
     pthread_setname_np(pthread_self(), "s2arm-stop");
+    const auto hard_cap = std::chrono::steady_clock::now() + std::chrono::milliseconds(9000);   // 整个 stop_game 的绝对上限（见下方 ponytail 注释）
     if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(0);
     if (host->cooperative_exit.load()) {
         // 正式 Applet Exit 已送达：等客体自己收尾到 nnMain 返回。启动 worker 在客体停稳后
@@ -740,18 +741,32 @@ static void *stop_game(void *context) {
         int32_t frc = s2a_direct_finish(1);
         __android_log_print(ANDROID_LOG_INFO, "S2Arm", "stop_game: direct finish rc=%d", (int)frc);
     }
-    // 即时存档恢复在写存档 / 游戏内存时，1.5 秒期限到了的 _exit(124) 会截断存档文件：先等恢复做完，再走下面的期限
-    // ponytail: 8 秒上限 < MainActivity.stopGame 的 10 秒 finishAndRemoveTask 兜底；恢复超过 8 秒的游戏要把 Java 兜底一起放宽（惊奇整次恢复 4.2–4.3 秒）
+    // 即时存档恢复在写存档 / 游戏内存时，1.5 秒期限到了的 _exit(124) 会截断存档文件：先等恢复做完，再走下面的期限；
+    //   期限循环里也查（首局恢复在装载最后才开始，收局可能比它早到）：恢复忙着就不让 1.5 秒期限触发
+    // ponytail: 整个 stop_game 一条绝对上限 = 进入时刻 + 9 秒（含上面 cooperative_exit 最多 1.2 秒），在 MainActivity.stopGame 的 10 秒 finishAndRemoveTask 兜底之前；
+    //   到了上限照旧走 _exit(124)。恢复超过这个上限的游戏要把 Java 兜底一起放宽（惊奇整次恢复 4.2–4.3 秒）
+    auto ms_since = [](std::chrono::steady_clock::time_point t) { return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t).count(); };
     if (s2a_snap_restore_busy()) {
-        __android_log_print(ANDROID_LOG_INFO, "S2Arm", "stop_game: 即时存档恢复在写存档 / 游戏内存，等它做完再收局（最多 8 秒）");
+        __android_log_print(ANDROID_LOG_INFO, "S2Arm", "stop_game: 即时存档恢复在写存档 / 游戏内存，等它做完再收局（最多 9 秒，从收局起算）");
         auto wait0 = std::chrono::steady_clock::now();
-        while (s2a_snap_restore_busy() && std::chrono::steady_clock::now() - wait0 < std::chrono::milliseconds(8000)) usleep(10000);
-        auto waited = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - wait0).count();
-        if (s2a_snap_restore_busy()) __android_log_print(ANDROID_LOG_INFO, "S2Arm", "stop_game: 等了 %lld ms，恢复还没做完（没等到），照旧走期限", waited);
-        else __android_log_print(ANDROID_LOG_INFO, "S2Arm", "stop_game: 等了 %lld ms，恢复做完", waited);
+        while (s2a_snap_restore_busy() && std::chrono::steady_clock::now() < hard_cap) usleep(10000);
+        if (s2a_snap_restore_busy()) __android_log_print(ANDROID_LOG_INFO, "S2Arm", "stop_game: 等了 %lld ms，恢复还没做完（没等到），照旧走期限", ms_since(wait0));
+        else __android_log_print(ANDROID_LOG_INFO, "S2Arm", "stop_game: 等了 %lld ms，恢复做完", ms_since(wait0));
     }
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
-    while (std::chrono::steady_clock::now() < deadline) {
+    bool loop_wait = false;
+    std::chrono::steady_clock::time_point loop_wait0;
+    for (;;) {
+        bool raw_busy = s2a_snap_restore_busy();
+        bool hold = raw_busy && std::chrono::steady_clock::now() < hard_cap;   // 恢复忙着且没到绝对上限：不让 1.5 秒期限触发
+        if (hold && !loop_wait) {
+            loop_wait = true; loop_wait0 = std::chrono::steady_clock::now();
+            __android_log_print(ANDROID_LOG_INFO, "S2Arm", "stop_game: 即时存档恢复在写存档 / 游戏内存，等它做完再收局（最多 9 秒，从收局起算）");
+        } else if (loop_wait && !hold) {
+            loop_wait = false;
+            __android_log_print(ANDROID_LOG_INFO, "S2Arm", raw_busy ? "stop_game: 等了 %lld ms，恢复还没做完（没等到），照旧走期限" : "stop_game: 等了 %lld ms，恢复做完", ms_since(loop_wait0));
+        }
+        if (!hold && std::chrono::steady_clock::now() >= deadline) break;
         if (host->run_returned.load()) return nullptr;   // 启动 worker 已转交 shared shutdown。
         struct s2a_android_runtime_status status{};
         if (s2a_android_runtime_status(1, &status) == 0 && status.last_phase == S2A_RUNTIME_GUEST_RUNNING) {

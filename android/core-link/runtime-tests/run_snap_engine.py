@@ -522,6 +522,7 @@ try:
     rcmd = [a.cc, '-std=gnu11', '-D_GNU_SOURCE', '-D__ANDROID__', '-DS2A_UNIT_TEST', '-pthread', '-w', '-no-pie'] + inc + ['-I', str(lz4), str(test.with_name('snap_restore_busy_test.c')), '@SRC', str(snapsw), '-o', '@OUT', '-Wl,--unresolved-symbols=ignore-all']
     (out / 'restore-busy-mut').mkdir(exist_ok=True)
     mut('restore-no-busy', snapc, 'atomic_store(&g_snap_restore_busy, 1);', '', rcmd, [([str(out / 'restore-busy-mut')], {})])
+    mut('restore-no-clear', snapc, 'atomic_store(&g_snap_restore_busy, 0);', '', rcmd, [([str(out / 'restore-busy-mut')], {})])
     mut('timer-no-once', snapc, 'if (atomic_exchange(&g_snap_timer_armed, 1)) return;', '', tcmd, [(['late', '1'], {'S2A_TEST_SNAP_PROP': '1'})])
     gcmd = [a.cc, '-std=gnu11'] + inc + [str(test.with_name('snap_nogfx_test.c')), '@SRC', '-o', '@OUT']
     gcmd = [x for x in gcmd] + ['-lz']
