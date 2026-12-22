@@ -967,6 +967,7 @@ public class MainActivity extends Activity
 
     @Override protected void onResume() {
         super.onResume(); resumed = true;
+        snapLaterShow();   // 不在前台时到的存档失败结果：回前台说一次
         // A rejected cold-start configuration never owns a native game host.
         // Do not acquire the game storage lease for a session that cannot start.
         if (!runtimeLoaded || (gameMode && host == 0)) return;
@@ -1912,9 +1913,9 @@ public class MainActivity extends Activity
                 }
                 showSnapBanner(false);
                 long free = getFilesDir().getUsableSpace();
-                if (free < prevBytes) snapNotice(R.string.snap_no_space, android.text.format.Formatter.formatShortFileSize(this, free),
+                if (free < prevBytes) snapFailed(true, R.string.snap_no_space, android.text.format.Formatter.formatShortFileSize(this, free),
                     android.text.format.Formatter.formatShortFileSize(this, prevBytes));
-                else snapToast(R.string.snap_not_saved);
+                else snapFailed(false, R.string.snap_not_saved);
                 return;
             }
             if (android.os.SystemClock.elapsedRealtime() >= deadline) {
@@ -2138,6 +2139,20 @@ public class MainActivity extends Activity
             if (tries >= 119) { Log.w("S2Arm", "Snapshot restore: no result within 120 s"); return; }
             watchSnapResult(tries + 1);
         }, 1000);
+    }
+
+    // 存档没存上：在前台照旧提示（dialog 选提示框还是 Toast）；不在前台（存档中按了 HOME / 切走，Toast 看不到）先记下，
+    //   回前台时（onResume → snapLaterShow）用只有「好」的提示框说一次，文案不变。ff0225670 真机 U7：后台冻结失败的结果到时游戏在后台，回来什么都没看到
+    private int snapLaterRes;
+    private Object[] snapLaterArgs;
+    private void snapFailed(boolean dialog, int res, Object... args) {
+        if (!resumed) { snapLaterRes = res; snapLaterArgs = args; Log.i("S2Arm", "Snapshot save failed while not in the foreground: notice deferred to resume"); return; }
+        if (dialog) snapNotice(res, args); else snapToast(res, args);
+    }
+    private void snapLaterShow() {
+        if (snapLaterRes == 0) return;
+        int res = snapLaterRes; snapLaterRes = 0;
+        snapNotice(res, snapLaterArgs);
     }
 
     private void snapNotice(int res, Object... args) {   // 只讲发生了什么，按钮只有「好」；长句用它不用 Toast（安卓 12+ Toast 只显示两行）

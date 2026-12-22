@@ -524,8 +524,10 @@ def guard_problems(src):
         m = re.search(r'case %s:(.*?)break;' % item, fn, re.S)
         need(m is not None and ref in m.group(1), 'delete race: the %s row is not clickable while deleting' % item)
     # 长句失败提示用只有「好」的提示框（安卓 12+ Toast 只显示两行）；短句照旧 Toast
+    #   存档结果的空间不够走 snapFailed(true, …)：前台马上提示框，不在前台回来再用提示框说（snap_later_notice_test.py 跑行为）
     for name, n in (('snap_no_space', 1), ('snap_not_saved_logcap', 1), ('snap_restore_failed', 2)):
-        need('snapToast(R.string.%s' % name not in main and main.count('snapNotice(R.string.%s' % name) == n,
+        cnt = main.count('snapNotice(R.string.%s' % name) + (main.count('snapFailed(true, R.string.%s' % name) if name == 'snap_no_space' else 0)
+        need('snapToast(R.string.%s' % name not in main and 'snapFailed(false, R.string.%s' % name not in main and cnt == n,
              'failure dialogs: %s is an OK-only dialog (snapNotice), not a Toast' % name)
     nb = code(body(src['main'], 'private void snapNotice('))
     need('AlertDialog.Builder(this)' in nb and 'getString(res, args)' in nb and 'setPositiveButton(android.R.string.ok, null)' in nb
@@ -724,7 +726,7 @@ class SnapEntryWiringTest(unittest.TestCase):
             ('main', 'if (snapDeleting) { snapToast(R.string.snap_busy); return; }   // 正在删快照\n        File dir = snapDir();\n        if (dir == null || host == 0) return;\n        long before',
              'File dir = snapDir();\n        if (dir == null || host == 0) return;\n        long before', guard_problems, 'delete race: private void snapSave() returns early'),
             ('main', 'row.enabled && !snapDeleting ? this::snapRestoreAsk : null', 'row.enabled ? this::snapRestoreAsk : null', guard_problems, 'delete race: the RESTORE row'),
-            ('main', 'snapNotice(R.string.snap_no_space,', 'snapToast(R.string.snap_no_space,', guard_problems, 'failure dialogs: snap_no_space'),
+            ('main', 'snapFailed(true, R.string.snap_no_space,', 'snapFailed(false, R.string.snap_no_space,', guard_problems, 'failure dialogs: snap_no_space'),
             ('main', '{ snapNotice(R.string.snap_not_saved_logcap); return; }', '{ snapToast(R.string.snap_not_saved_logcap); return; }', guard_problems, 'failure dialogs: snap_not_saved_logcap'),
             ('main', '        if (this instanceof SnapRelaunchActivity) snapRelaunchBack();\n        else if', '        if', guard_problems, 'relaunch back: onBackPressed'),
             ('manifest', 'android:excludeFromRecents="true" android:enableOnBackInvokedCallback="true"\n            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode" />\n        <service',
