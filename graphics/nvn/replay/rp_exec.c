@@ -330,6 +330,7 @@ static uint64_t g_ts_fallbacks;
 //   （完成回调 − 帧内段间空），前面的往前推「它到最后一条之间显卡真做活的时间」（段间空不算，rp_gap_active）。
 //   取不到设备钟（查询没就绪、槽满、段重叠、回绕）的条照旧；有校准扩展的设备不走这条。
 static uint64_t g_ts_true_n[2];   // 往前推了的 / 取不到照旧的
+static uint64_t g_ts_stale_n;      // 时间戳采样早于当前时钟段（前后台切换前采的）的条数，只用来限频打日志；会话收尾清零
 void rp_ts_true_stats(uint64_t w[2]) { for (int i = 0; i < 2; i++) w[i] = __atomic_load_n(&g_ts_true_n[i], __ATOMIC_RELAXED); }
 uint64_t rp_timestamp_fallback_take(void) { return __atomic_exchange_n(&g_ts_fallbacks, 0, __ATOMIC_RELAXED); }
 // 校准报告的写回顺序独立于段计时。缺段时长、查询无效、槽满时仍会写回，下一条也要看见它。
@@ -480,7 +481,12 @@ static void sub_done(void *user, const nvn_gpu_done *d) {
                     nvn_unimpl("timestamp", "slot_oom", NULL); t = s2a_guest_tick();
                 } else if (s->p[i].ts && !s->p[i].dev) {
                     const nvn_gpu_timestamp_result *v = &s->p[i].ts->values[s->p[i].slot];
-                    if (!v->valid || !s2a_guest_tick_from_host_ns(v->host_ns, &t)) {
+                    const int cv = v->valid ? s2a_guest_tick_from_host_ns(v->host_ns, &t) : 0;
+                    if (cv < 0) {   // 采样早于当前时钟段：切后台冻结 / 回前台解冻前采的，换不回游戏时钟。窗口生命周期里本来就有，不是没接的功能：
+                        //   不记「未接」、不报红，取当前游戏时钟，打普通日志（首条，之后每 600 条一行）。ff0225670 真机 U7 回前台出过一行「timestamp result_unavailable」红行
+                        t = s2a_guest_tick(); const uint64_t sn = __atomic_add_fetch(&g_ts_stale_n, 1, __ATOMIC_RELAXED);
+                        if (sn == 1 || sn % 600 == 0) { char b[200]; snprintf(b, sizeof b, "时间戳采样早于当前时钟段（切后台 / 回前台前采的），按当前游戏时钟写（本局累计 %llu 条）", (unsigned long long)sn); nvn_plat_log(NVN_PLAT_LOG_INFO, "timestamp", b); }
+                    } else if (!cv) {
                         nvn_unimpl("timestamp", "result_unavailable", NULL); t = s2a_guest_tick();
                     } else if (d->status == NVN_GPU_DONE_OK) idle = s->p[i].ts->gap_ns;
                 } else t = s2a_guest_tick(); // 无能力 / 超额：明确计数的既有回落
@@ -674,7 +680,7 @@ int rp_cold_submit_scope(nvn_gpu_cmd cmd, nvn_gpu_cmd *pre) {
 void rp_exec_reset(void) {   // 会话收尾：遮挡计数与条件渲染的账清掉
     memset(&g_gap, 0, sizeof g_gap);
     for (int i = 0; i < RP_GT_FRAMES; ++i) atomic_store(&g_rp_gt_frames[i].untagged, 0);
-    memset(g_ts_published, 0, sizeof g_ts_published);
+    memset(g_ts_published, 0, sizeof g_ts_published); __atomic_store_n(&g_ts_stale_n, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_bad_readback_fence, 0, __ATOMIC_RELEASE);
     g_occ_used = g_occ_counting = g_occ_seg = g_occ_pass = 0; g_occ_cur = -1; g_occ_next = 0; g_occ_acc = 0;
     g_rc_skip = g_rc_active = 0; g_rc_npend = g_rc_nsub = 0; if (g_rc_occ) memset(g_rc_occ, 0, (size_t)g_rc_ocap * 8); g_rc_on = 0;

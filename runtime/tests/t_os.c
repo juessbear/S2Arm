@@ -74,7 +74,7 @@ void s2a_os_session_reset(void);
 static void sampled(const char *what, uint64_t host, int valid, uint64_t want) {
     uint64_t out = 0xa5a5;
     eq(what, s2a_guest_tick_from_host_ns(host, &out), valid);
-    eq(what, out, valid ? want : 0xa5a5);   // 失败不覆盖调用者结果；0 是合法读数
+    eq(what, out, valid > 0 ? want : 0xa5a5);   // 失败不覆盖调用者结果；0 是合法读数
 }
 int main(void) {
     at(1000);  eq("① 没冻结：游戏时间 = 壁钟", guest_ns(), 1000);
@@ -85,10 +85,10 @@ int main(void) {
     at(2000);  guest_clock_freeze_for(1, 1);
     at(5000);  eq("② 后台冻结后壁钟走 3000：游戏时间停在冻结那一刻 2000", guest_ns(), 2000);
     sampled("采样：当前冻结区间映射到冻结值", 3000, 1, 38);
-    sampled("采样：冻结前的异步历史不套用新映射", 1999, 0, 0);
+    sampled("采样：冻结前的异步历史不套用新映射（早于当前时钟段回 -1）", 1999, -1, 0);
     at(7000);  guest_clock_freeze_for(1, 0);
     eq("③ 解冻那一刻：从 2000 接着走", guest_ns(), 2000);
-    sampled("采样：解冻前历史无效", 6999, 0, 0);
+    sampled("采样：解冻前历史无效（早于当前时钟段回 -1）", 6999, -1, 0);
     sampled("采样：解冻边界归新映射", 7000, 1, 38);
     at(7500);  eq("④ 解冻后壁钟走 500：2500", guest_ns(), 2500);
     sampled("采样：扣除已冻结的 5000 ns", 7250, 1, 43);
@@ -146,11 +146,11 @@ int main(void) {
     s2a_guest_tick_hz_set(19200000);
 
     at(1000000); s2a_os_session_reset();
-    sampled("采样：新局拒绝旧局时间", 999999, 0, 0);
+    sampled("采样：新局拒绝旧局时间（早于当前时钟段回 -1）", 999999, -1, 0);
     sampled("采样：新局清除累计暂停", 1000000, 1, 19200);
     at(2000000); guest_clock_freeze(1);
     at(3000000); s2a_os_session_reset();
-    sampled("采样：冻结新局拒绝旧局时间", 2999999, 0, 0);
+    sampled("采样：冻结新局拒绝旧局时间（早于当前时钟段回 -1）", 2999999, -1, 0);
     at(4000000); sampled("采样：冻结新局用新基点", 4000000, 1, 57600);
     guest_clock_freeze(0);
 

@@ -254,11 +254,12 @@ uint64_t guest_tick(void) { return s2a_ns_to_tick(guest_ns()); }
 uint64_t s2a_guest_tick(void) { return guest_tick(); }       // 导出给 C#（接口 v2.8）：与 cntpct 门 / GetSystemTick 同一个计数器
 // #653：转换后端给的采样时刻，不是完成回调当前时刻。仅当前映射区间有完整信息；
 // 冻结/解冻之前的延迟结果不能减「现在的 lost」冒充历史时钟，明确无效交调用者处理。
+//   回 -1：采样早于当前时钟段（冻结 / 解冻 / 新局切了段，这条结果是上一段里采的）——前后台切换时本来就有，调用方不报红；其余无效回 0
 int s2a_guest_tick_from_host_ns(uint64_t host_ns, uint64_t *out) {
     if (!out) return 0;
     pthread_mutex_lock(&g_clk_mu);
     uint64_t now = now_ns(), lost = atomic_load(&g_clk_lost), ns = 0;
-    int valid = host_ns >= g_clk_since && host_ns <= now;
+    const int stale = host_ns < g_clk_since; int valid = !stale && host_ns <= now;
     if (valid && atomic_load(&g_clk_fz)) ns = atomic_load(&g_clk_fv);
     else if (valid && host_ns >= lost) ns = host_ns - lost;
     else valid = 0;
@@ -266,7 +267,7 @@ int s2a_guest_tick_from_host_ns(uint64_t host_ns, uint64_t *out) {
     if (!g_tick_hz || ticks > UINT64_MAX) valid = 0;
     if (valid) *out = (uint64_t)ticks;
     pthread_mutex_unlock(&g_clk_mu);
-    return valid;
+    return stale ? -1 : valid;
 }
 // 含睡眠的单调钟（#863）：苹果 CLOCK_MONOTONIC 睡眠照走（plat_now_ns 的 mach_absolute_time 不走），Linux / 安卓用 CLOCK_BOOTTIME。弱定义：单测换成假钟
 __attribute__((weak)) uint64_t s2a_cont_ns(void) {
