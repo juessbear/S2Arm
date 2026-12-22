@@ -86,14 +86,18 @@ def main():
                 ('回前台不清记录', 'int res = snapLaterRes; snapLaterRes = 0;', 'int res = snapLaterRes;'),
                 ('onResume 不调 snapLaterShow', '        snapLaterShow();   // 不在前台', '        // 不在前台')]
         neg = []
-        for i, (name, old, new) in enumerate(muts):
-            if src.count(old) != 1:
-                neg.append(f'负对照锚点找不到：{name}')
-                continue
-            ok = bool(run(src.replace(old, new), Path(t) / f'mut{i}', javac, java))
-            print(f'  negative control {name}:', 'PASS (rejected)' if ok else 'FAIL (not rejected)')
-            if not ok:
-                neg.append(name)
+        print('【负对照开始】', flush=True)   # 变异按设计红的输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
+        try:
+            for i, (name, old, new) in enumerate(muts):
+                if src.count(old) != 1:
+                    neg.append(f'负对照锚点找不到：{name}')
+                    continue
+                ok = bool(run(src.replace(old, new), Path(t) / f'mut{i}', javac, java))
+                print(f'  negative control {name}:', 'PASS (rejected)' if ok else 'FAIL (not rejected)', flush=True)
+                if not ok:
+                    neg.append(name)
+        finally:
+            print('【负对照结束】', flush=True)
     if bad or neg:
         raise SystemExit(f'FAIL snap_later_notice_test：{bad + neg}')
     print('PASS snap_later_notice_test（5 个场景 + 2 条接线，3 个负对照被拒）')
