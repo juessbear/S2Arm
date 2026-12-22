@@ -103,7 +103,8 @@ typedef struct thr {
     // 发信号攒到返回游戏前才叫醒（wake_flush）：wl_on = 这次系统调用可以攒，wl = 攒着的；sigs = 还有几次唤醒没发到本线程（最高位 = 已经有人想释放）；
     struct { struct thr *t; int kq; } wl[WL_MAX]; int wl_n, wl_on; _Atomic uint32_t sigs;
     // 即时存档：冻结时停在游戏原代码里（忙等，不进门）的线程被 Mach 挂住，记下完整寄存器现场（恢复时装回、从原指令接着跑）
-    int snap_run; struct snap_mach_ctx *snap_mc;   // 即时存档：Mach 挂住时的现场（用时才分配；开关关着恒空）。安卓是冻结时 SIGURG 停在游戏代码里、从信号帧取的现场（解冻清 snap_run）
+    int snap_run; struct snap_mach_ctx *snap_mc;   // 即时存档：Mach 挂住时的现场（用时才分配；开关关着恒空）。安卓是冻结时 SIGURG 停在游戏代码里、从信号帧取的现场（解冻清 snap_run）。
+                                                    //   2 = 停在读计数器门 / 自旋闸里、按门帧取的现场（snap_gate_take；苹果没 Mach 挂，解冻不 thread_resume）
 #if defined(__APPLE__)
     mach_port_t mport;
     int kqw, kqfd; // Apple timed waits use this thread-owned kqueue.
@@ -151,7 +152,7 @@ typedef struct thr {
     uint64_t wait_t0;                  // 诊断：这次开始等待的时刻（mach 时基），线程表打「已等多久」
     _Atomic int in_svc;                // 此刻在系统调用里（含阻塞在等待里）
     _Atomic int pause; int pmach;
-    int park_at;                       // 即时存档：最近一次停进 pause_park 的位置（1 系统调用入口、2 出口、3 宿主函数回客体、0 其他）
+    int park_at;                       // 即时存档：最近一次停进 pause_park 的位置（1 系统调用入口、2 出口、3 宿主函数回客体、4 读计数器门 / 自旋闸、0 其他）
 #if !defined(__APPLE__)
     int pgstk;                         // 即时存档（安卓）：pmach 那次 SIGURG 到时本线程在不在自己的客体栈上（on_preempt 在改道之前取，见 self_on_guest_stack）
 #endif
@@ -2198,8 +2199,8 @@ __attribute__((noinline)) void s2a_core_block_end(void) {
     s2a_core_enter();
     if (on) hostcore_corewait(ra, thread_clock() - t0);   // 取核期间等了多久：持着宿主锁等核就是环的那一半
 }
-// 暂停 / 进后台冻结期间不占核（S2A_CORES）
-static void pause_park(thr_t *t) {
+// 暂停 / 进后台冻结期间不占核（S2A_CORES）。life_only：只为暂停与生命周期冻结停（存不下现场的停放点，即时存档冻结一到就放它走，见 s2a_guest_return）
+static void pause_park_when(thr_t *t, int life_only) {
     core_release(t);
     glock();
 #if !defined(__APPLE__)
@@ -2210,7 +2211,8 @@ static void pause_park(thr_t *t) {
 #if !defined(__APPLE__)
     pause_diag_boundary_locked(t, 11);
 #endif
-    while (!atomic_load(&g_session_stop) && (atomic_load(&t->pause) || atomic_load(&g_frz))) thread_condition_wait(t, &g_pause_cv, NULL);
+    while (!atomic_load(&g_session_stop) && (atomic_load(&t->pause) || (atomic_load(&g_frz) && !(life_only && atomic_load(&g_snap_frz)))))
+        thread_condition_wait(t, &g_pause_cv, NULL);
     atomic_store(&t->paused_ack, 0);
 #if !defined(__APPLE__)
     // park_at 只表示「此刻停在门入口 / 出口」；离开停放就清掉，免得非门里的代停（thr_pause 的 pwait、android_wait_pause_locked）
@@ -2218,6 +2220,7 @@ static void pause_park(thr_t *t) {
     t->park_at = 0;
 #endif
     pthread_mutex_unlock(&G); }
+static void pause_park(thr_t *t) { pause_park_when(t, 0); }
 #if defined(__APPLE__)
 // 出系统调用回游戏代码前的最后一次认暂停（苹果，审计 P1-49）：清 in_svc 之后再查一次 pause / 冻结。
 //   暂停方持 G「先置 pause、再读 in_svc」，看到 in_svc=1 就当场代发 ack（目标在系统调用里，门帧即上下文）；这里「先清 in_svc、再读 pause」
@@ -2241,28 +2244,33 @@ static _Atomic int g_unpaired_n;   // 回客体时发现 DM_BLOCK 未配对的�
 //   先 park 再取核，同 svc_exit：park 内先 core_release 再等恢复，反了就是暂停期间白占一个核。
 // 门里的暂停停靠点（gate.c：读计数器门、自旋闸返回前调；#2253 D-J8E3 PICO PARK 2）：按计数器忙等的游戏线程几乎全部时间在门块 / 宿主
 //   （s2a_tick_wait 满 2 ms 后睡）里，暂停方 Mach 挂起只收停在模块原代码上的现场（门块借着 x29 / x30），2 秒内撞不上就判死——
-//   0.7.1 iPad 上 SuspendThread 重试 74035 次，最后一次挂在门块返回点（pc = lr，补丁区）。这里认 SetThreadActivity 暂停（与生命周期冻结，
-//   同 s2a_guest_return），自己停进 pause_park；上下文取门帧（thr_context3 的门帧分支：pmach 在恢复时已清），pc = 原指令 + 4 =
-//   门返回后接着执行的位置，计数器值已写进目标寄存器（调用方在算完之后调）。停完恢复原来的门帧记录（这条线程不在系统调用里，svc_regs
-//   之前那份照旧给下一次系统调用前的读者）。即时存档冻结不在这里停（park_at 1 / 2 是系统调用入口 / 出口语义），同 s2a_guest_return
-void s2a_gate_stop(uint64_t *regs, uint64_t orig) {
+//   0.7.1 iPad 上 SuspendThread 重试 74035 次，最后一次挂在门块返回点（pc = lr，补丁区）。这里认 SetThreadActivity 暂停、生命周期冻结与
+//   即时存档冻结，自己停进 pause_park（park_at 4）；上下文取门帧（thr_context3 的门帧分支：pmach 在恢复时已清），pc = resume = 门返回后游戏接着执行的位置：
+//   读计数器门是原指令 + 4（门块 ldp x29, x30 后 b 原指令 + 4，计数器值已写进目标寄存器，调用方在算完之后调）；自旋闸是自旋区头（门块回到区头的副本，
+//   重新转一圈，门帧是转完一圈、跳回区头前的寄存器）。svc_pc 记 resume − 4：门帧口径统一按 svc_pc + 4 续跑（同系统调用门帧，thr_context3 与即时存档 snap_gate_take 都这样取）。
+//   停完恢复原来的门帧记录（这条线程不在系统调用里，svc_regs 之前那份照旧给下一次系统调用前的读者）。
+// 即时存档冻结也在这里停、按 RUN 记现场（snap_gate_take）：ff0225670 真机 U7 存档途中按 HOME，生命周期冻结先把忙等线程停在这里（park_at 0、pmach 0），
+//   冻结判定不认、SIGURG 叫不醒（睡在宿主条件等待里），生命周期冻结又一直在，5 次冻结都到不齐（try1 线程 126；try2 线程 122 / 121 / 81）
+void s2a_gate_stop(uint64_t *regs, uint64_t resume) {
     thr_t *t = thread_current_or_null(); if (!t) return;
-    if (!atomic_load(&t->pause) && !(atomic_load(&g_frz) && !atomic_load(&g_snap_frz))) return;
+    if (!atomic_load(&t->pause) && !atomic_load(&g_frz)) return;
     uint64_t *sr = t->svc_regs, sp = t->svc_pc; int had = t->held_core != 0;
-    t->svc_regs = regs; t->svc_pc = orig; t->park_at = 0;
+    t->svc_regs = regs; t->svc_pc = resume - 4; t->park_at = 4;
 #if !defined(__APPLE__)
     // 安卓的 pmach 只在 on_preempt 里置、恢复时不清：上一次抢占留下的 1 会让取上下文（thr_context3）与即时存档冻结把旧信号帧当成这次停住的现场
     t->pmach = 0;
 #endif
     pause_park(t);
+    t->park_at = 0;   // 苹果的 pause_park 离开时不清 park_at：这里清掉，免得之后代停（thr_pause 的 pwait）置 paused_ack 时被当成还停在门里
     t->svc_regs = sr; t->svc_pc = sp;
     if (had) core_acquire(t);
 }
 void s2a_guest_return(void) {
     if (!lazy_core()) return;
     thr_t *t = thread_current_or_null(); if (!t) return;
-    // 即时存档冻结时不在这里停：这里是宿主函数回客体的半路，现场不在门帧里，存不下；放它跑到下一次系统调用入口再停
-    if (atomic_load(&t->pause) || (atomic_load(&g_frz) && !atomic_load(&g_snap_frz))) { t->park_at = 3; pause_park(t); }
+    // 即时存档冻结时不在这里停：这里是宿主函数回客体的半路，现场不在门帧里，存不下；放它跑到下一次系统调用入口再停。
+    //   已为暂停 / 生命周期冻结停在这里的，即时存档冻结一开始也放它走（pause_park_when life_only），同样跑到下一次系统调用入口、读计数器门再停
+    if (atomic_load(&t->pause) || (atomic_load(&g_frz) && !atomic_load(&g_snap_frz))) { t->park_at = 3; pause_park_when(t, 1); }
     if (t_blk > 0) {   // 有 DM_BLOCK 没配对：不取核（惰性化后不再崩，而是让这条线程饿死自己），打红早报
         if (atomic_fetch_add(&g_unpaired_n, 1) < 8) LOG("【红】回客体时 DM_BLOCK 未配对（t_blk=%d），不取核", t_blk);
         return; }
@@ -2801,6 +2809,7 @@ int s2a_guest_pause_all(void) {
 // ---------- 即时存档：冻结到「门里」安全点并抓线程现场 / 句柄表 ----------
 // 安全点只认门里的四种：入口停（park_at 1，门帧是入参）、出口停（2，门帧是返回值）、内核等待中（未被唤醒）、SleepThread 睡着。
 //   0.5 秒后还没到门、停在游戏原代码里忙等的：苹果 Mach 挂住取现场，安卓发 SIGURG 让它停进 pause_park、从信号帧取现场（RUN）；宿主函数回客体处不停（s2a_guest_return 看 g_snap_frz）。
+//   停在读计数器门 / 自旋闸里的（s2a_gate_stop，park_at 4）按门帧取现场，也记 RUN（snap_gate_take）。
 // 成功回 0 并保持冻结（g_frz、g_snap_frz 不清；调用方存完就退出进程）；超时回 -1 并放开
 static uint64_t tsd_slot(thr_t *t, pthread_key_t k);
 enum { SNAP_T_ENTRY = 1, SNAP_T_EXIT = 2, SNAP_T_WAIT = 3, SNAP_T_SLEEP = 4, SNAP_T_DEAD = 5, SNAP_T_UNSTARTED = 6, SNAP_T_RUN = 7 };   // RUN：停在游戏原代码里（苹果 Mach 挂住，安卓 SIGURG 停住）
@@ -2825,6 +2834,19 @@ static int snap_state_raw(thr_t *t) {   // 持 G
     if (snap_cs_blocked(t)) return SNAP_T_ENTRY;
     return 0;
 }
+// 停在读计数器门 / 自旋闸里的（s2a_gate_stop：park_at 4，暂停、生命周期冻结或即时存档冻结停进来的）：按门帧取现场记成 RUN（snap_run 2），两平台同一条。
+//   门帧布局同 thr_context3 的门帧分支；pc = svc_pc + 4 = 门返回后游戏接着执行的位置（s2a_gate_stop 记的 resume）。没有切栈槽（宿主栈上进的门）存不下，不记
+static int snap_gate_take(thr_t *t) {   // 持 G
+    if (!atomic_load(&t->paused_ack) || t->park_at != 4 || t->pmach || atomic_load(&t->in_svc) || !t->svc_regs) return 0;
+    const uint64_t *r = t->svc_regs; if (!r[816 / 8]) return 0;
+    if (!t->snap_mc && !(t->snap_mc = calloc(1, sizeof *t->snap_mc))) return 0;
+    struct snap_mach_ctx *mc = t->snap_mc; const uint64_t *g = (const uint64_t *)(uintptr_t)r[100];
+    for (int i = 0; i < 29; i++) mc->regs[i] = r[i];
+    mc->regs[29] = g[4]; mc->regs[30] = g[5]; mc->regs[31] = (uint64_t)(uintptr_t)(g + 6); mc->regs[32] = t->svc_pc + 4; mc->regs[33] = r[96];
+    memcpy(mc->neon, (const uint8_t *)r + 256, sizeof mc->neon); mc->fpsr = (uint32_t)r[97]; mc->fpcr = (uint32_t)r[98];
+    t->snap_run = 2; LOG("即时存档：线程 id %llu 停在读计数器门 / 自旋闸里（续跑 %#llx），按门帧取现场", (unsigned long long)t->id, (unsigned long long)mc->regs[32]);
+    return 1;
+}
 #if defined(__APPLE__)
 // 放开冻结 / 恢复时 Mach 挂住的线程：虚拟核开着且它此刻不持核（冻结方代放过、或恢复局新建的）→ 先挂抢占信号，放开后执行任何游戏指令前进 tramp 取核
 static void snap_run_resume(thr_t *t) {
@@ -2836,7 +2858,8 @@ static void snap_run_resume(thr_t *t) {
 void s2a_snap_thaw(void) {
 #if defined(__APPLE__)
     // 冻结时代放过核的（off_guest 标着）：放开前先挂抢占信号，回游戏代码执行任何指令前先进 tramp 按优先级取核（同 thr_unpause）
-    glock(); for (thr_t *t = g_all; t; t = t->all) if (t->snap_run) { t->snap_run = 0; snap_run_resume(t); } pthread_mutex_unlock(&G);
+    //   按门帧取的（snap_run 2）没被 Mach 挂，停在 pause_park 里，下面放开冻结时广播唤醒
+    glock(); for (thr_t *t = g_all; t; t = t->all) if (t->snap_run) { int m = t->snap_run == 1; t->snap_run = 0; if (m) snap_run_resume(t); } pthread_mutex_unlock(&G);
 #else
     // SIGURG 停住记成 RUN 的：清掉标记（不留到下一次冻结当已到齐）。它们停在 pause_park，下面放开冻结时被广播唤醒，android_preempt_resume 取核后回到被打断的指令
     glock(); for (thr_t *t = g_all; t; t = t->all) t->snap_run = 0; pthread_mutex_unlock(&G);
@@ -2859,7 +2882,8 @@ static int self_on_guest_stack(void) { return sw_xstack_slot_on_guest((uint64_t)
 __attribute__((weak)) int s2a_mem_query(uint64_t addr, s2a_meminfo *out) { (void)addr; memset(out, 0, sizeof *out); return 0; }
 #endif
 int s2a_snap_freeze(int timeout_ms, int *nthr, int *nst) {
-    glock(); atomic_store(&g_snap_frz, 1); atomic_store(&g_frz, 1); pthread_mutex_unlock(&G);
+    // 广播：为暂停 / 生命周期冻结停在宿主函数回客体处的（s2a_guest_return，park_at 3）存不下，放它跑到下一个门再停
+    glock(); atomic_store(&g_snap_frz, 1); atomic_store(&g_frz, 1); pthread_cond_broadcast(&g_pause_cv); pthread_mutex_unlock(&G);
     uint64_t t0 = now_ns(), dl = t0 + (uint64_t)timeout_ms * 1000000;
 #if !defined(__APPLE__)
     uint64_t kick_t = 0;   // 本次冻结里上一次发 SIGURG 的时刻
@@ -2867,7 +2891,7 @@ int s2a_snap_freeze(int timeout_ms, int *nthr, int *nst) {
     for (;;) {
         int n = 0, left = 0; memset(nst, 0, sizeof(int) * 8);
         glock();
-        for (thr_t *t = g_all; t; t = t->all) { n++; int st = snap_state(t); nst[st]++; if (!st) left++; }
+        for (thr_t *t = g_all; t; t = t->all) { n++; if (!t->snap_run) snap_gate_take(t); int st = snap_state(t); nst[st]++; if (!st) left++; }
         if (!left) {   // 判齐：C# 里阻塞的那些，此刻另存门帧与请求消息（之后它若完成、C# 会改写这两处）
             for (thr_t *t = g_all; t; t = t->all) { t->snap_cs = 0; if (atomic_load(&t->paused_ack) || t->wkind || !snap_cs_blocked(t)) continue;
                 t->snap_cs_ret = atomic_load(&t->cs_ret); memcpy(t->snap_cs_frame, t->svc_regs, sizeof t->snap_cs_frame); memcpy(t->snap_cs_msg, t->tlr, sizeof t->snap_cs_msg);
@@ -2926,12 +2950,13 @@ int s2a_snap_freeze(int timeout_ms, int *nthr, int *nst) {
                                  t->svc_regs ? (((const uint64_t *)t->svc_regs)[816 / 8] ? "有" : "没有") : "（无）");
 #if !defined(__APPLE__)
                 // 没停住 / 不算安全点的原因：在系统调用里（不发信号，等它回门）；停在游戏代码里但不在自己的客体栈上；停住了但没取到现场；
-                //   其余 pmach=0：信号到时在补丁岛 / 宿主代码里、信号没送到（VM futex 里屏蔽着 SIGURG）、被游戏暂停停在门里（s2a_gate_stop）
+                //   其余 pmach=0：信号到时在补丁岛 / 宿主代码里、信号没送到（VM futex 里屏蔽着 SIGURG）、停在门里但门帧没有切栈槽（park_at 4）
                 if (k <= 8) LOG("【红】即时存档冻结：线程 id %llu 没停住：%s", (unsigned long long)t->id, atomic_load(&t->in_svc) ? "在系统调用里"
                                 : atomic_load(&t->paused_ack) && t->park_at == 0 && t->pmach && !t->pgstk ? "停在游戏代码里，但处在宿主调用里（宿主栈上的游戏回调）或线程没有客体栈，现场存不下"
                                 : atomic_load(&t->paused_ack) && t->park_at == 0 && t->pmach ? "停住了但取不到现场（信号帧缺 FPSIMD 或分配失败）"
-                                : "没停在游戏原代码里（补丁岛 / 宿主代码 / 信号没送到 / 被游戏暂停停在门里），pmach=0");
-                // 停放现场（定因用）：停没停（paused_ack）、停在哪（park_at：0 门外 / 1 入口 / 2 出口 / 3 回客体）、信号停（pmach）、在不在 C# 里、在 C# 里多久
+                                : atomic_load(&t->paused_ack) && t->park_at == 4 ? "停在读计数器门 / 自旋闸里，但门帧没有切栈槽（宿主栈上进的门），现场存不下"
+                                : "没停在游戏原代码里（补丁岛 / 宿主代码 / 信号没送到），pmach=0");
+                // 停放现场（定因用）：停没停（paused_ack）、停在哪（park_at：0 门外 / 1 入口 / 2 出口 / 3 回客体 / 4 读计数器门 / 自旋闸）、信号停（pmach）、在不在 C# 里、在 C# 里多久
                 if (k <= 8) LOG("即时存档诊断：线程 id %llu 停放 paused_ack %d、park_at %d、pmach %d、C# 号 %#x、C# 已阻塞 %llu 毫秒", (unsigned long long)t->id,
                                 atomic_load(&t->paused_ack), t->park_at, t->pmach, (unsigned)t->cs_svc, t->cs_svc ? (unsigned long long)((now_ns() - t->cs_t0) / 1000000) : 0ull);
 #endif

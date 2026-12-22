@@ -434,13 +434,14 @@ uint64_t gate_dispatch(uint64_t ret_addr, uint64_t *regs) {
                         void (*rep)(const char *) = (void (*)(const char *))dlsym(RTLD_DEFAULT, "s2a_guest_va_report"); if (rep) rep("地址区分配失败"); }   // svc_mem.c；按名取，单测只链 gate.c
                     { static void (*af)(uint32_t); if (!af) af = (void (*)(uint32_t))dlsym(RTLD_DEFAULT, "s2a_aregion_failed"); if (af) af((uint32_t)regs[0]); } }   // svc_mem.c：只报红，回来后结果码原样返回值原样还给游戏
                 return regs[0]; }
-            void s2a_gate_stop(uint64_t *, uint64_t);   // 门里的暂停停靠点（thread.c；#2253 D-J8E3：忙等的线程几乎不停在原代码上，SuspendThread 2 秒判死）
+            void s2a_gate_stop(uint64_t *, uint64_t);   // 门里的暂停停靠点（thread.c；#2253 D-J8E3：忙等的线程几乎不停在原代码上，SuspendThread 2 秒判死）；第二个参数 = 门返回后游戏接着执行的地址
+            // 自旋闸门块回到区头副本、重转一圈（rewriter.c：回边改道到门岛，门后跳 n[0].copy），续跑地址是区头 = g->orig，不是 + 4
             if (g->kind == G_SPIN) { void s2a_spin_wait(uint64_t); s2a_spin_wait(g->orig); s2a_gate_stop(regs, g->orig); return regs[0]; }   // 自旋闸（改写器 S2A_REWRITE_SPIN=1；thread.c）
             if (g->kind == G_WIDE) { void s2a_widen_gate(int, uint64_t *, uint64_t); s2a_widen_gate(g->arg, regs, g->orig); return regs[0]; }   // 宽屏点（widen.c）
             { void s2a_det_yield(void); s2a_det_yield(); }   // S2A_DET=1：读计数器也是交接点（游戏按时间忙等时让别的游戏线程跑）
             { void s2a_tick_wait(uint64_t); s2a_tick_wait(g->orig ^ regs[30]); }   // 读时钟闸（thread.c）：按时钟忙等下一帧的循环满 2 ms 后睡；调用点 = 门位置 ^ 调用方返回地址
             { uint64_t s2a_det_tick(uint64_t); regs[g->arg] = s2a_det_tick(guest_tick()); }   // mrs xN, cntpct_el0 / cntvct_el0：arg = N（确定性档记录 / 回放值）
-            s2a_gate_stop(regs, g->orig);   // 值已写进目标寄存器：停在这里，上下文 pc = 原指令 + 4
+            s2a_gate_stop(regs, g->orig + 4);   // 值已写进目标寄存器：停在这里，续跑 / 上下文 pc = 原指令 + 4
             return regs[g->arg];
         }
         if (!g->ret) die("门 %#llx 没登记", (unsigned long long)ret_addr);

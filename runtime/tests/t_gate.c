@@ -34,7 +34,8 @@ void s2a_thread_ipc_now(uint32_t h, int cmd) { ipc_h = h; ipc_cmd = cmd; }
 void s2a_widen_gate(int idx, uint64_t *regs, uint64_t orig) { (void)idx; (void)regs; (void)orig; }
 void s2a_spin_wait(uint64_t site) { (void)site; }
 void s2a_tick_wait(uint64_t key) { (void)key; }
-void s2a_gate_stop(uint64_t *regs, uint64_t orig) { (void)regs; (void)orig; }
+static uint64_t gs_resume;   // 门里停靠点（thread.c）收到的续跑地址：读计数器门 = 原指令 + 4，自旋闸 = 区头（原指令本身，门块回区头副本重转）
+void s2a_gate_stop(uint64_t *regs, uint64_t resume) { (void)regs; gs_resume = resume; }
 uint64_t s2a_event_create(uint32_t *r, uint32_t *w) { (void)r; (void)w; return 0; } void s2a_event_signal(uint64_t e) { (void)e; } void s2a_event_release(uint64_t e) { (void)e; }
 int svc_thread(int num, uint64_t *regs) { (void)num; (void)regs; return 0; }
 int svc_mem(int num, uint64_t *regs, uint64_t orig) { (void)num; (void)regs; (void)orig; return 0; }
@@ -125,6 +126,11 @@ int main(void) {
             printf("✗ 门数过 2048：应登记 %d 个、表 ≥ 4 倍、全部查回；实 %d 个、表 2^%u、查回错 %d\n", n0 + 5000, s2a_gate_count(), bits, bad_back); fails++; }
         else printf("  门数过 2048：登记 %d 个，表扩到 2^%u 槽，5000 个全部查回\n", s2a_gate_count(), bits);
     }
-    printf("%s t_gate：%d 处不符（共 19 项）\n", fails ? "✗" : "✓", fails);
+    {   // 门里停靠点的续跑地址（U7 1A：即时存档按门帧记 RUN，pc = 续跑地址）：读计数器门 = 原指令 + 4；自旋闸 = 区头（不 + 4）
+        static uint8_t cg[16], sg[16]; gate_register((uint64_t)&cg[4], "cntvct", 3, (uint64_t)&cg[0]); gate_register((uint64_t)&sg[4], "spin", 0, (uint64_t)&sg[0]);
+        uint64_t r[32] = {0}; gate_dispatch((uint64_t)&cg[4], r); uint64_t rc = gs_resume; gate_dispatch((uint64_t)&sg[4], r); uint64_t rs = gs_resume;
+        check("门里停靠点续跑地址：读计数器门 = 原指令 + 4、自旋闸 = 区头", rc == (uint64_t)&cg[0] + 4 && rs == (uint64_t)&sg[0]);
+    }
+    printf("%s t_gate：%d 处不符（共 20 项）\n", fails ? "✗" : "✓", fails);
     return fails != 0;
 }

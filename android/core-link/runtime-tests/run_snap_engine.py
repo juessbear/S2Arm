@@ -350,7 +350,7 @@ record('snap-thread-apple', r, r.returncode == 0 and not bad)
 #   从信号帧取现场（snap_uc_get 成功才记 RUN）；解冻先清 snap_run 再清 g_snap_frz。同上，去掉 #include 后按 __ANDROID__=1 解 #if 核函数体。
 #   苹果段与改动前（b7a26ab80）逐 token 比：存 token 序列的 sha256，浅克隆里没有那个提交也能比
 import hashlib, re
-FREEZE, THAW, GATE = 'int s2a_snap_freeze(int timeout_ms, int *nthr, int *nst)', 'void s2a_snap_thaw(void)', 'void s2a_gate_stop(uint64_t *regs, uint64_t orig)'
+FREEZE, THAW, GATE = 'int s2a_snap_freeze(int timeout_ms, int *nthr, int *nst)', 'void s2a_snap_thaw(void)', 'void s2a_gate_stop(uint64_t *regs, uint64_t resume)'
 def pp(text, plat):
     s = ''.join(l for l in text.splitlines(True) if not l.lstrip().startswith('#include'))
     return subprocess.run([a.cc, '-E', '-P', '-undef', f'-D{plat}=1', '-x', 'c', '-'], input=s, capture_output=True, text=True)
@@ -363,14 +363,17 @@ def freeze_bad(text):
     bad = [f's2a_snap_freeze 缺 {x}' for x in ['pthread_kill(t->pt, SIGURG)', '500000000', '10000000', 't->pmach', 'paused_ack', '!t->exited && t->pt'] if x not in b]
     bad += order(b, 'if (snap_uc_get(', 'snap_run = 1')
     bad += [x for x in ['取现场在阶段 3c'] if x in b]
-    bad += [f'没到齐的原因缺「{x}」' for x in ['在系统调用里', 'pmach=0', '信号帧缺 FPSIMD', '处在宿主调用里', '信号没送到', '被游戏暂停停在门里'] if x not in b]
+    bad += [f'没到齐的原因缺「{x}」' for x in ['在系统调用里', 'pmach=0', '信号帧缺 FPSIMD', '处在宿主调用里', '信号没送到', '停在读计数器门 / 自旋闸里'] if x not in b]
     # 不在自己客体栈上的（宿主函数入口的线程、宿主调用里回调的游戏函数）不记 RUN：判据在取现场之前；只链 thread.c 的单测弱缺省回 0（不当成功兜底）
     #   判据读 SIGURG 那一刻（改道之前）记下的 pgstk，不读停放时的槽（改道已把 cur 下移，G3 / 12-20 真机 T1）
     bad += order(b, 'if (!t->pgstk) continue;', 'if (snap_uc_get(', 'snap_run = 1')
     if 'thr_on_guest_stack(' in b: bad.append('s2a_snap_freeze 又读停放时的切栈槽（thr_on_guest_stack）：改道后 cur ≠ top，永远判宿主调用里')
     w = fn_body(r.stdout, 'int sw_xstack_slot_on_guest(uint64_t slotp)')
     if w is None or 'return 0;' not in w: bad.append('thread.c 缺 sw_xstack_slot_on_guest 的弱缺省（回 0）')
-    bad += ['s2a_gate_stop: ' + x for x in order(g, 'pmach = 0', 'pause_park(')]   # 门里停放不在游戏代码上：上一次抢占留下的 pmach 不能让冻结把旧信号帧当现场
+    bad += ['s2a_gate_stop: ' + x for x in order(g, 'pmach = 0', 'pause_park(')]
+    # 门里停放（park_at 4）是安全点：判齐那一轮先按门帧取现场（snap_gate_take）再判状态；续跑地址按门帧口径记成 resume − 4
+    bad += order(b, 'snap_gate_take(t)', 'int st = snap_state(t)')
+    bad += ['s2a_gate_stop: ' + x for x in order(g, 't->svc_pc = resume - 4; t->park_at = 4;', 'pause_park(')]   # 门里停放不在游戏代码上：上一次抢占留下的 pmach 不能让冻结把旧信号帧当现场
     return bad
 def thaw_bad(text):
     r = pp(text, '__ANDROID__'); b = fn_body(r.stdout, THAW) if r.returncode == 0 else None
@@ -379,7 +382,9 @@ def apple_sha(text):
     r = pp(text, '__APPLE__'); bs = [fn_body(r.stdout, s) for s in (FREEZE, THAW, GATE)] if r.returncode == 0 else [None]
     if None in bs: return None
     return hashlib.sha256('\x00'.join(re.findall(r'"(?:\\.|[^"\\])*"|\w+|\S', ''.join(bs))).encode()).hexdigest()
-APPLE_BASE_SHA = 'b8fc965e0c999e7a557b02b9a92c0532fbc43b062275878a6248c32ff741edee'   # b7a26ab80 上 s2a_snap_freeze + s2a_snap_thaw + s2a_gate_stop 的苹果 token 序列
+# b7a26ab80 起的苹果段 sha 是 b8fc965e…edee。U7 1A 有意连苹果一起改（门里停放记 RUN 两平台同一条）：冻结开始广播 g_pause_cv、判齐前 snap_gate_take；
+#   解冻只对 Mach 挂住的（snap_run 1）thread_resume；s2a_gate_stop 收续跑地址、park_at 4、停完清 park_at。新 BASE 按改后的三段重算
+APPLE_BASE_SHA = '09a41bb43b7e795d4036eb664f5a2aa89fd5e915080181183e5d76fa67344e9f'   # s2a_snap_freeze + s2a_snap_thaw + s2a_gate_stop 的苹果 token 序列
 tc = thread_c.read_text(encoding='utf-8')
 for case, bad in [('snap-freeze-android', freeze_bad(tc)), ('snap-thaw-android', thaw_bad(tc))]:
     r = fake(not bad, ''.join(x + '\n' for x in bad)); record(case, r, not bad)
@@ -481,7 +486,9 @@ def freeze_build(name, tsrc=None):
 r, freeze_exe = freeze_build('snap-freeze'); record('snap-freeze-build', r, r.returncode == 0)
 if r.returncode == 0:
     # sigurg-*（G3，12-20 真机 T1）：SIGURG 停住、在客体栈上的记 RUN；SIGURG 之前就在宿主回调里 / 没有客体栈的照旧拒（时限 1500 毫秒，拒的用例等满时限）
-    for case, lim in [('mem-entry', []), ('nested', []), ('nested-life', []), ('sigurg-guest', []), ('sigurg-host-cb', ['1500']), ('sigurg-no-gstack', ['1500'])]:
+    # gate-*（ff0225670 真机 U7）：停在读计数器门 / 自旋闸里的按门帧记 RUN；guest-return-life：回客体处的生命周期停放在即时存档冻结开始时放走
+    for case, lim in [('mem-entry', []), ('nested', []), ('nested-life', []), ('sigurg-guest', []), ('sigurg-host-cb', ['1500']), ('sigurg-no-gstack', ['1500']),
+                      ('gate-life', []), ('gate-snap', []), ('guest-return-life', [])]:
         r = subprocess.run([str(freeze_exe), case] + lim, capture_output=True, text=True, timeout=30, env=clean_env)
         record(f'snap-freeze-{case}', r, r.returncode == 0 and f'PASS {case}' in r.stdout)
 
@@ -643,6 +650,16 @@ try:
     freeze_mut('freeze-gstk-ignored-host-cb', '                    if (!t->pgstk) continue;\n', '', 'sigurg-host-cb')
     freeze_mut('freeze-gstk-ignored-no-gstack', '                    if (!t->pgstk) continue;\n', '', 'sigurg-no-gstack')
     freeze_mut('freeze-nested-parks', '    if (!top && !atomic_load(&t->pause) && !atomic_load(&g_life_frz)) return;\n', '', 'nested')
+    # U7 1A：冻结不按门帧取现场 → gate-life / gate-snap 必须红；续跑地址不减 4 → gate-life 必须红（pc 差 4）；门里只为暂停 / 生命周期冻结停 → gate-snap 必须红；
+    #   回客体停放不放走 / 冻结开始不广播 → guest-return-life 必须红
+    freeze_mut('freeze-gate-no-take', 'if (!t->snap_run) snap_gate_take(t); ', 'if (0) snap_gate_take(t); ', 'gate-life')
+    freeze_mut('freeze-gate-no-take-snap', 'if (!t->snap_run) snap_gate_take(t); ', 'if (0) snap_gate_take(t); ', 'gate-snap')
+    freeze_mut('gate-resume-no-minus4', 't->svc_pc = resume - 4;', 't->svc_pc = resume;', 'gate-life')
+    freeze_mut('gate-skip-snap-frz', '    if (!atomic_load(&t->pause) && !atomic_load(&g_frz)) return;\n    uint64_t *sr',
+               '    if (!atomic_load(&t->pause) && !(atomic_load(&g_frz) && !atomic_load(&g_snap_frz))) return;\n    uint64_t *sr', 'gate-snap')
+    freeze_mut('guest-return-not-life-only', 't->park_at = 3; pause_park_when(t, 1);', 't->park_at = 3; pause_park_when(t, 0);', 'guest-return-life')
+    freeze_mut('freeze-no-broadcast', 'atomic_store(&g_frz, 1); pthread_cond_broadcast(&g_pause_cv); pthread_mutex_unlock(&G);\n    uint64_t t0',
+               'atomic_store(&g_frz, 1); pthread_mutex_unlock(&G);\n    uint64_t t0', 'guest-return-life')
     freeze_mut('freeze-nested-life-skips', 'if (!top && !atomic_load(&t->pause) && !atomic_load(&g_life_frz)) return;', 'if (!top) return;', 'nested-life')
     if dump_mod_ok:   # 变异体必须被 dump_mod_bad 判红：去掉非苹果包裹 / 调用挪到扫描循环之后 / 外层循环不看放弃 / 声明不登记
         st = SNAPSHOT_C.read_text(encoding='utf-8'); CALL = 's2a_snap_mod_range && s2a_snap_mod_range(&ml, &mn)'

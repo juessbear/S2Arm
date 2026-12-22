@@ -114,13 +114,13 @@ static void hr_target(uint64_t arg) {
 //   假门帧：x0..x28 = 0x1000 + i；[100] = 游戏 sp G，G[4] / G[5] = 门块借走的 x29 / x30 原值（同 entry.S 布局），原指令地址 GS_ORIG
 enum { GS_ORIG = 0x7240001234 };
 static uint64_t g_gs_frame[128], g_gs_gstk[8]; static _Atomic int g_gs_ready, g_gs_stop; static _Atomic uint64_t g_gs_n;
-void s2a_gate_stop(uint64_t *regs, uint64_t orig);
+void s2a_gate_stop(uint64_t *regs, uint64_t resume);   // resume = 门返回后游戏接着执行的地址（读计数器门 = 原指令 + 4）
 static void gs_target(uint64_t arg) {
     (void)arg;
     for (int i = 0; i < 29; i++) g_gs_frame[i] = 0x1000 + (uint64_t)i;
     g_gs_gstk[4] = 0x2929; g_gs_gstk[5] = 0x3030; g_gs_frame[100] = (uint64_t)(uintptr_t)g_gs_gstk;
     atomic_store(&g_gs_ready, 1);
-    while (!atomic_load(&g_gs_stop)) { atomic_fetch_add(&g_gs_n, 1); s2a_gate_stop(g_gs_frame, GS_ORIG); }   // = 读计数器门：每次门返回前过停靠点
+    while (!atomic_load(&g_gs_stop)) { atomic_fetch_add(&g_gs_n, 1); s2a_gate_stop(g_gs_frame, GS_ORIG + 4); }   // = 读计数器门：每次门返回前过停靠点（gate.c 传原指令 + 4）
     uint64_t e[31] = {0}; svc_thread(0x0A, e);
 }
 static module_t g_fake_mod;
