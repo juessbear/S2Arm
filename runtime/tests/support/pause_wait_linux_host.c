@@ -36,7 +36,7 @@ typedef struct thr {
 } thr_t;
 static pthread_mutex_t G = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_pause_cv = PTHREAD_COND_INITIALIZER;
-static _Atomic int g_frz, g_session_stop;
+static _Atomic int g_frz, g_snap_frz, g_session_stop;   /* g_snap_frz：生产 pause_park_when 的 life_only 判据读它（宿主恒 0） */
 static _Atomic unsigned android_vm_epoch;
 static _Atomic(thr_t *) android_vm_owner;
 static _Atomic int android_vm_current_serial_only;   /* 生产停车函数读它；本夹具只发全体停稳 epoch，恒 0 */

@@ -80,7 +80,7 @@ def adapt(root,out):
     text=must(text,'#if defined(__APPLE__)\n    // 带超时：在本线程 kqueue','#if 0\n    // 带超时：在本线程 kqueue')
     free=function(text,'static void thr_free(thr_t *t) {')
     text=text.replace(free,free.replace('#if !defined(__APPLE__)','#if 1'))
-    park=function(text,'static void pause_park(thr_t *t) {')
+    park=function(text,'static void pause_park_when(thr_t *t, int life_only) {')   # 停放体在 pause_park_when（pause_park 只是 life_only 0 的包装）
     text=text.replace(park,park.replace('#if !defined(__APPLE__)','#if 1'))
     (tree/'runtime/src/thread.c').write_text(text)
     p=tree/'runtime/src/thread_wait_diag.inc'

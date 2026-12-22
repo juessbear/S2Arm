@@ -37,7 +37,7 @@ def production(root):
             raise RuntimeError("missing production function " + name)
         parts.append(function(android, match[0]))
     for signature in ["static int thread_condition_wait(", "static void wait_unlink(",
-                      "static int64_t block(", "static void pause_park(",
+                      "static int64_t block(", "static void pause_park_when(", "static void pause_park(",
                       "static void sleep_wait_boundary(", "static void sleep_ontime_until("]:
         # A declaration is not the definition. Match through the opening brace.
         match = re.search(re.escape(signature) + r"[^;{]*\{", thread)
