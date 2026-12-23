@@ -362,7 +362,7 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
     uint64_t base, size; s2a_window_get(&base, &size); const uint64_t pg = 0x4000, CH = 8ull << 20;
     uint64_t sb[1024], sn[1024]; int ns = s2a_snap_shared_ranges(sb, sn, 1023);
     // 扫描区段：[0] 是游戏窗口；安卓再追加模块区（窗口外的 4 GiB 模块区，模块 .data / .bss / 只读段 / NRO 落在这里，不扫就恢复成全零）。苹果只有窗口
-    uint64_t rb[2] = {base, 0}, rn[2] = {size, 0}; int nrg = 1; uint64_t mod_mb = 0; int mod_seg = 0;
+    uint64_t rb[2] = {base, 0}, rn[2] = {size, 0}; int nrg = 1; uint64_t mod_mb = 0; int mod_seg = 0; uint64_t mod_zero = 0;
 #if !defined(__APPLE__)
     { uint64_t ml = 0, mn = 0; if (s2a_snap_mod_range && s2a_snap_mod_range(&ml, &mn) == 1 && mn) { rb[nrg] = ml; rn[nrg++] = mn; mod_mb = mn >> 20; } }
 #endif
@@ -384,9 +384,10 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
     int bfd[2], nbfd = s2a_snap_backing_fds ? s2a_snap_backing_fds(bfd, 2) : 0, bmiss = 0; snap_bseg *bseg = NULL;
     int nbseg = snap_bseg_list(bfd, nbfd > 0 ? nbfd : 0, &bseg, &bmiss); snap_file_stat bst = {0}; uint64_t bk_saved = 0, bk_zero = 0, bk_skip = 0; int bk_bad = 0;
     if (nbseg < 0) LOG("【红】即时存档：背板映射段表取不到（读不了 /proc/self/maps 或段表内存不够），换出到交换区的共享页挑不出来（恢复后这些页是零）");
+    int rf_n = 0, rf_err = 0; uint64_t rf_lo = 0, rf_hi = 0, rf_b = 0;   // 查驻留失败（页表读不了 / 标志表分不出内存）没存的段：段数、首段与原因、字节
     if (bmiss) LOG("【红】即时存档：进程里有 %d 段客体内存 memfd 映射对不上背板描述符（%s），这些段换出到交换区的页挑不出来（恢复后是零）", bmiss, s2a_snap_backing_fds ? "背板访问器报的描述符里没有它" : "没链背板访问器");
 #endif
-    // 1) 收集要存的连续页段：当前可读、非代码、不在服务层共享内存里、驻留（含换出）、非全零
+    // 1) 收集要存的连续页段：当前可读、非代码、不在服务层共享内存里、驻留（含换出）、非全零；模块区的可读段不看驻留、零页也收
     for (int ri = 0; ri < nrg && !afail && !atomic_load(&g_snap_abandoned); ri++) {
     base = rb[ri]; size = rn[ri]; int nreg0 = *nreg;
     for (uint64_t a = base; a < base + size; ) {
@@ -403,7 +404,12 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
         if (noread && !(vr.maxprot & 1)) continue;
         if (noread) { g_dump_noread++; g_dump_noread_b += hi - lo; nnr++; }
         (*nreg)++;
-        size_t np = (size_t)((hi - lo) / pg); char *vec = malloc(np); if (!vec || snap_plat_residency(lo, hi - lo, vec)) { free(vec); continue; }
+        size_t np = (size_t)((hi - lo) / pg); char *vec = malloc(np); if (!vec || snap_plat_residency(lo, hi - lo, vec)) {
+#if !defined(__APPLE__)
+            if (!rf_n++) { rf_lo = lo; rf_hi = hi; rf_err = vec ? errno : ENOMEM; }   // 这一段没存：收集完打一条红（原先悄悄跳过）
+            rf_b += hi - lo;
+#endif
+            free(vec); continue; }
         // 文件后备窗口（S2A_GUEST_FILE，iPhone 缺省开；runtime/src/vawin.c 窗口映射在后备文件偏移 0）：写过的页被系统写回文件、撤出内存后，mincore 既不报
         //   驻留也不报换出（换出标志只管匿名内存），原先按「没碰过」跳过，恢复后是全零（11-17 iPhone 一款大游戏恢复后 6 秒崩在分配器读空指针，同款 Mac 没开后备、正常）。
         //   后备文件是稀疏的：从没写过 / 游戏还页打过洞的地方是洞。这段在文件里有数据的页，mincore 没报也照样读（读时系统从文件读回）。
@@ -415,6 +421,10 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
         // 内存代价：补标的单元由多核先取回与经别名读从交换区换回内存，存完仍驻留（D2 那次约 +224 MB），直到系统再次换出；不另行处理
         if (nbseg > 0 && snap_bseg_mark(bseg, nbseg, lo, np, pg, vec, &bst) && !bk_bad++)
             LOG("【红】即时存档：背板按块查数据区失败（errno %d），出错的段只按页表挑页（换出到交换区的共享页会漏存）", bst.err);
+        // 模块区：可读段的每个单元都读。.data / .bss 是匿名共享映射（android/native/module.c），换出后页表两位也都是 0，又没有描述符能按块查（补标只认背板 memfd）：
+        //   12-23 真机一款游戏存档时 .bss 换出过、没存，恢复后对象是全零，恢复完就崩。没碰过的 .bss 也会读出零页，
+        //   而读共享匿名段的空洞会分配实页、存完不释放：多占的内存上限是模块自己的 .bss（下面打一行零页字节数）
+        if (ri > 0 && !noread) for (size_t i = 0; i < np; i++) vec[i] |= SNAP_RES_PAGED_OUT;
 #endif
         char *ck = NULL;   // 对照诊断（S2A_SNAP_EXTENT_CHECK=1）：按块查之前，记下哪些页不驻留、不换出——旧方法（SEEK_DATA 把整段报成数据）会逐页读回判零的那些
         if (gfd >= 0 && g_ext_check && (ck = malloc(np))) for (size_t i = 0; i < np; i++) ck[i] = !(vec[i] & (SNAP_RES_INCORE | SNAP_RES_PAGED_OUT));
@@ -468,8 +478,10 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
 #if !defined(__APPLE__)
             if (vec[i] & SNAP_RES_BACKING) { if (pc == 1 || (!pc && page_zero(pp))) bk_zero++; else bk_saved++; }
 #endif
-            if (pc == 1 || (!pc && page_zero(pp))) continue;
-            if (hk && hv) {   // 按内容去重（见 page_hash）
+            const int zp = pc == 1 || (!pc && page_zero(pp));
+            if (!ri && zp) continue;   // 模块区（ri > 0，只有安卓）的零页也存：恢复局刚装好的 .data 是装载初值，不写回零就留着初值
+            if (zp) mod_zero += pg;    // 零页不进去重：都同哈希，源页不在当前块时每页要单独建一次别名（各读一遍 maps），大 .bss 会拖过看门狗时限；压缩后本来就几乎不占
+            if (hk && hv && !zp) {   // 按内容去重（见 page_hash）
                 double th = now_s(); uint64_t h = pc == 2 ? ps_h[i - ps_i0] : page_hash(pp); size_t j = (size_t)(h * 0x9E3779B97F4A7C15ull >> 20) & (hcap - 1); int dup = 0;
                 while (hk[j]) {
                     if (hk[j] == h) {   // 比对的那一页同样经别名读：在当前块里直接取，否则临时映一页
@@ -496,7 +508,11 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
     }
     if (ri > 0) mod_seg = *nreg - nreg0;
     }
-    if (mod_mb) LOG("即时存档：模块区 %llu MB 计入游戏内存（%d 段）", (unsigned long long)mod_mb, mod_seg);
+#if !defined(__APPLE__)
+    if (rf_n) LOG("【红】即时存档：查驻留失败 %d 段 %.1f MB，没存（首段 [%#llx, %#llx) errno %d %s）：恢复后这些段是零或装载初值", rf_n, rf_b / 1048576.0,
+                  (unsigned long long)rf_lo, (unsigned long long)rf_hi, rf_err, strerror(rf_err));
+#endif
+    if (mod_mb) LOG("即时存档：模块区 %llu MB 计入游戏内存（%d 段，零页 %.1f MB）", (unsigned long long)mod_mb, mod_seg, mod_zero / 1048576.0);
     if (afail) LOG("【红】即时存档：游戏内存建只读别名失败（地址空间不够或段不可读），放弃这次存档（游戏照常跑）");
 #if !defined(__APPLE__)
     // 定因（12-17 小米真机这行红字不带现场，分不出私有段 / 驱动映射 / VMA 到上限）：哪一页、在哪一段、要建的块、哪一步失败、errno、出事那段的 maps 原样行、VMA 数与上限

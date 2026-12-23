@@ -9,6 +9,7 @@
 //   e2e-bmiss     同 e2e-resident，另有一段名为 memfd:s2a-guest、访问器不报的共享映射：dump_mem 打红「对不上背板描述符」，其余照存
 //   e2e-seekfail  同 e2e 换出，存的时候背板按块查（SEEK_DATA / SEEK_HOLE）一律回 EIO：只按页表挑（打红「背板按块查数据区失败」），不许「整段按有数据」去读空洞——
 //                 shmem 空洞经映射读会分配实页（真机上是整个堆）；核背板已分配块数存前存后不变、mem2 只有驻留的 3 个非零单元（1、10、20）
+//   e2e-mod-swap / e2e-mod-zeroed / e2e-mod-resfail：模块区（窗口外，见下面 mod_case），窗口本身全空
 //   各种都核：dump_mem 的日志（g_s2a_logfd 临时指向 memfd 收下）里这两句红只在对应的子用例出现；整个单元都是空洞的，存完仍是空洞（存档没把空洞读成实页）。只写了一部分宿主页的单元（5）整单元经别名读，
 //   单元里另 3 个宿主页的空洞会被读成零页——同驻留单元原先的做法，每个单元至多多 12 KB，不算在内。
 //   期望值从背板 pread 取（pread 读空洞不分配；经映射读会分配，测试自己就不能那样读）
@@ -22,6 +23,7 @@
 //            恢复时 load_mem 给不可写的记录放开写，权限由权限账（svc_mem.c 按 A 的账收紧）收回，夹具不链 svc_mem、也没有 s2a_snap_page_released
 //            （弱引用为空：这些单元不按「已释放」跳过）；载回后按背板 pread 比对（这一段只有写回的记录被放开写，空洞仍不可访问）
 //   期望：载回后背板逐字节等于存之前；mem2 记录原长合计 = 10 个单元（0、1、5、10、17、20、25、33、35、36；3 全零不存、4 去重、空洞不存——存档不因补标变大），去重 1 页
+#include <stdarg.h>
 #include "snapshot.c"   // 经 -I runtime/src 找；负对照把变异过的整份 runtime/src 排在前面
 
 #define UN ((size_t)0x4000)
@@ -51,6 +53,18 @@ static char g_log[1 << 16]; static int g_logfd = -1;   // 收 dump_mem 的日志
 static void log_begin(void) { g_logfd = memfd_create("e2e-log", MFD_CLOEXEC); if (g_logfd >= 0) g_s2a_logfd = g_logfd; }
 static void log_end(void) { g_s2a_logfd = 2; ssize_t n = g_logfd >= 0 ? pread(g_logfd, g_log, sizeof g_log - 1, 0) : 0; g_log[n > 0 ? n : 0] = 0; if (g_logfd >= 0) close(g_logfd); fputs(g_log, stderr); }
 #define DIE(...) do { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); exit(1); } while (0)
+static uint8_t *g_marea; static size_t g_mareas;   // 模块区（e2e-mod-* 才有；其余用例回 0 = 没有模块区）
+int s2a_snap_mod_range(uint64_t *lo, uint64_t *n) { if (!g_marea) return 0; *lo = (uint64_t)(uintptr_t)g_marea; *n = g_mareas; return 1; }
+static int g_pm_fail;   // e2e-mod-resfail：打开 /proc/self/pagemap 回 EACCES（链接时 --wrap=open）
+int __real_open(const char *p, int fl, ...);
+int __wrap_open(const char *p, int fl, ...) { va_list ap; va_start(ap, fl); int m = fl & O_CREAT ? va_arg(ap, int) : 0; va_end(ap);
+    if (g_pm_fail && !strcmp(p, "/proc/self/pagemap")) { errno = EACCES; return -1; } return __real_open(p, fl, m); }
+static void side_files(const char *dir) {   // 同 snap_take_ 写 memdup.bin；载回要的交出指针表写一份空的（0 项、0 段）
+    FILE *fd = open_in(dir, "memdup.bin", "wb"); uint32_t mg = 0x50554431u; uint64_t nd = g_ndup;
+    if (!fd || fwrite(&mg, 4, 1, fd) != 1 || fwrite(&nd, 8, 1, fd) != 1 || (nd && fwrite(g_dup, sizeof *g_dup, (size_t)nd, fd) != (size_t)nd) || fclose(fd)) DIE("FAIL e2e：memdup.bin 写不了");
+    FILE *hf = open_in(dir, "handout.bin", "wb"); mg = HO_MAGIC; uint64_t nm = 0; int na = 0;
+    if (!hf || fwrite(&mg, 4, 1, hf) != 1 || fwrite(&nm, 8, 1, hf) != 1 || fwrite(&na, sizeof na, 1, hf) != 1 || fclose(hf)) DIE("FAIL e2e：handout.bin 写不了");
+}
 static void map_layout(void) {   // 按上面的布局映射（新建两份 memfd）；窗口地址固定为 g_win
     g_fd1 = memfd_create("s2a-guest", MFD_CLOEXEC); g_fd2 = memfd_create("s2a-guest", MFD_CLOEXEC);
     if (g_fd1 < 0 || g_fd2 < 0 || ftruncate(g_fd1, (off_t)(64 * UN)) || ftruncate(g_fd2, (off_t)(4 * UN))) DIE("FAIL e2e：memfd 建不出 errno=%d", errno);
@@ -72,13 +86,67 @@ static int pageout(uint8_t *p, size_t n) {
         if (snap_plat_now_ns() - t0 > 2000000000ull) return -1;
     }
 }
+static int no_swap(void) {
+    FILE *f = fopen("/proc/swaps", "r"); char line[256]; int lines = 0; if (f) { while (fgets(line, sizeof line, f)) lines++; fclose(f); }
+    if (lines <= 1) fprintf(stderr, "未测：主机无交换区\n");
+    return lines <= 1;
+}
+
+// 模块区（窗口外，s2a_snap_mod_range）：按 android/native/module.c 的映射法——整块私有匿名，.data / .bss 盖成 MAP_SHARED | MAP_ANONYMOUS（不是 memfd，背板补标认不到）。
+//   12-23 小米真机（一款动作游戏，e64cce69b）：存档时这些页换出过，页表两位都是 0、没存；恢复后 .bss 里的对象成了 0，恢复完就崩在取 vtable 上。
+//   单元：0 代码（r-x，照旧不存）、1 只读数据（私有匿名）、2 / 3 / 4 .data（装载初值 0x11 / 0x12 / 0x13）、5 / 6 .bss（装载时全零）、7 PROT_NONE（模块之间的空隙，照旧不存）
+//   e2e-mod-swap    运行中 2 写成 0x22、5 写成 0x33，1–6 全部换出：载回后逐字节等于存之前；1–6 都有记录（或去重），0、7 没有，代码页权限没动
+//   e2e-mod-zeroed  运行中 4 被清成全零（驻留）：载回后是 0，不是装载初值 0x13（零页也存）；两个零单元（4、6）不进去重
+//   e2e-mod-resfail 页表打不开：打红「查驻留失败」（原先整段悄悄跳过）
+enum { MU = 8 };
+static void mod_load(void) {   // 装模块：恢复进程里重装一遍，内容是装载初值
+    if (mmap(g_marea, MU * UN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != g_marea
+        || mmap(g_marea + 2 * UN, 5 * UN, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != g_marea + 2 * UN) DIE("FAIL e2e-mod：模块区映射失败 errno=%d", errno);
+    memset(g_marea, 0xC0, UN); memset(g_marea + UN, 0x44, UN); for (int u = 2; u <= 4; u++) memset(g_marea + (size_t)u * UN, 0x11 + u - 2, UN);
+    if (mprotect(g_marea, UN, PROT_READ | PROT_EXEC) || mprotect(g_marea + 7 * UN, UN, PROT_NONE)) DIE("FAIL e2e-mod：设权限失败 errno=%d", errno);
+}
+static int mod_case(const char *name) {
+    const int sw = !strcmp(name, "e2e-mod-swap"), ze = !strcmp(name, "e2e-mod-zeroed"), rf = !strcmp(name, "e2e-mod-resfail");
+    if (sw && no_swap()) return 77;
+    uint8_t *r = mmap(NULL, (NU + MU + 1) * UN, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); if (r == MAP_FAILED) DIE("FAIL %s：占位失败", name);
+    g_win = (uint8_t *)(((uintptr_t)r + UN - 1) & ~(uintptr_t)(UN - 1)); g_marea = g_win + NU * UN; g_mareas = MU * UN;
+    mod_load(); memset(g_marea + 2 * UN, 0x22, UN); memset(g_marea + 5 * UN, 0x33, UN); if (ze) memset(g_marea + 4 * UN, 0, UN);
+    static uint8_t want[MU * UN]; memcpy(want, g_marea, (MU - 1) * UN);
+    // 私有匿名换出后页表报「在交换区」（pm_present 不会到 0），这里只核共享的 2–6
+    if (sw) { madvise(g_marea + UN, UN, MADV_PAGEOUT);
+              for (int u = 2; u <= 6; u++) if (pageout(g_marea + (size_t)u * UN, UN)) { fprintf(stderr, "未测：主机换不出共享匿名页（单元 %d）\n", u); return 77; } }
+    char dir[] = "/tmp/s2a-snap-e2e-XXXXXX"; if (!mkdtemp(dir)) DIE("FAIL %s：mkdtemp", name);
+    uint64_t raw = 0, comp = 0, lraw = 0; int nreg = 0; FILE *f = open_in(dir, "mem2.bin", "wb");
+    log_begin(); g_pm_fail = rf; int dr = !f || dump_mem(f, &raw, &comp, &nreg) || close_sync(f); g_pm_fail = 0; log_end();
+    if (dr) DIE("FAIL %s：dump_mem 失败", name);
+    if (!strstr(g_log, "查驻留失败") != !rf) DIE("FAIL %s：日志里「查驻留失败」的红%s", name, rf ? "没打（整段没存要报出来）" : "不该出现");
+    if (rf) { s2a_snap_rmtree(dir); printf("PASS %s：查驻留失败打了红\n", name); return 0; }
+    if (ze && g_ndup) DIE("FAIL %s：模块区零页进了去重（%llu 页）：大 .bss 会逐页建别名", name, (unsigned long long)g_ndup);
+    side_files(dir);
+    int has[MU] = {0}; { s2a_memrec *rv; int nr; uint64_t rr, mc; char me[256]; char p[256]; snprintf(p, sizeof p, "%s/mem2.bin", dir); int fd = open(p, O_RDONLY);
+        if (fd < 0 || s2a_memfile_index(fd, &rv, &nr, &rr, &mc, me, sizeof me)) DIE("FAIL %s：mem2.bin 读不了", name);
+        for (int u = 0; u < MU; u++) { uint64_t a = (uint64_t)(uintptr_t)(g_marea + (size_t)u * UN);
+            for (int i = 0; i < nr; i++) has[u] |= a >= rv[i].a && a < rv[i].a + rv[i].n;
+            for (size_t i = 0; i < g_ndup; i++) has[u] |= a == g_dup[i].dst; }
+        free(rv); close(fd); }
+    mod_load();   // 恢复进程：同一落点重装模块
+    if (load_mem(dir, &lraw)) DIE("FAIL %s：load_mem 失败", name);
+    s2a_snap_rmtree(dir);
+    for (int u = 0; u < MU - 1; u++) { const uint8_t *g = g_marea + (size_t)u * UN, *w = want + (size_t)u * UN; if (!memcmp(g, w, UN)) continue;
+        size_t o = 0; while (g[o] == w[o]) o++;
+        DIE("FAIL %s：模块单元 %d（%s）载回后不对：偏移 %#zx 期望 0x%02x 实得 0x%02x", name, u, u < 2 ? "代码 / 只读" : u < 5 ? ".data" : ".bss", o, w[o], g[o]); }
+    for (int u = 0; u < MU; u++) if (has[u] != (u >= 1 && u <= 6)) DIE("FAIL %s：模块单元 %d %s", name, u, has[u] ? "不该存（代码 / PROT_NONE 空隙）却有记录" : "没有记录（可读段每个单元都要存）");
+    for (int u = 0; u < MU; u += 7) { snap_region_obj q; if (snap_plat_region_obj((uint64_t)(uintptr_t)(g_marea + (size_t)u * UN), &q) || q.prot != (u ? 0u : 5u)) DIE("FAIL %s：单元 %d 的权限被恢复改了", name, u); }
+    printf("PASS %s：模块区 %d 个单元逐字节相同；mem2 原长 %llu KB、去重 %llu 页\n", name, MU - 1, (unsigned long long)(raw >> 10), (unsigned long long)g_ndup);
+    return 0;
+}
 
 int main(int argc, char **argv) {
+    if (argc == 2 && (!strcmp(argv[1], "e2e-mod-swap") || !strcmp(argv[1], "e2e-mod-zeroed") || !strcmp(argv[1], "e2e-mod-resfail"))) return mod_case(argv[1]);
     if (argc < 2 || (strcmp(argv[1], "e2e") && strcmp(argv[1], "e2e-resident") && strcmp(argv[1], "e2e-seekfail") && strcmp(argv[1], "e2e-alias") && strcmp(argv[1], "e2e-bmiss")))
-        DIE("用法：%s e2e|e2e-resident|e2e-seekfail|e2e-alias|e2e-bmiss", argv[0]);
+        DIE("用法：%s e2e|e2e-resident|e2e-seekfail|e2e-alias|e2e-bmiss|e2e-mod-swap|e2e-mod-zeroed|e2e-mod-resfail", argv[0]);
     const int bm = !strcmp(argv[1], "e2e-bmiss"), out = strcmp(argv[1], "e2e-resident") && !bm, sf = !strcmp(argv[1], "e2e-seekfail"), al = !strcmp(argv[1], "e2e-alias"); long hp = sysconf(_SC_PAGESIZE);
-    if (out) { FILE *f = fopen("/proc/swaps", "r"); char line[256]; int lines = 0; if (f) { while (fgets(line, sizeof line, f)) lines++; fclose(f); }
-               if (lines <= 1) { fprintf(stderr, "未测：主机无交换区\n"); return 77; } }
+    if (out && no_swap()) return 77;
     uint8_t *r = mmap(NULL, (NU + 1) * UN, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); if (r == MAP_FAILED) DIE("FAIL e2e：占位失败");
     g_win = (uint8_t *)(((uintptr_t)r + UN - 1) & ~(uintptr_t)(UN - 1));
     map_layout();
@@ -95,7 +163,7 @@ int main(int argc, char **argv) {
     if (bm) { int xf = memfd_create("s2a-guest", MFD_CLOEXEC); if (xf < 0 || ftruncate(xf, (off_t)UN) || mmap(NULL, UN, PROT_READ | PROT_WRITE, MAP_SHARED, xf, 0) == MAP_FAILED)
                   DIE("FAIL e2e-bmiss：多一段 s2a-guest 映射建不出 errno=%d", errno); }   // 访问器不报这个 fd
     char dir[] = "/tmp/s2a-snap-e2e-XXXXXX"; if (!mkdtemp(dir)) DIE("FAIL e2e：mkdtemp");
-    // 存：同 snap_take_ 写 mem2.bin 与 memdup.bin；载回要的交出指针表写一份空的（0 项、0 段）
+    // 存：同 snap_take_ 写 mem2.bin 与 memdup.bin
     uint64_t raw = 0, comp = 0; int nreg = 0; FILE *f = open_in(dir, "mem2.bin", "wb");
     log_begin(); g_seek_fail = sf; int dr = !f || dump_mem(f, &raw, &comp, &nreg) || close_sync(f); g_seek_fail = 0; log_end();
     if (dr) DIE("FAIL e2e：dump_mem 失败");
@@ -104,11 +172,7 @@ int main(int argc, char **argv) {
     { int h = hole_allocated(); if (h >= 0) DIE("FAIL %s：存档把整单元空洞 %d 读成了实页（背板多分配；真机上是整个堆的空洞）", argv[1], h); }
     if (sf) { if (raw != 4 * UN) DIE("FAIL e2e-seekfail：mem2 记录原长合计 %llu 字节，期望 %zu（只按页表挑：驻留的 1、10、20、36）", (unsigned long long)raw, 4 * UN);
               printf("PASS e2e-seekfail：按块查失败时只按页表挑（原长 %llu KB），空洞单元没被分配\n", (unsigned long long)(raw >> 10)); return 0; }
-    { FILE *fd = open_in(dir, "memdup.bin", "wb"); uint32_t mg = 0x50554431u; uint64_t nd = g_ndup;
-      if (!fd || fwrite(&mg, 4, 1, fd) != 1 || fwrite(&nd, 8, 1, fd) != 1 || (nd && fwrite(g_dup, sizeof *g_dup, (size_t)nd, fd) != (size_t)nd) || fclose(fd)) DIE("FAIL e2e：memdup.bin 写不了"); }
-    const uint64_t ndup = g_ndup;
-    { FILE *hf = open_in(dir, "handout.bin", "wb"); uint32_t mg = HO_MAGIC; uint64_t nm = 0; int na = 0;
-      if (!hf || fwrite(&mg, 4, 1, hf) != 1 || fwrite(&nm, 8, 1, hf) != 1 || fwrite(&na, sizeof na, 1, hf) != 1 || fclose(hf)) DIE("FAIL e2e：handout.bin 写不了"); }
+    const uint64_t ndup = g_ndup; side_files(dir);
     // 恢复进程：新背板（全是空洞），同一布局
     close(g_fd1); close(g_fd2); munmap(g_win, NU * UN);
     if (mmap(g_win, NU * UN, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != g_win) DIE("FAIL e2e：重占位失败");

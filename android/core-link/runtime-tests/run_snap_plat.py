@@ -48,16 +48,18 @@ for case in CASES+['snapshot-syntax','weak-ref']:
     passed=rc==0;results.append(dict(case=case,passed=passed,returncode=rc,stdout=so,stderr=se));print(case,'PASS' if passed else 'FAIL')
     if not passed:print(se)
 # 存档端到端（snap_dump_e2e_test.c 真编 snapshot.c 的 dump_mem / load_mem，安卓口径）：引擎外模块大多不链（--unresolved-symbols=ignore-all，
-#   这几条路径不走到）；lseek 包一层模拟背板按块查失败。e2e 用例按 -I 找 snapshot.c，负对照把变异过的整份 runtime/src 排在前面
+#   这几条路径不走到）；lseek 包一层模拟背板按块查失败，open 包一层模拟页表打不开。e2e 用例按 -I 找 snapshot.c，负对照把变异过的整份 runtime/src 排在前面
 E2E=[a.cc,'-std=gnu11','-D_GNU_SOURCE','-D__ANDROID__','-DS2A_UNIT_TEST','-pthread','-w','-O1']
-E2E_TAIL=INC+[f'-I{lz4}',str(pathlib.Path(__file__).with_name('snap_dump_e2e_test.c')),str(lz4/'lz4.c'),'-Wl,--wrap=lseek,--unresolved-symbols=ignore-all']
+E2E_TAIL=INC+[f'-I{lz4}',str(pathlib.Path(__file__).with_name('snap_dump_e2e_test.c')),str(lz4/'lz4.c'),'-Wl,--wrap=lseek,--wrap=open,--unresolved-symbols=ignore-all']
 def e2e_build(srcdir,exe_):
     subprocess.run(E2E+[f'-I{srcdir}']+E2E_TAIL+[str(srcdir/'snapdel.c'),'-o',str(exe_)],check=True)
-E2E_CASES=['e2e','e2e-resident','e2e-seekfail','e2e-alias','e2e-bmiss'];e2e_build(root/'runtime/src',out/'snap_dump_e2e_test')
+E2E_CASES=['e2e','e2e-resident','e2e-seekfail','e2e-alias','e2e-bmiss','e2e-mod-swap','e2e-mod-zeroed','e2e-mod-resfail'];e2e_build(root/'runtime/src',out/'snap_dump_e2e_test')
 for case in E2E_CASES:
     try:r=subprocess.run([str(out/'snap_dump_e2e_test'),case],capture_output=True,text=True,timeout=30);rc,so,se=r.returncode,r.stdout,r.stderr
     except subprocess.TimeoutExpired:rc,so,se=-1,'','超时'
-    passed=rc==0;results.append(dict(case=case,passed=passed,returncode=rc,stdout=so,stderr=se));print(case,'PASS' if passed else 'FAIL')
+    passed=rc==0;results.append(dict(case=case,passed=passed,returncode=rc,stdout=so,stderr=se))
+    # 77 = 主机换不出，这一例没测到：不算过（末尾照样非 0 退出），字样与 FAIL 分开
+    print(case,'PASS' if passed else '没测到（主机换不出，不算过）' if rc==77 else 'FAIL')
     if not passed:print(se)
 # 负对照：snap_plat_alias_ro 的变异各编一份 snap_plat.h（-I 排在 runtime/src 前），指定用例必须红在期望的那一句上（一种变异可改几处）：
 #   前三种是私有段按拷贝建别名（alias 用例）；alias-noeagain 去掉「mremap 回 EAGAIN 改走拷贝」（alias-locked 用例，被 mlock 的共享段）；
@@ -97,6 +99,10 @@ for name,old,new,want,case in MUTS:
 #   bk-unit-from-seg 单元号按段起点算（不按区起点）→ bseg-subunit 红在单元 0；bk-noclip 查数据区不截到段尾 → bseg-subunit 红在相邻匿名单元 4
 #   bk-nolog-seekfail / bk-nolog-bmiss 两句红的字样改掉（等于不打）→ e2e-seekfail / e2e-bmiss 红
 #   bk-pgoff-is-va 文件偏移按地址算（不读 maps 的偏移）→ e2e 红在单元 0；bk-pgoff-first 各段都按第一段的偏移算 → e2e 红在单元 17（偏移 ≠ 地址的段）；两种 e2e-alias 都红在单元 33
+#   mod-noforce    模块区照旧只按页表挑（12-23 前的做法）→ e2e-mod-swap 红在 .data 单元 2（变回装载初值）
+#   mod-zeroskip   模块区照旧跳过零页 → e2e-mod-zeroed 红在 .data 单元 4（该是 0，变回装载初值）
+#   mod-zerodup    模块区零页照样按内容去重 → e2e-mod-zeroed 红在去重页数
+#   res-nolog      查驻留失败的红字样改掉（等于不打）→ e2e-mod-resfail 红
 BK=[('bk-nomark','snapshot.c',[('if (nbseg > 0 && snap_bseg_mark(bseg, nbseg, lo, np, pg, vec, &bst) && !bk_bad++)','if (0 && !bk_bad++)')],[('e2e','单元 0 载回后不对'),('e2e-alias','单元 33 载回后不对')]),
     ('bk-nomark-vec','snapfile.h',[('vec[u] |= SNAP_RES_PAGED_OUT | SNAP_RES_BACKING; st->nfile++;','st->nfile++;')],[('e2e','单元 0 载回后不对'),('res-shmem-swap','单元 0（写满、已换出）要存=0')]),
     ('bk-fallback-all','snapfile.h',[('if (data < 0) { if (!st->fallback++) st->err = errno; rc = -1; break; }','if (data < 0) { if (!st->fallback++) st->err = errno; rc = -1; data = 1; len = (off_t)(b - v); }')],[('e2e-seekfail','读成了实页')]),
@@ -106,7 +112,11 @@ BK=[('bk-nomark','snapshot.c',[('if (nbseg > 0 && snap_bseg_mark(bseg, nbseg, lo
     ('bk-nolog-seekfail','snapshot.c',[('背板按块查数据区失败（errno','背板按块查数据区出错（errno')],[('e2e-seekfail','「背板按块查数据区失败」的红没打')]),
     ('bk-nolog-bmiss','snapshot.c',[('映射对不上背板描述符（','映射对不上背板（')],[('e2e-bmiss','「对不上背板描述符」的红没打')]),
     ('bk-pgoff-is-va','snapfile.h',[('(off_t)(s[j].off + (v - s[j].lo))','(off_t)v')],[('e2e','单元 0 载回后不对'),('e2e-alias','单元 33 载回后不对')]),
-    ('bk-pgoff-first','snapfile.h',[('(off_t)(s[j].off + (v - s[j].lo))','(off_t)(s[0].off + (v - s[0].lo))')],[('e2e','单元 17 载回后不对'),('e2e-alias','单元 33 载回后不对')])]
+    ('bk-pgoff-first','snapfile.h',[('(off_t)(s[j].off + (v - s[j].lo))','(off_t)(s[0].off + (v - s[0].lo))')],[('e2e','单元 17 载回后不对'),('e2e-alias','单元 33 载回后不对')]),
+    ('mod-noforce','snapshot.c',[('if (ri > 0 && !noread) for','if (0) for')],[('e2e-mod-swap','模块单元 2（.data）载回后不对')]),
+    ('mod-zeroskip','snapshot.c',[('if (!ri && zp) continue;','if (zp) continue;')],[('e2e-mod-zeroed','模块单元 4（.data）载回后不对')]),
+    ('mod-zerodup','snapshot.c',[('if (hk && hv && !zp) {','if (hk && hv) {')],[('e2e-mod-zeroed','模块区零页进了去重')]),
+    ('res-nolog','snapshot.c',[('存档：查驻留失败','存档：查驻留出错')],[('e2e-mod-resfail','「查驻留失败」的红没打')])]
 import shutil
 for name,fn,pairs,runs in BK:
     d=out/f'mut-{name}';shutil.rmtree(d,ignore_errors=True);shutil.copytree(root/'runtime/src',d/'src')
