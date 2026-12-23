@@ -176,7 +176,8 @@ int main(void) {
              has(body, "snap_pretouch_seg(lo + i * pg, pg, pre_wv, 0, wn, noread, &g_snap_abandoned, &tried);") && !has(body, "gfd < 0 &&"), "⑦ 逐页循环里没接多核先取回（或又限定了没开文件后备）");
           CK(has(body, "snap_alias_map(&blk, lo + i * pg, (uint64_t)wn * pg)") &&
              has(body, "snap_prescan(wq, pg, pre_wv, 0, wn, hk && hv, page_zero, page_hash, ps_cls, ps_h, &g_snap_abandoned)") &&
-             has(body, "if (pc == 1 || (!pc && page_zero(pp))) continue;") && has(body, "pc == 2 ? ps_h[i - ps_i0] : page_hash(pp)") && has(body, "uint8_t pc = i - ps_i0 < ps_n ? ps_cls[i - ps_i0] : 0;"),
+             has(body, "const int zp = pc == 1 || (!pc && page_zero(pp));") && has(body, "if (!ri && zp) continue;") &&
+             has(body, "pc == 2 ? ps_h[i - ps_i0] : page_hash(pp)") && has(body, "uint8_t pc = i - ps_i0 < ps_n ? ps_cls[i - ps_i0] : 0;"),
              "⑪ 逐页循环里没接多核先判零（或没查表）");
           CK(has(body, "snap_wq_start(&wq, &dw,") && has(body, "snap_wq_put(&wq, s.a, s.n, cl, out[k])"), "③ 记录头 / 数据没经写盘队列（队列里经 snap_dw_put 写，见 snap_wq.h）");
           // 压缩每段在 dm_comp_one（dump_mem 经 snap_plat_apply 调）：直接读游戏内存的检查对全文做，经别名读的检查对 dm_comp_one 体做
