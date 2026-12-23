@@ -3398,6 +3398,43 @@ static void t_snap_restore(void) {
     memcpy(&rp_S, &S1, sizeof rp_S); memcpy(&rp_R, &R1, sizeof rp_R); g_win_b = g_win_s = 0;
     g_buf_cpu_auto = cpu_auto; g_tb_fill = tb; g_auto_done = ad; rp_present_reset(); res_fresh();
 }
+// 首次提交只初始化一次（rp_state.c rp_state_init_once）。两个用例都要各占一个新进程（--snap-first-submit / --first-submit-defaults）：
+//   初始化每进程只做一次，整套用例里早被前面的提交用掉，在这里跑永远是绿的
+static void submit_empty(void) { stream s = {0}; end(&s); const uint64_t h = (uint64_t)(uintptr_t)s.b; nvn_be_submit(NULL, &h, 1); }
+// 恢复后的第一次提交是空列表：rp_S / rp_R 必须还是存档时的。某款虚幻引擎游戏恢复后不重绑贴图池，靠继承；
+//   状态在这里被清回缺省，池容量变 0，之后每一笔都被跳过、整屏黑
+static void t_snap_first_submit(void) {
+    char d[32]; uint8_t sh0[SHADOW_N];
+    rp_S.tex_pool_n = 4096; rp_S.samp_pool_n = 1024; rp_S.bser[0] = rp_S.bser[1] = 77; rp_S.cser = 78; rp_S.skey_ok = 0x23;
+    snap_rt_save(d, sh0, 0); snap_rt_clear();
+    CHECK(rp_snap_restore(d) == 0);
+    CHECK(!memcmp(&rp_S, &g_snap_S0, sizeof rp_S) && !memcmp(&rp_R, &g_snap_R0, sizeof rp_R));   // 载回本身是对的
+    submit_empty();
+    printf("snap-first-submit: tex_pool_n=%d samp_pool_n=%d bser=%llu cser=%llu patch=%d sc.x=%d\n", rp_S.tex_pool_n, rp_S.samp_pool_n,
+           (unsigned long long)rp_S.bser[0], (unsigned long long)rp_S.cser, rp_S.patch_size, rp_R.sc.x);
+    CHECK(!memcmp(&rp_S, &g_snap_S0, sizeof rp_S));
+    CHECK(!memcmp(&rp_R, &g_snap_R0, sizeof rp_R));
+    snap_rmdir(d);
+}
+// 普通起局（没有恢复）：第一次提交把 rp_S 置成 NVN 缺省。期望按 NVN 缺省逐字段手写，不调 rp_state_reset；第二次提交不再动状态
+static void t_first_submit_defaults(void) {
+    static struct rp_state want, got; static struct rp_target want_r;   // 静态：全 0
+    for (int i = 0; i < 8; i++) { blend_st *b = &want.blend[i]; b->target = (unsigned)i; b->src_rgb = b->src_a = NVN_BLEND_FUNC_ONE; b->dst_rgb = b->dst_a = NVN_BLEND_FUNC_ZERO; b->eq_rgb = b->eq_a = NVN_BLEND_EQUATION_ADD; }
+    want.color = (color_st){0, NVN_LOGIC_OP_COPY, NVN_ALPHA_FUNC_ALWAYS}; want.chmask.mask = 0xffffffffu; want.ms.enable = 1;
+    want.poly = (poly_st){NVN_FACE_NONE, NVN_FRONT_FACE_CCW, NVN_POLYGON_MODE_FILL, 0};
+    want.ds = (ds_st){0, 1, NVN_DEPTH_FUNC_LESS, 0, NVN_STENCIL_FUNC_ALWAYS, NVN_STENCIL_FUNC_ALWAYS, 1, 1, 1, 1, 1, 1};   // 模板六个操作都是 KEEP
+    want.patch_size = 3; want.dr[1] = 1; want.st_vmask[0] = want.st_vmask[1] = want.st_wmask[0] = want.st_wmask[1] = 0xff;
+    CHECK(rp_S.patch_size == 0);   // 确实是没初始化过的新进程
+    submit_empty();
+    memcpy(&got, &rp_S, sizeof got);
+    for (int k = 0; k < 2; k++) { struct rp_state *S = k ? &got : &want;   // 结构里不是状态的空位不比
+        for (int i = 0; i < 8; i++) nvn_state_canon(0, &S->blend[i]);
+        nvn_state_canon(1, &S->color); nvn_state_canon(4, &S->poly); nvn_state_canon(5, &S->ds); }
+    printf("first-submit-defaults: patch=%d blend7.target=%u ms=%d\n", got.patch_size, (unsigned)got.blend[7].target, (int)got.ms.enable);
+    CHECK(!memcmp(&got, &want, sizeof got)); CHECK(!memcmp(&rp_R, &want_r, sizeof rp_R));
+    rp_S.tex_pool_n = 4096; rp_R.has_sc = 1; submit_empty();
+    CHECK(rp_S.tex_pool_n == 4096 && rp_R.has_sc == 1);
+}
 // 即时存档截图（rp_snap.inc rp_snap_grab / rp_snap_grab_present）：另一条线程登记请求、等下一次出图，这边像游戏线程那样反复过 nvn_be_present_prepare（t 为空 = 没有出图）
 int rp_snap_grab(uint8_t **rgb, uint32_t *w, uint32_t *h, uint64_t wait_ns);
 struct snap_grab_arg { uint64_t wait_ns; int rc; uint8_t *rgb; uint32_t w, h; _Atomic int done; };
@@ -15610,6 +15647,8 @@ int main(int argc, char **argv) {
 #endif
     if (argc > 1 && !strcmp(argv[1], "--pass-plan-bench")) { bench_pass_plan(); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--frec-gputex")) { t_frec_gputex_load(); t_frec_gputex_3d(); t_frec_end_cmp(); t_frec_memd(); t_frec_reg_changes(); t_frec_pass_reset(); t_frec_img_diff(); printf("frec gputex: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+    if (argc == 2 && !strcmp(argv[1], "--snap-first-submit")) { t_snap_first_submit(); printf("snap first submit: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+    if (argc == 2 && !strcmp(argv[1], "--first-submit-defaults")) { t_first_submit_defaults(); printf("first submit defaults: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--pin-tmp-owner")) { t_pin_tmp_owner(); printf("pin tmp owner: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--view-memo-tmp")) { t_view_memo_tmp(); printf("view memo tmp: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
 #ifdef S2A_TEST_TREG_SCRUB

@@ -82,7 +82,7 @@ int nvn_cmd_call_resolve_rec(const void *a, uint32_t size, uint64_t *to) { uint6
 
 const void *rp_draw_stream; uint64_t rp_gpu_wr_gen;   // rp_draw.c 的批量拷接口（本用例不链 rp_draw.c）
 uint64_t rp_frame(void) { return 0; }   // rp_entry.c 的当前帧号（交段时记进逐帧 GPU 时间，rp_gpu_time.h）；本用例不链 rp_entry.c
-void rp_state_reset(void) {}
+void rp_state_init_once(void) {}
 int rp_state_op(uint32_t op, const void *a, uint32_t size) { (void)op; (void)a; (void)size; return 0; }
 void rp_dirty_all(void) {}
 int rp_pass_is_open(void) { return 0; }

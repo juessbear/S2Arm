@@ -1617,7 +1617,7 @@ static int tex_clear_can_cross(uint32_t op) {
 static uint64_t exec_list(const uint8_t *p, const _Atomic unsigned *sp_ep) {
     struct rp_rec *const R = rp_rec_cur;
     hot_claim();
-    static int inited; if (!inited) { inited = 1; rp_state_reset(); }
+    rp_state_init_once();
     struct rp_count_group count_group = {0};
     if (!p) {
 #ifdef S2A_RP_EXEC_TEST_COUNT_EXIT

@@ -47,6 +47,7 @@ struct rp_ver { uint64_t tex[6], samp[6], ubo[6], ssbo[6], img[6], vbuf, dyn, al
 extern struct rp_ver rp_V;
 
 void rp_state_reset(void);                                    // NVN 默认值
+void rp_state_init_once(void);                                // 本进程第一次用回放状态前置默认值，之后不再动：首次回放、载回存下的 rp_S / rp_R 之前调
 int rp_state_op(uint32_t op, const void *a, uint32_t size);   // 状态类命令：1 = 已处理；0 = 不是状态类命令
 // 推演（rp_draw.c 首遇管线预读）：同一套状态类命令语义，只落进调用方自己那份 S / R——不立脏位、不换版本号、不记未接、不写录制
 //   （延后句柄读进本地，见 rp_state.c bh_fresh）。*chg（可空）按位并上 RP_CHG_*（见 rp_state.c state_apply 头注释）。返回值同 rp_state_op

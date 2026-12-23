@@ -465,6 +465,9 @@ int rp_frec_load_state(const char *path, void (*pool_cb)(const void *mem, uint64
         } else if (tag == FREC_RPS) {
             uint64_t sz[2]; if (fread(sz, 8, 2, f) != 2) { e = -1; break; }
             if (sz[0] != sizeof rp_S || sz[1] != sizeof rp_R) { snprintf(err, errn, "rp_S / rp_R 大小 %llu / %llu ≠ 本树 %zu / %zu（结构变了，录像与回放不是同一版）", (unsigned long long)sz[0], (unsigned long long)sz[1], sizeof rp_S, sizeof rp_R); e = -1; break; }
+            // 首次初始化先做掉再载回：留到载回之后的第一次提交才做，会把载回的整份状态清回默认值——某款虚幻引擎游戏恢复后不重绑贴图池，
+            //   池容量变 0，2400 帧绘制 0 笔、跳过 109754 笔，整屏黑（真机，52ca33d35）
+            rp_state_init_once();   // 负对照锚点：frec-state-init
             if (fread(&rp_S, sizeof rp_S, 1, f) != 1 || fread(&rp_R, sizeof rp_R, 1, f) != 1) { snprintf(err, errn, "rp_S / rp_R 读不全"); e = -1; break; }
             // rp_S 是整份写的：旧录像里状态记录的空位带着录时的残留，按绘制路径同一口径（nvn_state_canon）清掉，否则同一状态多建管线
             for (int i = 0; i < 8; i++) nvn_state_canon(0, &rp_S.blend[i]);

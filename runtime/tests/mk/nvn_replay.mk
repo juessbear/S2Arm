@@ -83,6 +83,15 @@ native-test-nvn_replay:
 	@if timeout 30 $(BUILD)/tests/t_nvn_replay_neg_wstamp --frec-gputex > $(BUILD)/tests/t_nvn_replay_neg_wstamp.out 2>&1; then echo "【红】 负对照（撤掉写序记录）没红"; cat $(BUILD)/tests/t_nvn_replay_neg_wstamp.out; exit 1; \
 	  else grep -q 'frec-end: n=3 st=1,1,1' $(BUILD)/tests/t_nvn_replay_neg_wstamp.out || { echo "【红】 负对照红了但不是 st=1,1,1（场景没成立）"; cat $(BUILD)/tests/t_nvn_replay_neg_wstamp.out; exit 1; }; \
 	  echo "负对照：撤掉写序记录后 --frec-gputex 红（$$(grep -c '【红】' $(BUILD)/tests/t_nvn_replay_neg_wstamp.out) 项，帧末对照全成「回放没写」st=1,1,1）"; fi
+	timeout 30 $(BUILD)/tests/t_nvn_replay --snap-first-submit   # 即时存档恢复后的第一次提交不清掉载回的 rp_S / rp_R（初始化每进程只做一次，要单独一个进程）
+	timeout 30 $(BUILD)/tests/t_nvn_replay --first-submit-defaults   # 普通起局：第一次提交把 rp_S 置成 NVN 缺省，之后不再动
+	@n=$$(grep -c '负对照锚点：frec-state-init' $(NVN_REPLAY_DIR)/rp_frec.inc); if [ "$$n" != 1 ]; then echo "【红】 负对照锚点 frec-state-init 应恰 1 处，实为 $$n 处"; exit 1; fi; \
+	  mkdir -p $(BUILD)/tests/neg_stateinit && perl -ne 'print unless /负对照锚点：frec-state-init/' $(NVN_REPLAY_DIR)/rp_frec.inc > $(BUILD)/tests/neg_stateinit/rp_frec.inc && cp $(NVN_REPLAY_DIR)/rp_entry.c $(BUILD)/tests/neg_stateinit/rp_entry.c
+	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -DS2A_TEST_LRW -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	  -o $(BUILD)/tests/t_nvn_replay_neg_stateinit graphics/nvn/tests/t_nvn_replay.c graphics/nvn/tests/nvn_clear_view_unused.c $(filter-out $(NVN_REPLAY_DIR)/rp_entry.c,$(NVN_REPLAY_CORE)) $(BUILD)/tests/neg_stateinit/rp_entry.c $(NVN_REPLAY_WEAK) -lm
+	@if timeout 30 $(BUILD)/tests/t_nvn_replay_neg_stateinit --snap-first-submit > $(BUILD)/tests/t_nvn_replay_neg_stateinit.out 2>&1; then echo "【红】 负对照（载回前不做首次初始化）没红"; cat $(BUILD)/tests/t_nvn_replay_neg_stateinit.out; exit 1; \
+	  else grep -q 'snap-first-submit: tex_pool_n=0 samp_pool_n=0 bser=0 cser=0 patch=3 sc.x=0' $(BUILD)/tests/t_nvn_replay_neg_stateinit.out || { echo "【红】 负对照红了但不是状态被清回缺省（场景没成立）"; cat $(BUILD)/tests/t_nvn_replay_neg_stateinit.out; exit 1; }; \
+	  echo "负对照：载回前不做首次初始化后 --snap-first-submit 红（$$(grep -c '【红】' $(BUILD)/tests/t_nvn_replay_neg_stateinit.out) 项，载回的状态被第一次提交清回缺省）"; fi
 	@n=$$(grep -c '负对照锚点：frec-memd' $(NVN_REPLAY_DIR)/rp_frec.inc); if [ "$$n" != 1 ]; then echo "【红】 负对照锚点 frec-memd 应恰 1 处，实为 $$n 处"; exit 1; fi; \
 	  mkdir -p $(BUILD)/tests/neg_memd && perl -pe 's/h != hash\[hi\]/0/ if /负对照锚点：frec-memd/' $(NVN_REPLAY_DIR)/rp_frec.inc > $(BUILD)/tests/neg_memd/rp_frec.inc && cp $(NVN_REPLAY_DIR)/rp_entry.c $(BUILD)/tests/neg_memd/rp_entry.c; \
 	  if cmp -s $(NVN_REPLAY_DIR)/rp_frec.inc $(BUILD)/tests/neg_memd/rp_frec.inc; then echo "【红】 负对照 frec-memd 没改到（锚点行的比较写法变了）"; exit 1; fi

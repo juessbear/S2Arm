@@ -60,6 +60,9 @@ void rp_state_reset(void) {
     rp_dirty_all();
 }
 
+// 每进程一次。不加锁：游戏提交在提交锁里调；载回（rp_frec.inc rp_frec_load_state）和帧回放（frec_play）在起游戏线程之前单线程调
+void rp_state_init_once(void) { static int inited; if (!inited) { inited = 1; rp_state_reset(); } }
+
 // 状态类命令落进 S / R。live = 1：就是回放的 rp_S / rp_R，同时立脏位、换版本号、记未接（原 rp_state_op 的全部行为）；
 //   live = 0（推演，rp_state_apply）：只改 S / R，不写任何全局（脏位、版本号、代号、推送序号、未接计数）也不写录制；
 //   *chg（可空）按位并上：RP_CHG_PIPE = 改了管线描述或选程序用得到的状态（回放立 rp_pso_dirty / 图形阶段 rp_args_dirty，下一笔重取管线）；
