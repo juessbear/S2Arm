@@ -376,6 +376,9 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
     g_ext_n = g_ext_b = g_ext_old_nz = g_ext_new_nz = g_ext_miss = 0; g_ext_fallback = 0; { const char *e = getenv("S2A_SNAP_EXTENT_CHECK"); g_ext_check = e && *e == '1'; }
     g_dump_noread = 0; g_dump_noread_b = 0; g_dump_released = 0; g_ndup = 0;
     size_t hcap = 1 << 16, hn = 0; uint64_t *hk = calloc(hcap, 8), *hv = calloc(hcap, 8); double t_hash = 0;   // 去重表：页哈希 → 首次出现的页地址
+#if !defined(__APPLE__)
+    static _Alignas(16) uint8_t dupb[0x4000]; size_t n_cross = 0, n_fast = 0;   // 判重：源页不在当前块时拷到 dupb 比；跨块比对次数、其中没建别名的次数（进日志）
+#endif
     static char pre_wv[SNAP_PRE_WIN]; size_t pre_pages = 0; double pre_s = 0, t_scan0 = now_s();   // 多核先取回：当前窗口要看的页（snap_win_want）、取回页数、用时
     static uint8_t ps_cls[SNAP_PRE_WIN]; static uint64_t ps_h[SNAP_PRE_WIN]; size_t ps_i0 = 0, ps_n = 0, ps_pages = 0; double ps_s = 0;   // 多核先判零：当前窗口第 ps_i0 + k 页的判零 / 哈希（ps_n = 0：这个窗口没先算）
 #if !defined(__APPLE__)
@@ -480,13 +483,17 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
 #endif
             const int zp = pc == 1 || (!pc && page_zero(pp));
             if (!ri && zp) continue;   // 模块区（ri > 0，只有安卓）的零页也存：恢复局刚装好的 .data 是装载初值，不写回零就留着初值
-            if (zp) mod_zero += pg;    // 零页不进去重：都同哈希，源页不在当前块时每页要单独建一次别名（各读一遍 maps），大 .bss 会拖过看门狗时限；压缩后本来就几乎不占
+            if (zp) mod_zero += pg;    // 零页不进去重：都同哈希，源页不在当前块时每页要单独比一次（拷不满的还要建别名、读一遍 maps），大 .bss 会拖过看门狗时限；压缩后本来就几乎不占
             if (hk && hv && !zp) {   // 按内容去重（见 page_hash）
                 double th = now_s(); uint64_t h = pc == 2 ? ps_h[i - ps_i0] : page_hash(pp); size_t j = (size_t)(h * 0x9E3779B97F4A7C15ull >> 20) & (hcap - 1); int dup = 0;
                 while (hk[j]) {
-                    if (hk[j] == h) {   // 比对的那一页同样经别名读：在当前块里直接取，否则临时映一页
+                    if (hk[j] == h) {   // 比对的那一页：在当前块里直接取，否则临时映一页只读别名
                         int same = 0; uint64_t q = hv[j];
                         if (q >= blk.lo && q + pg <= blk.lo + blk.n) same = !memcmp((const uint8_t *)blk.al + (q - blk.lo), pp, pg);
+#if !defined(__APPLE__)
+                        // 建一次别名要从头读一遍 maps，重复页上万时每页各读一遍（12-23 小米真机一款游戏 22579 页，判重 10.31 s）：先整页拷出来比，拷不满才建别名
+                        else if (n_cross++, !snap_plat_read(q, dupb, pg)) { n_fast++; same = !memcmp(dupb, pp, pg); }
+#endif
                         else { snap_alias one; const uint8_t *qp = snap_alias_map(&one, q, pg); if (qp) { same = !memcmp(qp, pp, pg); snap_alias_unmap(&one); } }
                         if (same) { dup = 1; break; } }
                     j = (j + 1) & (hcap - 1); }
@@ -578,7 +585,11 @@ static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
                                       (unsigned long long)g_ext_old_nz, (unsigned long long)g_ext_new_nz, (unsigned long long)g_ext_miss);
     if (nnr) LOG("即时存档：不可读的内存段 %d 段 %.1f MB 经只读别名存进快照（原页权限不动；游戏设的权限，恢复时照权限账收回）", nnr, g_dump_noread_b / 1048576.0);
     free(hk); free(hv);
-    if (g_ndup) LOG("即时存档：游戏内存按内容去重 %zu 页（%.1f MB）只记引用不存数据（判重 %.2f s）", g_ndup, g_ndup * (double)pg / 1048576.0, t_hash);
+    char xs[96] = "";
+#if !defined(__APPLE__)
+    snprintf(xs, sizeof xs, "，跨块快速比对 %zu 次、退回别名 %zu 次", n_fast, n_cross - n_fast);
+#endif
+    if (g_ndup) LOG("即时存档：游戏内存按内容去重 %zu 页（%.1f MB）只记引用不存数据（判重 %.2f s%s）", g_ndup, g_ndup * (double)pg / 1048576.0, t_hash, xs);
 #if !defined(__APPLE__)
     if (nbfd > 0) LOG("即时存档：共享内存里不在页表的页（换出 / 只在背板里）按背板补标 %llu 个单元（%.1f MB），读回非零存下 %llu 个（%.1f MB，含去重）、全零 %llu 个、跳过 %llu 个（已释放 / 服务层共享内存）；背板映射 %d 段、数据区 %llu 段 %.1f MB、查失败 %d 段",
                       (unsigned long long)bst.nfile, bst.nfile * (double)pg / 1048576.0, (unsigned long long)bk_saved, bk_saved * (double)pg / 1048576.0, (unsigned long long)bk_zero, (unsigned long long)bk_skip,

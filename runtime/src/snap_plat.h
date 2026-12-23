@@ -347,6 +347,11 @@ static inline int snap_plat_alias_copy(uint8_t *d, uint64_t at, size_t len) {
     ssize_t got = mprotect(d, len, PROT_READ | PROT_WRITE) ? -1 : process_vm_readv(getpid(), &lv, 1, &rv, 1, 0);
     return got == (ssize_t)len ? 0 : got < 0 ? errno : EFAULT;
 }
+// [at, at + len) 拷进 buf，不建映射、不读 maps：拷满回 0；拷不满（不可读、有没映射的空隙）回 -1，调用方改走只读别名
+static inline int snap_plat_read(uint64_t at, uint8_t *buf, size_t len) {
+    struct iovec l = { buf, len }, r = { (void *)(uintptr_t)at, len };
+    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)len ? 0 : -1;
+}
 static inline const uint8_t *snap_plat_alias_ro(uint64_t addr, uint64_t n) {
     uint8_t *dst = mmap(NULL, (size_t)n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (dst == MAP_FAILED) return snap_plat_alias_fail_at(SNAP_ALIAS_RESERVE, errno, addr, n, NULL);

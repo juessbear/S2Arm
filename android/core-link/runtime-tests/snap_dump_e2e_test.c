@@ -10,6 +10,7 @@
 //   e2e-seekfail  同 e2e 换出，存的时候背板按块查（SEEK_DATA / SEEK_HOLE）一律回 EIO：只按页表挑（打红「背板按块查数据区失败」），不许「整段按有数据」去读空洞——
 //                 shmem 空洞经映射读会分配实页（真机上是整个堆）；核背板已分配块数存前存后不变、mem2 只有驻留的 3 个非零单元（1、10、20）
 //   e2e-mod-swap / e2e-mod-zeroed / e2e-mod-resfail：模块区（窗口外，见下面 mod_case），窗口本身全空
+//   e2e-dup       判重时源页不在当前块（见下面 dup_case）：哈希碰撞、源页不可读、源页单元有空隙；并核快速比对真的走到
 //   各种都核：dump_mem 的日志（g_s2a_logfd 临时指向 memfd 收下）里这两句红只在对应的子用例出现；整个单元都是空洞的，存完仍是空洞（存档没把空洞读成实页）。只写了一部分宿主页的单元（5）整单元经别名读，
 //   单元里另 3 个宿主页的空洞会被读成零页——同驻留单元原先的做法，每个单元至多多 12 KB，不算在内。
 //   期望值从背板 pread 取（pread 读空洞不分配；经映射读会分配，测试自己就不能那样读）
@@ -59,6 +60,13 @@ static int g_pm_fail;   // e2e-mod-resfail：打开 /proc/self/pagemap 回 EACCE
 int __real_open(const char *p, int fl, ...);
 int __wrap_open(const char *p, int fl, ...) { va_list ap; va_start(ap, fl); int m = fl & O_CREAT ? va_arg(ap, int) : 0; va_end(ap);
     if (g_pm_fail && !strcmp(p, "/proc/self/pagemap")) { errno = EACCES; return -1; } return __real_open(p, fl, m); }
+static const uint8_t *g_rd_at[2]; static int g_rd_full[2];   // e2e-dup：盯着的源页被 process_vm_readv 整页读满几次（链接时 --wrap=process_vm_readv）
+ssize_t __real_process_vm_readv(pid_t pid, const struct iovec *l, unsigned long nl, const struct iovec *r, unsigned long nr, unsigned long fl);
+ssize_t __wrap_process_vm_readv(pid_t pid, const struct iovec *l, unsigned long nl, const struct iovec *r, unsigned long nr, unsigned long fl) {
+    ssize_t n = __real_process_vm_readv(pid, l, nl, r, nr, fl);
+    for (int k = 0; k < 2; k++) if (g_rd_at[k] && nr == 1 && r[0].iov_base == (void *)g_rd_at[k] && n == (ssize_t)UN) g_rd_full[k]++;
+    return n;
+}
 static void side_files(const char *dir) {   // 同 snap_take_ 写 memdup.bin；载回要的交出指针表写一份空的（0 项、0 段）
     FILE *fd = open_in(dir, "memdup.bin", "wb"); uint32_t mg = 0x50554431u; uint64_t nd = g_ndup;
     if (!fd || fwrite(&mg, 4, 1, fd) != 1 || fwrite(&nd, 8, 1, fd) != 1 || (nd && fwrite(g_dup, sizeof *g_dup, (size_t)nd, fd) != (size_t)nd) || fclose(fd)) DIE("FAIL e2e：memdup.bin 写不了");
@@ -141,10 +149,51 @@ static int mod_case(const char *name) {
     return 0;
 }
 
+// 判重时源页不在当前块（e2e-dup）。窗口里各段权限交错、互不并段，跨段的源页都不在当前块里：
+//   [0, 4) rw-：1 = X、2 = C；[4, 8) r--：5 = Y（与 C 同哈希、内容不同）、6 = X；[8, 12) ---：9 = P（源页不可读）；
+//   [12, 16) rw-：13 = H（只映射第一个宿主页，后面是没映射的空隙）；[16, 20) r--：17 = P、18 = H（空隙处为零）；[20, 40) 占位
+//   期望：存 5 个单元（1、2、5、9、13），去重 3 页（6→1、17→9、18→13），Y 自己有记录；载回后逐字节等于存之前。
+//   跨块比对 4 次：X、C 可读，快速比对；P、H 读不满一页，退回别名。快速比对另由 process_vm_readv 的包装独立数，不只看日志
+static void dup_pat(uint8_t *p, uint64_t s) { uint64_t *q = (uint64_t *)p; for (size_t i = 0; i < UN / 8; i++) q[i] = (i + 1) * (2 * s + 1) * 0x9E3779B97F4A7C15ull; }
+static int dup_case(const char *name) {
+    const size_t hp = (size_t)sysconf(_SC_PAGESIZE); if (hp >= UN) { fprintf(stderr, "未测：宿主页 %zu 字节，单元里造不出空隙\n", hp); return 77; }
+    uint8_t *r = mmap(NULL, (NU + 1) * UN, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); if (r == MAP_FAILED) DIE("FAIL %s：占位失败", name);
+    g_win = (uint8_t *)(((uintptr_t)r + UN - 1) & ~(uintptr_t)(UN - 1)); uint8_t *u[20]; for (int i = 0; i < 20; i++) u[i] = g_win + (size_t)i * UN;
+    g_fd1 = memfd_create("s2a-guest", MFD_CLOEXEC);
+    if (g_fd1 < 0 || ftruncate(g_fd1, (off_t)(20 * UN)) || mmap(g_win, 20 * UN, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, g_fd1, 0) != g_win) DIE("FAIL %s：窗口映射失败 errno=%d", name, errno);
+    dup_pat(u[1], 1); dup_pat(u[2], 2); dup_pat(u[5], 2); dup_pat(u[6], 1); dup_pat(u[9], 3); dup_pat(u[13], 4); dup_pat(u[17], 3); dup_pat(u[18], 4);
+    memset(u[13] + hp, 0, UN - hp); memset(u[18] + hp, 0, UN - hp);
+    // 造碰撞：page_hash 第 0 路是 h = (h ^ q) * 奇数。改 Y 的第 0 个字，再让第 4 个字补回两边 h 之差，之后每一步都相同
+    { uint64_t *c = (uint64_t *)u[2], *y = (uint64_t *)u[5]; const uint64_t h = 0x243F6A8885A308D3ull, k = 0x9E3779B97F4A7C15ull; y[0] ^= 1; y[4] ^= ((h ^ c[0]) * k) ^ ((h ^ y[0]) * k); }
+    if (page_hash(u[2]) != page_hash(u[5]) || !memcmp(u[2], u[5], UN)) DIE("FAIL %s：碰撞对没造出来（page_hash 改了？）", name);
+    static uint8_t want[20 * UN], got[20 * UN]; memcpy(want, g_win, sizeof want);
+    if (munmap(u[13] + hp, UN - hp) || mprotect(u[4], 4 * UN, PROT_READ) || mprotect(u[8], 4 * UN, PROT_NONE) || mprotect(u[16], 4 * UN, PROT_READ)) DIE("FAIL %s：摆段失败 errno=%d", name, errno);
+    g_rd_at[0] = u[1]; g_rd_at[1] = u[2];
+    char dir[] = "/tmp/s2a-snap-e2e-XXXXXX"; if (!mkdtemp(dir)) DIE("FAIL %s：mkdtemp", name);
+    uint64_t raw = 0, comp = 0, lraw = 0; int nreg = 0; FILE *f = open_in(dir, "mem2.bin", "wb");
+    log_begin(); int dr = !f || dump_mem(f, &raw, &comp, &nreg) || close_sync(f); log_end(); if (dr) DIE("FAIL %s：dump_mem 失败", name);
+    static const int pair[3][2] = {{6, 1}, {17, 9}, {18, 13}}; static const char *const what[3] = {"可读", "不可读", "有空隙"}; int hit[3] = {0};
+    for (size_t i = 0; i < g_ndup; i++) { if (g_dup[i].dst == (uint64_t)(uintptr_t)u[5]) DIE("FAIL %s：同哈希、内容不同的页被当成重复（丢数据）", name);
+        for (int k = 0; k < 3; k++) hit[k] |= g_dup[i].dst == (uint64_t)(uintptr_t)u[pair[k][0]] && g_dup[i].src == (uint64_t)(uintptr_t)u[pair[k][1]]; }
+    for (int k = 0; k < 3; k++) if (!hit[k]) DIE("FAIL %s：源页%s的重复页没去重", name, what[k]);
+    if (g_ndup != 3 || raw != 5 * UN) DIE("FAIL %s：去重 %zu 页（期望 3）、原长 %llu 字节（期望 %zu = 5 个单元）", name, g_ndup, (unsigned long long)raw, 5 * UN);
+    side_files(dir);
+    // 恢复进程：新背板，整段可写
+    close(g_fd1); g_fd1 = memfd_create("s2a-guest", MFD_CLOEXEC);
+    if (g_fd1 < 0 || ftruncate(g_fd1, (off_t)(20 * UN)) || mmap(g_win, 20 * UN, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, g_fd1, 0) != g_win) DIE("FAIL %s：重映射失败 errno=%d", name, errno);
+    if (load_mem(dir, &lraw)) DIE("FAIL %s：load_mem 失败", name);
+    s2a_snap_rmtree(dir); memcpy(got, g_win, sizeof got);
+    for (size_t o = 0; o < sizeof got; o++) if (got[o] != want[o]) DIE("FAIL %s：单元 %zu 载回后不对：偏移 %#zx 期望 0x%02x 实得 0x%02x", name, o / UN, o % UN, want[o], got[o]);
+    if (g_rd_full[0] != 1 || g_rd_full[1] != 1) DIE("FAIL %s：没走快速比对：可读源页整页读 %d / %d 次，期望各 1 次（每页单独建别名、各读一遍 maps）", name, g_rd_full[0], g_rd_full[1]);
+    if (!strstr(g_log, "跨块快速比对 2 次、退回别名 2 次")) DIE("FAIL %s：判重日志里的次数不对，期望「跨块快速比对 2 次、退回别名 2 次」", name);
+    printf("PASS %s：去重 3 页、碰撞页另存、载回逐字节相同；快速比对 2 次、退回别名 2 次\n", name); return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "e2e-dup")) return dup_case(argv[1]);
     if (argc == 2 && (!strcmp(argv[1], "e2e-mod-swap") || !strcmp(argv[1], "e2e-mod-zeroed") || !strcmp(argv[1], "e2e-mod-resfail"))) return mod_case(argv[1]);
     if (argc < 2 || (strcmp(argv[1], "e2e") && strcmp(argv[1], "e2e-resident") && strcmp(argv[1], "e2e-seekfail") && strcmp(argv[1], "e2e-alias") && strcmp(argv[1], "e2e-bmiss")))
-        DIE("用法：%s e2e|e2e-resident|e2e-seekfail|e2e-alias|e2e-bmiss|e2e-mod-swap|e2e-mod-zeroed|e2e-mod-resfail", argv[0]);
+        DIE("用法：%s e2e|e2e-resident|e2e-seekfail|e2e-alias|e2e-bmiss|e2e-mod-swap|e2e-mod-zeroed|e2e-mod-resfail|e2e-dup", argv[0]);
     const int bm = !strcmp(argv[1], "e2e-bmiss"), out = strcmp(argv[1], "e2e-resident") && !bm, sf = !strcmp(argv[1], "e2e-seekfail"), al = !strcmp(argv[1], "e2e-alias"); long hp = sysconf(_SC_PAGESIZE);
     if (out && no_swap()) return 77;
     uint8_t *r = mmap(NULL, (NU + 1) * UN, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); if (r == MAP_FAILED) DIE("FAIL e2e：占位失败");

@@ -48,12 +48,12 @@ for case in CASES+['snapshot-syntax','weak-ref']:
     passed=rc==0;results.append(dict(case=case,passed=passed,returncode=rc,stdout=so,stderr=se));print(case,'PASS' if passed else 'FAIL')
     if not passed:print(se)
 # 存档端到端（snap_dump_e2e_test.c 真编 snapshot.c 的 dump_mem / load_mem，安卓口径）：引擎外模块大多不链（--unresolved-symbols=ignore-all，
-#   这几条路径不走到）；lseek 包一层模拟背板按块查失败，open 包一层模拟页表打不开。e2e 用例按 -I 找 snapshot.c，负对照把变异过的整份 runtime/src 排在前面
+#   这几条路径不走到）；lseek 包一层模拟背板按块查失败，open 包一层模拟页表打不开，process_vm_readv 包一层数快速比对。e2e 用例按 -I 找 snapshot.c，负对照把变异过的整份 runtime/src 排在前面
 E2E=[a.cc,'-std=gnu11','-D_GNU_SOURCE','-D__ANDROID__','-DS2A_UNIT_TEST','-pthread','-w','-O1']
-E2E_TAIL=INC+[f'-I{lz4}',str(pathlib.Path(__file__).with_name('snap_dump_e2e_test.c')),str(lz4/'lz4.c'),'-Wl,--wrap=lseek,--wrap=open,--unresolved-symbols=ignore-all']
+E2E_TAIL=INC+[f'-I{lz4}',str(pathlib.Path(__file__).with_name('snap_dump_e2e_test.c')),str(lz4/'lz4.c'),'-Wl,--wrap=lseek,--wrap=open,--wrap=process_vm_readv,--unresolved-symbols=ignore-all']
 def e2e_build(srcdir,exe_):
     subprocess.run(E2E+[f'-I{srcdir}']+E2E_TAIL+[str(srcdir/'snapdel.c'),'-o',str(exe_)],check=True)
-E2E_CASES=['e2e','e2e-resident','e2e-seekfail','e2e-alias','e2e-bmiss','e2e-mod-swap','e2e-mod-zeroed','e2e-mod-resfail'];e2e_build(root/'runtime/src',out/'snap_dump_e2e_test')
+E2E_CASES=['e2e','e2e-resident','e2e-seekfail','e2e-alias','e2e-bmiss','e2e-mod-swap','e2e-mod-zeroed','e2e-mod-resfail','e2e-dup'];e2e_build(root/'runtime/src',out/'snap_dump_e2e_test')
 for case in E2E_CASES:
     try:r=subprocess.run([str(out/'snap_dump_e2e_test'),case],capture_output=True,text=True,timeout=30);rc,so,se=r.returncode,r.stdout,r.stderr
     except subprocess.TimeoutExpired:rc,so,se=-1,'','超时'
@@ -103,6 +103,8 @@ for name,old,new,want,case in MUTS:
 #   mod-zeroskip   模块区照旧跳过零页 → e2e-mod-zeroed 红在 .data 单元 4（该是 0，变回装载初值）
 #   mod-zerodup    模块区零页照样按内容去重 → e2e-mod-zeroed 红在去重页数
 #   res-nolog      查驻留失败的红字样改掉（等于不打）→ e2e-mod-resfail 红
+#   dup-nocmp      快速比对只认哈希、不逐字节比 → e2e-dup 红在碰撞页；dup-readok 读不满一页也当读到 → 红在不可读的源页
+#   dup-nofast     不走快速比对（12-23 前的做法）→ e2e-dup 红在「没走快速比对」
 BK=[('bk-nomark','snapshot.c',[('if (nbseg > 0 && snap_bseg_mark(bseg, nbseg, lo, np, pg, vec, &bst) && !bk_bad++)','if (0 && !bk_bad++)')],[('e2e','单元 0 载回后不对'),('e2e-alias','单元 33 载回后不对')]),
     ('bk-nomark-vec','snapfile.h',[('vec[u] |= SNAP_RES_PAGED_OUT | SNAP_RES_BACKING; st->nfile++;','st->nfile++;')],[('e2e','单元 0 载回后不对'),('res-shmem-swap','单元 0（写满、已换出）要存=0')]),
     ('bk-fallback-all','snapfile.h',[('if (data < 0) { if (!st->fallback++) st->err = errno; rc = -1; break; }','if (data < 0) { if (!st->fallback++) st->err = errno; rc = -1; data = 1; len = (off_t)(b - v); }')],[('e2e-seekfail','读成了实页')]),
@@ -116,7 +118,10 @@ BK=[('bk-nomark','snapshot.c',[('if (nbseg > 0 && snap_bseg_mark(bseg, nbseg, lo
     ('mod-noforce','snapshot.c',[('if (ri > 0 && !noread) for','if (0) for')],[('e2e-mod-swap','模块单元 2（.data）载回后不对')]),
     ('mod-zeroskip','snapshot.c',[('if (!ri && zp) continue;','if (zp) continue;')],[('e2e-mod-zeroed','模块单元 4（.data）载回后不对')]),
     ('mod-zerodup','snapshot.c',[('if (hk && hv && !zp) {','if (hk && hv) {')],[('e2e-mod-zeroed','模块区零页进了去重')]),
-    ('res-nolog','snapshot.c',[('存档：查驻留失败','存档：查驻留出错')],[('e2e-mod-resfail','「查驻留失败」的红没打')])]
+    ('res-nolog','snapshot.c',[('存档：查驻留失败','存档：查驻留出错')],[('e2e-mod-resfail','「查驻留失败」的红没打')]),
+    ('dup-nocmp','snapshot.c',[('same = !memcmp(dupb, pp, pg);','same = 1;')],[('e2e-dup','内容不同的页被当成重复')]),
+    ('dup-readok','snap_plat.h',[('== (ssize_t)len ? 0 : -1;','== (ssize_t)len ? 0 : 0;')],[('e2e-dup','源页不可读的重复页没去重')]),
+    ('dup-nofast','snapshot.c',[('!snap_plat_read(q, dupb, pg)','0')],[('e2e-dup','没走快速比对')])]
 import shutil
 for name,fn,pairs,runs in BK:
     d=out/f'mut-{name}';shutil.rmtree(d,ignore_errors=True);shutil.copytree(root/'runtime/src',d/'src')
