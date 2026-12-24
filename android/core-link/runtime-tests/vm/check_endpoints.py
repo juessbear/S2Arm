@@ -46,6 +46,9 @@ SYSTEM_EXTERNALS = {
     "strnlen",   # native.h s2a_utf8_trim（#806 符号化日志）：svc_mem.c Break 路径经 s2a_guest_where 引入
     "fwrite", "ftell", "realloc",   # svc_mem.c 即时存档内存账段（安卓也编）：snap_w 的 fwrite、段式写读的 ftell、权限 / 属性账的 realloc
     "fprintf", "__fprintf_chk",   # 11-17 svc_mem.c heap_need_note：记下这款真要过的普通堆（wire/<程序号>/heap_need，D-NGH9）
+    # snapfmt.h sfr_u64 / sfr_into 的变长 memcpy：svc_mem.c 即时存档内存账段（安卓也编）引入。长度先夹到目标大小（8 字节 / cap）以内；
+    #   macOS 头缺省开 _FORTIFY_SOURCE，clang 对变长拷贝留成 __memcpy_chk，GCC 按值域折成 memcpy
+    "__memcpy_chk",
     # 工具链 / 运行库内部（GCC / clang / Mach-O 各自形态）
     "_GLOBAL_OFFSET_TABLE_", "__errno_location", "__error", "__getdelim",
     "__isoc23_fscanf", "__isoc23_sscanf", "__isoc23_strtoull", "__popcountdi2",
