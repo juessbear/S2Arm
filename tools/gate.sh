@@ -32,6 +32,8 @@
 cutc() { perl -CS -ne "chomp; print substr(\$_, 0, $1), qq(\n)" 2> /dev/null; }
 set -u
 R=$(git rev-parse --show-toplevel) || exit 1; cd "$R"
+# 无进展看门狗没有被盯目录时（步级只盯日志）把停前抓的调用栈写进本树，门禁临时目录一退就删（12-15 nvn_vppack 挂死栈没留住）；只留最近 20 份
+export S2A_NOSTALL_STACKS_DIR=${S2A_NOSTALL_STACKS_DIR:-$R/build/tests/gate_red}
 # 环境下限（bash 5 / Python = PYTHON_MINIMUM，tools/env_floor.sh）：错环境跑出的红是假红，不够就不跑
 #   按本脚本所在仓库找；单测把 gate.sh 单独拷进假仓库跑（没有 env_floor.sh）时不核——外层门禁已核过同一环境；真仓库里一定在（tests/env_floor_test.sh 核）
 _ef=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -301,6 +303,7 @@ fi
 # >>> step_par（单测 tests/gate_step_par_test.sh 按这两行标记抽出来测）
 # 全机步数上限（11-04 合入运维线）：一份门禁原先把所有步同时起（job 全部 &），gate-host 上 3 份门禁叠起来 300+ 进程、负载 18–23，单测跑满 600 秒被杀成假红。
 #   每步开跑前先拿一个全机令牌（内核文件锁，见下），令牌数 GATE_STEP_PAR 缺省 = 核数 × 2/3（至少 2）：
+#   12-19：GATE_STEP_PAR 没给时先用 HEAVY_CORES（重活锁取锁后导出的声明核数）：持重活锁跑的门禁不超申报核数；不在锁里才退回核数 × 2/3。
 #   gate-host 12 核 24 GB → 8（有的步自己还并行编译，留余量；8 × 约 3 GB）。同一台机器上不管几份门禁、哪条线起的，同时在跑的步不超过它。超时从拿到令牌开跑才算（排队不算）；排队期间本份早停 → 不开跑、记被早停（143）。
 #   嵌套：步里再起的门禁（单测夹具跑 gate.sh / train.sh）不再拿令牌——外层这步已占一个；不然外层 8 步占满令牌、各自等内层令牌 → 互等到 600 秒全被杀
 #   （11-04 首次自检：gate_budget / detstop / layer / gate-host / test_cache 五步超时、train_test 红）。job 开跑前 export GATE_IN_STEP，tok_get 见它直接放行。
@@ -323,7 +326,7 @@ tok_get() {   # tok_get <持有者 pid> [级]：拿到一个令牌，回显「�
   [ -n "${GATE_IN_STEP:-}" ] && return 0
   [ -f "${GATE_FLOCK_PY:-tools/flock_hold.py}" ] || return 0   # 单测夹具只拷了 gate.sh 的临时仓库：不参与全机令牌（真仓库里 gate.sh 与 flock_hold.py 同一提交带来，必在）
   local c n d=${GATE_TOKEN_DIR:-${TMPDIR:-/tmp}/s2a_gate_tokens} i ls= r rc w0=$SECONDS lw=$SECONDS pr=${2:-${TPRIO:-2}} t0 me=$BASHPID wf
-  c=$(sysctl -n hw.ncpu 2> /dev/null || nproc 2> /dev/null || echo 6); n=${GATE_STEP_PAR:-$(( c * 2 / 3 > 2 ? c * 2 / 3 : 2 ))}
+  c=$(sysctl -n hw.ncpu 2> /dev/null || nproc 2> /dev/null || echo 6); n=${GATE_STEP_PAR:-${HEAVY_CORES:-$(( c * 2 / 3 > 2 ? c * 2 / 3 : 2 ))}}
   mkdir -p "$d"; for i in $(seq 1 "$n"); do ls="$ls${ls:+:}$d/lk.$i"; done
   t0=$(date +%s); wf=$d/want.$pr.$t0.$me; : > "$wf"
   while :; do
@@ -338,7 +341,10 @@ tok_get() {   # tok_get <持有者 pid> [级]：拿到一个令牌，回显「�
 tok_put() { local p=${1%%$'\t'*}; [ -n "$p" ] || return 0; ps -o command= -p "$p" 2> /dev/null | grep -q gate_tok && kill -TERM "$p" 2> /dev/null; return 0; }   # 只结束自己起的持锁进程
 # 步自己（跑步时）被信号杀也留退出码（11-05 不稳定清单第 1 项：oneclick_beat / public_repo_scan「没跑完（无退出码）」分不清被杀、挂死、没起来）。
 #   KILL 拦不住：show 见「有 .started、无 .rc」记「被强杀」
-_sigrc() { [ -f "$L/$1.rc" ] || { echo "$2 $((SECONDS - ${s0:-$SECONDS}))" > "$L/$1.rc"; echo "被信号 $3 停（步自己的进程被停，不是被测命令退出）" >> "$L/$1.log"; }; exit "$2"; }
+# 步时用单调钟（12-22）：WSL 的墙钟约每 33 秒被往前校 2 秒左右，SECONDS / date 量的步时凭空多 2–3 秒（门禁机 Linux 槽 gate_budget_test 12 秒上限、
+#   睡 10 秒的钩子被量成 13 秒——timeout 用单调钟没杀它，结论却报跑了 13 秒）。Linux 读 /proc/uptime；没有它（Mac）退回 SECONDS。GATE_MONO_FILE 供单测注入假时钟
+mono() { local u; if read -r u _ < "${GATE_MONO_FILE:-/proc/uptime}" 2> /dev/null; then echo "${u%%.*}"; else echo "$SECONDS"; fi; }
+_sigrc() { [ -f "$L/$1.rc" ] || { echo "$2 $(( $(mono) - ${s0:-$(mono)} ))" > "$L/$1.rc"; echo "被信号 $3 停（步自己的进程被停，不是被测命令退出）" >> "$L/$1.log"; }; exit "$2"; }
 LJ=(); LJN=(); TKS=(); job() {   # job <编号> <命令> <上限>：先排令牌（在调用者进程里排，排到才返回），再后台起这一步，写 $L/<编号>.log / .rc；.tp = 该步 timeout 进程号；.wait = 排令牌秒数（台账）
   local tk w0=$SECONDS rc=0 me=$BASHPID
   if [ -f "$L/stop" ]; then echo "143 0" > "$L/$1.rc"; return 0; fi
@@ -347,7 +353,7 @@ LJ=(); LJN=(); TKS=(); job() {   # job <编号> <命令> <上限>：先排令牌
   case $rc in 0) ;; 3) echo "143 0" > "$L/$1.rc"; return 0;;
     *) echo "75 0" > "$L/$1.rc"; echo "环境未就绪：拿不到门禁令牌（持锁进程起不来）" > "$L/$1.log"; return 0;; esac
   echo $((SECONDS - w0)) > "$L/$1.wait"; [ -n "$tk" ] && TKS+=("$tk")
-  ( printf '%s\n' "$2" > "$L/$1.started"; s0=$SECONDS   # .started 记本步命令（门禁被停时 term_dump 报「谁还在跑」用）
+  ( printf '%s\n' "$2" > "$L/$1.started"; s0=$(mono)   # .started 记本步命令（门禁被停时 term_dump 报「谁还在跑」用）
   export S2A_GATE_STEP=1   # 本进程树是某一步（不是门禁自己的规划 / 路由）：新门禁按它只采集步本身读的文件
   trap "_sigrc '$1' 143 TERM" TERM; trap "_sigrc '$1' 130 INT" INT; trap "_sigrc '$1' 129 HUP" HUP; trap 'tok_put "$tk"' EXIT
   # 末尾另起一行 exit $?：bash 5 对「-c 串的最后一条简单命令」直接 exec，组长会变成被测命令本身、命令行里没有 .pg 路径，
@@ -358,7 +364,7 @@ LJ=(); LJN=(); TKS=(); job() {   # job <编号> <命令> <上限>：先排令牌
   if [ "${GATE_NOSTALL_S:-300}" != 0 ] && [ -f tools/nostall.py ]; then echo "${GATE_NOSTALL_S:-300} $(( $3 * ${GATE_HARD_X:-4} ))" > "$L/$1.ns"
     set -- "$1" "$2" "$3" "${S2A_PY:-python3}" tools/nostall.py "${GATE_NOSTALL_S:-300}" -- timeout "$(( $3 * ${GATE_HARD_X:-4} ))"
   else set -- "$1" "$2" "$3" timeout "$3"; fi
-  export GATE_IN_STEP=1; "${@:4}" bash -c "echo \$\$ > '$L/$1.pg'; $2"$'\n''exit $?' > "$L/$1.log" 2>&1 & tp=$!; echo $tp > "$L/$1.tp"; wait $tp; rc=$?; rm -f "$L/$1.tp"; echo "$rc $((SECONDS - s0))" > "$L/$1.rc" ) & LJ+=($!); LJN+=("$1"); }   # LJ = 本机步的进程号（先等它们、还 CPU 账，再等 gate-host）
+  export GATE_IN_STEP=1; "${@:4}" bash -c "echo \$\$ > '$L/$1.pg'; $2"$'\n''exit $?' > "$L/$1.log" 2>&1 & tp=$!; echo $tp > "$L/$1.tp"; wait $tp; rc=$?; rm -f "$L/$1.tp"; echo "$rc $(( $(mono) - s0 ))" > "$L/$1.rc" ) & LJ+=($!); LJN+=("$1"); }   # LJ = 本机步的进程号（先等它们、还 CPU 账，再等 gate-host）
 tok_putall() { local t; for t in ${TKS[@]+"${TKS[@]}"}; do tok_put "$t"; done; TKS=(); }   # 收尾兜底：步被 kill -9 没放的令牌（持锁者是门禁主进程，不收要等门禁退出）
 # <<< step_par
 # 门禁被停（列车收到 TERM 转来）时各步一起停：每步的 timeout 自成进程组、不随门禁退出，逐个 TERM 它（timeout 转给整组）；gate-host 那份停本机的 维护方工具
@@ -531,8 +537,12 @@ gl_put() {   # gl_put <结果文件> <显示名> <退出码> <秒数>：台账�
 red_view() {   # red_view <日志>：红步摘要的取材（11-23 维护者：反证输出混进红行摘要，误导两轮定位）——
   #   ① 「【负对照开始】」到「【负对照结束】」之间的行是反证按设计打出的红，一律不算；② 日志里有「【失败子项摘要开始】…【失败子项摘要结束】」
   #   （聚合钩子在结尾给出失败子项自己的红行，见 android/tools/gate_step.sh）就只取最后那段——通过的子项打的红字不进摘要
-  awk '/^【失败子项摘要开始】/ { d = 1; buf = ""; next } /^【失败子项摘要结束】/ { d = 0; got = 1; out = buf; next } d { buf = buf $0 "\n"; next }
-       /【负对照开始】/ { n = 1; next } /【负对照结束】/ { n = 0; next } !n { all = all $0 "\n" } END { printf "%s", got ? out : all }' "$1" 2> /dev/null
+  #   ③（12-15）按字节读（LC_ALL=C）：macOS awk 在 UTF-8 区域设置下碰到日志里半个汉字报「towc: multibyte conversion failure」整个退出，
+  #   原先 2>/dev/null 吞掉报错、摘要取材成空，红步只剩一句没有红因的结论；解析失败不再静默：报一行【红】带原因（red_pick 第二档会取到它）
+  local err
+  { err=$(LC_ALL=C awk '/^【失败子项摘要开始】/ { d = 1; buf = ""; next } /^【失败子项摘要结束】/ { d = 0; got = 1; out = buf; next } d { buf = buf $0 "\n"; next }
+       /【负对照开始】/ { n = 1; next } /【负对照结束】/ { n = 0; next } !n { all = all $0 "\n" } END { printf "%s", got ? out : all }' "$1" 2>&1 >&3); } 3>&1
+  [ -z "$err" ] || printf '【红】门禁解析这一步的日志失败，红因可能不全：%s\n' "$(printf '%s\n' "$err" | head -1 | cutc 160)"
 }
 RED_CASE='^(不通|✗|FAIL[: ]|ERROR: )|AssertionError|: (RED|FAIL)$'
 RED_HEAD='^([[:space:]]|┊|│|‖|[|])*【红】'   # 行首【红】：允许前导空白与钩子证据段的装饰前缀

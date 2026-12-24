@@ -81,6 +81,7 @@ uint64_t s2a_guest_tick_hz(void) { return 19200000; }
 int rp_tex_clear_active;
 void rp_tex_hold_begin(void) {}   // main #3xx 起 rp_exec 调它（rp_res.c 不进本夹具）
 void rp_tex_hold_end(void) {}
+void rp_res_tex_evict(nvn_gpu_cmd c) { (void)c; }   // 段开头的贴图回收 / 已读标记扫描（rp_res.c 不进本夹具）
 int s2a_nvn_render_cond(void) { REQUIRE(0); return 0; }
 
 // 只替代游戏的通道规划。切遍要真实结束 VkRenderPass，续遍用 LOAD 保住第一笔像素。
@@ -89,6 +90,7 @@ void rp_pass_end(nvn_gpu_cmd c) {
     if (pass_open) { nvn_gpu_pass_end(c); pass_open = 0; }
 }
 void rp_pass_flush(nvn_gpu_cmd c) { rp_pass_end(c); }
+void rp_pass_flush_for(nvn_gpu_cmd c,const tex_t*const*texs,int ntex,const uint64_t*spans,int nspan,const rp_pass_read*reads,int nread){(void)texs;(void)ntex;(void)spans;(void)nspan;(void)reads;(void)nread;rp_pass_flush(c);}   // 替身：按资源落地不在这里测，一律整体落地（同旧行为）
 
 enum { WIDTH = 4, HEIGHT = 4 };
 static void write_vertices(uint8_t *dst, int green) {
@@ -272,7 +274,7 @@ int main(int argc, char **argv) {
 
     if (alias) {
         test_aligned_aliases();
-        CHECK(OK(nvn_gpu_close(5000000000ull, &test_err)), "backend close failed: %s", test_err.why);
+        CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &test_err)), "backend close failed: %s", test_err.why);
         CHECK(!s2a_vk_device_destroy(&g_dev, 1), "device destroy failed");
         return g_fail ? 1 : 0;
     }
@@ -348,7 +350,7 @@ int main(int argc, char **argv) {
     nvn_be_pool_del(guest);
     nvn_dirty_remove_range(guest);
     free(guest);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &test_err)), "backend close failed: %s", test_err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &test_err)), "backend close failed: %s", test_err.why);
     CHECK(!s2a_vk_device_destroy(&g_dev, 1), "device destroy failed");
     return g_fail ? 1 : 0;
 }

@@ -425,6 +425,20 @@ static void *custom_driver_open(const char *state_dir) {
     return handle;
 }
 
+// 导入驱动加载成功、却在这台机上建不成设备（vk_device.c 的 s2a_vk_device_create 失败后调）：撤掉它、本局改用系统驱动。
+//   清窄 shim → --wrap 的 vk* 入口落回系统 loader；loader 句柄不 dlclose（失败那次建的实例已由调用方销毁，
+//   但驱动库里可能还有线程 / 回调，卸库不归这里判），同加载失败的回落一样留一条红级并改写本局驱动来源。
+void s2a_android_vk_custom_driver_abandon(const char *why) {
+    if (!g_custom_loader) return;
+    char was[sizeof g_driver_origin];
+    snprintf(was, sizeof was, "%s", g_driver_origin);   // 「外挂驱动 <路径>（name=…）」：回落后的来源行里仍要认得出是哪个驱动
+    memset(&g_s2a_vk_shim, 0, sizeof g_s2a_vk_shim);
+    g_custom_loader = NULL;   // g_custom_attempted 保持 1：本进程不再试导入驱动
+    driver_log("建设备失败，撤掉导入驱动：%s", why ? why : "unknown");
+    driver_log_red("导入驱动建不成设备（%s）；回落系统驱动", why ? why : "unknown");
+    driver_origin_set("系统驱动（导入驱动建不成设备，回落；原选 %s；原因 %s）", was, why ? why : "unknown");
+}
+
 // nvk 回放层建实例前调用：把窄 shim 填上（game 构建里 vkCreateInstance 等被 --wrap 接管）。
 // 没选驱动 / 失败返回 NULL，调用方照原路走系统 loader，行为不变。每进程只试一次。
 void *s2a_android_vk_custom_driver_prepare(const char *state_dir) { return custom_driver_open(state_dir); }
@@ -650,6 +664,22 @@ int s2a_android_vk_select(int direct) {
     return result;
 }
 
+// 包里没有 direct-vulkan.txt 时 runtime 现算的驱动模块位图（direct_session.h）；只在描述文件 ENOENT 时顶替
+static int derived_valid;
+static unsigned derived_mask;
+static char derived_why[256];
+int s2a_android_vk_guest_derived(unsigned skip_mask, const char *why) {
+    pthread_mutex_lock(&choice_lock);
+    int result = frozen ? EALREADY : 0;
+    if (!result) {
+        derived_valid = 1;
+        derived_mask = skip_mask;
+        snprintf(derived_why, sizeof derived_why, "%s", why ? why : "");
+    }
+    pthread_mutex_unlock(&choice_lock);
+    return result;
+}
+
 int s2a_android_vk_session_prepare(const struct s2a_wsi_api *api, const char *game_dir, const char *state_dir) {
     pthread_mutex_lock(&choice_lock);
     if (frozen) { pthread_mutex_unlock(&choice_lock); return EALREADY; }
@@ -657,13 +687,15 @@ int s2a_android_vk_session_prepare(const struct s2a_wsi_api *api, const char *ga
     int choice = requested;
     pthread_mutex_unlock(&choice_lock);
     if (choice == S2A_VK_CHOICE_GENERIC) return 0;
-    // AUTO（#274）：本包没有有效描述、或状态目录里有上局的 fail / attempt 标记 → 回通用，打一行写明读到了哪个文件；
-    //   之后准备失败（attempt 写不了、libvulkan 打不开、桥接配置失败）也在提交前回通用并说明原因。
-    //   手动直连（DIRECT）照旧：任何一步失败都返回错误，由 runtime 报红停在报红页，不悄悄改通用。
-    //   每条 AUTO 路径只打一行 "[vk-direct] AUTO → …"：回通用在回的那一刻打，走直连在提交后打。
+    // 包里没有描述文件、runtime 按模块符号表认出 Vulkan 款：与有描述同等对待（旧包换新 App 自愈，#3328）
+    int from_modules = derived_valid && game_dir && s2a_vk_descriptor_read(game_dir, NULL) == ENOENT;
+    // AUTO（缺省，#3283）：只看包——没有有效 direct-vulkan.txt（NVN / GL 款）→ 通用，打一行写明读到的文件；有 → 直连。
+    //   判成直连之后的失败（attempt 写不了、libvulkan 打不开、桥接配置失败）同手动直连：返回错误，runtime 报红停在报红页。
+    //   不回通用：通用路径画不了 Vulkan 款（游戏的 vk* 落到它自带的驱动，全黑），回通用只是把报红换成黑屏。
+    //   每条 AUTO 路径只打一行 "[vk-direct] AUTO → …"：通用在判的那一刻打，直连在提交后打，失败打「直连准备失败」。
     int automatic = choice == S2A_VK_CHOICE_AUTO;
     char why[512] = "";
-    if (automatic && !s2a_vk_auto_resolve(game_dir, state_dir, why, sizeof why)) {
+    if (automatic && !s2a_vk_auto_resolve(game_dir, state_dir, why, sizeof why) && !from_modules) {
         fprintf(stderr, "[vk-direct] AUTO → 通用：%s\n", why);
         return 0;
     }
@@ -674,16 +706,19 @@ int s2a_android_vk_session_prepare(const struct s2a_wsi_api *api, const char *ga
     // 已关闭的情况下把客体跑成黑屏。解析只有一份（direct_choice.c），与 s2a_vk_lib_ready 同一结论。
     // NVN 直连走 direct/selection.c 的 graphics.v1.json 合同，不经过这里。
     unsigned mask = 0;
-    int result = s2a_vk_descriptor_read(game_dir, &mask);
+    int result = from_modules ? 0 : s2a_vk_descriptor_read(game_dir, &mask);
     if (result) return result;
+    if (from_modules) {
+        mask = derived_mask;
+        snprintf(why, sizeof why, "包里没有 direct-vulkan.txt（旧包），按模块符号表认出 Vulkan 款：%s", derived_why);
+    }
     if (snprintf(fail_path, sizeof fail_path, "%s/vulkan-direct.fail", state_dir) >= (int)sizeof fail_path) return ENAMETOOLONG;
     if (snprintf(attempt_dir, sizeof attempt_dir, "%s", state_dir) >= (int)sizeof attempt_dir) return ENAMETOOLONG;
-    // attempt 标记在碰 Vulkan 之前写：之后崩溃或被杀都留下它，下次 AUTO 据此回通用
+    // attempt 标记在碰 Vulkan 之前写：之后崩溃或被杀都留下它（记录上局没正常结束，不影响下次选择）
     if ((result = s2a_vk_attempt_begin(state_dir))) {
-        if (!automatic) return result;
-        fprintf(stderr, "[vk-direct] AUTO → 通用：写不了 %s/vulkan-direct.attempt（errno=%d）\n", state_dir, result);
+        fprintf(stderr, "[vk-direct] 直连准备失败：写不了 %s/vulkan-direct.attempt（errno=%d）\n", state_dir, result);
         attempt_dir[0] = 0;
-        return 0;
+        return result;
     }
     lease_api = api;
     loader = custom_driver_open(state_dir);   // 没选驱动 / 失败 → NULL，下面照原路走系统 loader
@@ -696,18 +731,17 @@ int s2a_android_vk_session_prepare(const struct s2a_wsi_api *api, const char *ga
         result = s2a_android_vk_configure(&h);
     }
     if (result) {
-        // 没提交直连：撤掉本次 attempt（不是“上局没正常结束”）。手动 → 报红；AUTO → 回通用并说明
+        // 没提交直连：撤掉本次 attempt（不是“上局没正常结束”），报红
         s2a_vk_attempt_end(state_dir);
         attempt_dir[0] = 0;
         lease_api = NULL;   // loader 不 dlclose：配置失败时桥接层是否还留着取自它的指针不归这里判，同改前一样留着
-        if (!automatic) return result;
-        fprintf(stderr, "[vk-direct] AUTO → 通用：%s失败（errno=%d）\n", result == ENOENT ? "打开 libvulkan.so " : "直连桥接配置", result);
-        return 0;
+        fprintf(stderr, "[vk-direct] 直连准备失败：%s失败（errno=%d）\n", result == ENOENT ? "打开 libvulkan.so " : "直连桥接配置", result);
+        return result;
     }
     skipped = mask;
     session_choice = choice;
     atomic_store_explicit(&mode, 1, memory_order_release);
-    if (automatic) fprintf(stderr, "[vk-direct] AUTO → Vulkan直连：%s\n", why);
+    if (automatic || from_modules) fprintf(stderr, "[vk-direct] %s → Vulkan直连：%s\n", automatic ? "AUTO" : "手动", why);
     fprintf(stderr, "[vk-direct] 冷启动模式已冻结：Vulkan直连，通用GPU线程不启动\n");
     return 0;
 }
@@ -771,6 +805,11 @@ uint64_t s2a_direct_lookup(const char *name) {
         if (!selection || selection->mode != 1 || !s2a_guest_resolve || !s2a_nvgr_import_guard_entry) return 0;
         return (uint64_t)(uintptr_t)s2a_nvgr_import_guard_entry(s2a_guest_resolve(name));
     }
+    {   // B′ GL 直通：egl* / gl* 交 GLES 层（规则见 gfx_plat/gles_host.c）
+        extern uint64_t s2a_gles_direct_lookup(const char *name);   // gfx_plat/gles_host.c（平台壳不引图形内部头，同上面几处就地声明）
+        const uint64_t gl = s2a_gles_direct_lookup(name);
+        if (gl) return gl;
+    }
     void *ns2 = name ? ns2_sdk_entry(name) : NULL;
     if (ns2) {
         static _Atomic int said;
@@ -782,12 +821,18 @@ uint64_t s2a_direct_lookup(const char *name) {
     }
     return name && s2a_gfx_mode() == 1 && !strncmp(name, "vk", 2) ? (uint64_t)(uintptr_t)s2a_vk_entry(name) : 0;
 }
+// 装载器找遍之后（runtime/src/loader.c）：GL 直通的 _gl* / _egl* 与 gl* 核心名空实现（gfx_plat/gles_host.c）
+uint64_t s2a_direct_stub(const char *name) {
+    extern uint64_t s2a_gles_direct_stub(const char *name);   // gfx_plat/gles_host.c
+    return s2a_gles_direct_stub(name);
+}
 #else
 // 非游戏运行时构建（诊断壳）没有直连：手动直连 ENOTSUP，AUTO 与通用一样就是通用
 int s2a_android_vk_select(int direct) {
     return direct == S2A_VK_CHOICE_DIRECT ? ENOTSUP : direct == S2A_VK_CHOICE_GENERIC || direct == S2A_VK_CHOICE_AUTO ? 0 : EINVAL;
 }
 int s2a_android_vk_session_prepare(const struct s2a_wsi_api *api, const char *game, const char *dir) { (void)api; (void)game; (void)dir; return 0; }
+int s2a_android_vk_guest_derived(unsigned skip_mask, const char *why) { (void)skip_mask; (void)why; return 0; }
 int s2a_android_vk_skip_module(const char *name) { (void)name; return 0; }
 int s2a_android_vk_set_layer_query(int64_t (*query)(void)) { (void)query; return ENOTSUP; }
 int s2a_android_vk_nvn_guest(void) { return 0; }   // 没有 NVN 前端接管时不可能有 NVN 客体直连

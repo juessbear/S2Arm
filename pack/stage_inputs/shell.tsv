@@ -70,6 +70,7 @@
 入	graphics/nvn/Makefile
 入	graphics/nvn/fe_stat.h
 入	graphics/nvn/gfx/gl
+入	graphics/nvn/gfx/gles
 入	graphics/nvn/gfx/nvn
 入	graphics/nvn/gfx/tex/nvn_bcd_msl.h
 入	graphics/nvn/gfx/tex/nvn_bcdec.c
@@ -91,8 +92,12 @@
 入	graphics/nvn/host_adapt.m
 入	graphics/nvn/lib_pack.inc
 入	graphics/nvn/lib_pack_core.inc
+入	graphics/nvn/nvn_helper.h
+入	graphics/nvn/nvn_helper.m
 入	graphics/nvn/pgo/nvn.prof.txt
 入	graphics/nvn/texture_extent.inc
+入	graphics/nvn/tools/host_stubs.h
+入	graphics/nvn/tools/nvn_helpers_export.m
 入	graphics/nvn/third_party/bcdec/bcdec.h
 入	graphics/nvn/third_party/vulkan-headers
 入	graphics/nvn/widen_fallback.inc
@@ -150,6 +155,7 @@
 入	runtime/ns2pro/NS2Telemetry.c
 入	runtime/ns2pro/NS2Transport.m
 入	runtime/ns2pro/include
+入	runtime/rewriter/rewrite_gen.h
 入	runtime/src
 入	runtime/third_party
 入	runtime/tests/mk
@@ -251,6 +257,10 @@
 不	tests/rewrite_redzone_exec.c
 不	tests/rewrite_signed_jt_exec.c
 不	tests/rewriter_api_test.c
+不	runtime/rewriter/capi.c
+不	runtime/rewriter/main.c
+不	runtime/rewriter/rewriter.c
+不	runtime/rewriter/rewriter.h
 不	tests/sync_contract_litmus.c
 不	tests/sync_publish_litmus.c
 不	tests/vpad_screen_lock_test.c

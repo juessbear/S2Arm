@@ -115,6 +115,9 @@ int main(void) {
         NSString *own = [@(pdir) stringByAppendingPathComponent:@"lib"]; g_own_lib = own; atexit_b(^{ [NSFileManager.defaultManager removeItemAtPath:g_own_lib.stringByDeletingLastPathComponent error:nil]; }); REQUIRE([NSFileManager.defaultManager copyItemAtPath:@(libdir) toPath:own error:nil]); libdir = strdup(own.fileSystemRepresentation);
         { int sg[] = {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP}; for (int i = 0; i < 5; i++) signal(sg[i], cap_crash); }
         mtl_init(); g_msl_dir = @(libdir);
+        // 期望不靠编译快慢：门禁机内存紧时一条网格管线真编要十几秒，越过缺省的卡死阀（10 秒，越过就跳过这笔并报红）和慢编译提示（5 秒，报红），
+        //   ④ ⑤ 就红了，而它们判的是「等编好照画」与列掩码，不是编译多快。这里不封顶、不提示慢；卡死阀与封顶的行为由 ④d ④e 各自设好再判
+        g_pso_unsafe_ms = 0; g_par_slow_ms = 3600 * 1000;
         printf("后端 Metal %d，录制 %s\n", g_m3 ? 3 : 4, rec_on() ? "开" : "关");
         NSString *dir = @(libdir);
         put_json(dir, @"1111111111111111_b", @{@"stage": @"ts", @"msl_entry_kind": @"object", @"mesh_threads": @32, @"mesh_payload": @4});
@@ -497,6 +500,7 @@ int main(void) {
             MTLMeshRenderPipelineDescriptor *d15a = mtk_desc(&pk15, nil, md, fs, nil, 0, nil);
             NSError *e15 = nil;
             uint64_t h0 = atomic_load(&g_par_hits), m0 = atomic_load(&g_par_misses), sf0 = atomic_load(&g_par_ser_failed), wf0 = atomic_load(&g_par_write_failed);
+            par_seal_all(0);   // ⑭ 用同一个键建过、还在内存批里没落盘：先落盘，再删档里那份，才是「档里、内存里都没有」（不落盘的话同键从批里取，下面两条都是空判）
             par_drop(k15);   // 先删掉上次留在档里的这一份：首次一定查不中、真编（不删的话 had = 1，下面两条都是空判）
             int had = g_par_have && [g_par_have containsObject:k15];
             uint64_t c0 = atomic_load(&g_par_compiled);

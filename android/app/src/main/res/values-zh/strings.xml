@@ -14,6 +14,10 @@
     <string name="import_save_access_failed">请关闭正在运行的游戏，并确认备份文件可以读取。</string>
     <string name="import_save_failed">存档导入失败。%1$s</string>
     <string name="import_save_done">存档已恢复（%1$d 个文件）。打开游戏即可继续。</string>
+    <string name="import_save_pick_file">选择备份文件（ZIP 或 .s2asave）…</string>
+    <string name="import_save_pick_folder">选择存档文件夹…</string>
+    <string name="import_save_community_summary">已认出「%1$s」的其他模拟器 / 工具存档（%2$d 个文件，%3$d 字节）。确认后先备份当前存档，再把这份存档放好，下次开始游戏时读入。</string>
+    <string name="import_save_pending_done">已为「%1$s」放好存档（%2$d 个文件）。开始游戏即可读入；恢复前的存档已备份。</string>
     <!-- 导出存档（#528 第 12 项）：前八条逐字同 iOS save.*（ios/l10n/zh-Hans.lproj），SaveExportTest 核对 -->
     <string name="export_save">导出当前存档…</string>
     <string name="export_save_backup">导出恢复前备份…</string>
@@ -78,12 +82,21 @@
     <string name="ldn_test_failed">未能在 3 秒内连上 %1$s:30456，或连接被拒绝。请先启动中继端游戏并保持前台，再检查 VPN／网络和防火墙；也可以先保存，稍后再试。</string>
     <string name="ldn_saved">已保存；完整退出 App 后重新打开生效。</string>
     <string name="ldn_help">所有人必须使用同一个中继，中继 App 请保持前台。填写公网、局域网或外部已配置 VPN 中可达的 IPv4；App 不内置 VPN。固定 TCP 30456 端口需可达。托管时本机会在所有网卡监听、对同一网络开放 30456 端口；只在信任的网络里使用。手动模式不自动发现或选举中继。修改后请完整退出 App 重开；返回正在运行的游戏仍使用原设置。</string>
-    <string name="fps_overlay_show">显示 FPS、内存和温度（FPS 为成功提交速率）</string>
-    <string name="quality_high">高画质</string>
-    <string name="quality_saver">更省电</string>
-    <string name="quality_note">选择高画质模式会打开边缘自适应空间放大等功能，画面更清晰</string>
+    <string name="fps_overlay_show">显示性能浮层（可在下方分别选择项目；FPS 为成功提交速率）</string>
+    <string name="scaling_filter">画质提升</string>
+    <string-array name="scaling_filter_labels">
+        <item>标准</item>
+        <item>2D 游戏专用</item>
+        <item>锐利放大</item>
+        <item>FSR 锐化放大</item>
+    </string-array>
+    <string name="scaling_filter_note">锐利放大和 FSR 锐化放大会每帧多花一点显卡时间，帧率和能耗会略有影响。</string>
     <string name="fps_overlay_description">游戏帧成功提交速率，每秒更新，不是屏幕刷新率；本 App 内存占用，每 5 秒更新；电池温度与系统发热档，每秒更新</string>
     <!-- 局内浮层那一行：逐字同 s2a_ui_text.h 的 S2A_UI_HUD_BRIEF，%llu / %s 写成 %1$s / %2$s（#528 第 15 项） -->
+    <string name="fps_overlay_fps">%1$s 帧</string>
+    <string name="fps_overlay_item_fps">帧数</string>
+    <string name="fps_overlay_item_memory">内存</string>
+    <string name="fps_overlay_item_temperature">温度</string>
     <string name="fps_overlay_brief">%1$s 帧 · %2$s</string>
     <string name="fps_overlay_thermal">电池 %1$s · 发热 %2$s</string>
     <string-array name="thermal_levels">
@@ -115,6 +128,10 @@
     <string name="ingame_settings">设置</string>
     <string name="touch_menu_edit_positions">编辑按键位置</string>
     <string name="touch_menu_restore_default">恢复默认布局</string>
+    <string name="touch_global_following">本款：跟着全部游戏的默认布局</string>
+    <string name="touch_global_own">本款：单独的布局</string>
+    <string name="touch_global_make">设为全部游戏的默认</string>
+    <string name="touch_global_not_saved">默认布局没存上</string>
     <string name="touch_menu_show_pad">显示虚拟手柄</string>
     <string name="touch_menu_hide_pad">隐藏虚拟手柄</string>
     <string name="touch_passthrough_on">触屏直通：开（点按关闭）</string>
@@ -224,6 +241,8 @@
     <string name="player_err_other_next">在游戏库点「故障报修…」上传诊断，再把拿到的短码发给我们。</string>
     <string name="player_err_vulkan10">这台设备的 GPU 只支持 Vulkan 1.0，不在 S2Arm 安卓版支持范围内。</string>
     <string name="player_err_vulkan10_next">支持范围：骁龙 8 Gen 2、天玑 9000 及以上，Android 14+（Vulkan 1.1+）；Adreno 6xx–7xx、天玑 8000 系、Turnip、三星 Xclipse 尽力支持。</string>
+    <string name="player_err_32bit">这款是 32 位游戏，目前不支持。</string>
+    <string name="player_err_32bit_next">重新安装或换手机都解决不了。</string>
     <string name="library_game_starting">游戏正在启动，稍候就会打开…</string>
     <string name="library_current_game">正在运行的游戏</string>
     <string name="library_switch_title">切换游戏</string>
@@ -231,6 +250,8 @@
     <string name="library_switch_confirm">结束并启动</string>
     <string name="library_switch_waiting">正在结束「%1$s」…</string>
     <string name="library_switch_timeout">正在运行的游戏 20 秒内没有退出。请稍等片刻再点一次。</string>
+    <string name="library_relaunch_waiting">正在重新启动「%1$s」…</string>
+    <string name="library_relaunch_timeout">「%1$s」要求重新启动，但上一局 20 秒内没有退出。请再点一次这款游戏。</string>
     <string name="library_switch_cancel">取消</string>
     <string name="library_delete">删除游戏</string>
     <string name="library_delete_cancel">取消</string>
@@ -369,6 +390,7 @@
     <!-- 金手指面板（CheatsPanel，同 iOS ios/vpad_cheats.m）：逐字同 iOS ios/l10n 的 cheats.*（%@ 写成 %1$s、%2$s），cheats_delete 同 common.delete -->
     <string name="cheats_title">金手指</string>
     <string name="cheats_import">导入 txt</string>
+    <string name="cheats_import_any">导入 .txt / .zip</string>
     <string name="cheats_footer">逐条打开，约 1 秒生效，不用重启。金手指可能影响存档，建议先备份。</string>
     <string name="cheats_footer_build_id">本游戏版本号（构建号前 16 位）：%1$s。金手指文件名通常就是它，名字对不上的文件不会生效。</string>
     <string name="cheats_delete_file">删除这份文件</string>
@@ -396,8 +418,10 @@
     <string name="cheats_shared_warn_title">其他玩家分享的金手指</string>
     <string name="cheats_shared_warn_message">这条是其他玩家分享的，S2Arm 没验证过，可能让游戏出错或弄坏存档。仍要打开吗？</string>
     <string name="cheats_shared_warn_on">仍然打开</string>
+    <string name="cheats_memw_warn_title">这条会写游戏内存</string>
+    <string name="cheats_memw_warn_message">这条会往游戏内存写数据，可能把存档写坏，坏了修不回来。仍要打开吗？</string>
     <!-- 安卓自己的三条：iOS 的 cheats.footer.empty 说「点右上角」、cheats.status.modifiesCode 教玩家重出 iPhone 包，在安卓上都不对；文件 · 状态的格式 iOS 写在代码里 -->
-    <string name="cheats_footer_empty">还没有金手指文件，点「导入 txt」。</string>
+    <string name="cheats_footer_empty">还没有金手指文件，点「导入 .txt / .zip」。</string>
     <string name="cheats_status_modifies_code">要改游戏代码，手机上导入的用不了</string>
     <string name="cheats_file_status">%1$s · %2$s</string>
     <!-- 玩家句（做什么没成 + 原因 + 下一步）；原始异常串和错误码只进日志。library_installed 同 iOS「已安装完成，祝您玩得愉快」；dguard_title / dguard_go 同 S2A_DGUARD_TITLE / S2A_DGUARD_GO，save_atomic_notice 同 S2A_DPROMPT_SAVE_ATOMIC_TITLE + _IOS（runtime/include） -->
@@ -419,16 +443,28 @@
     <string name="dguard_copy">复制诊断</string>
     <string name="dguard_go">仍然启动</string>
     <string name="save_atomic_notice">存档提醒：当前存储不能安全保存：保存过程中强退，可能留下写了一半的存档。请等游戏存完再退出。</string>
+    <string name="pad_wait_title">连接手柄</string>
+    <string name="pad_wait_body">游戏需要 %1$d 只手柄，现在连着 %2$d 只。把断开的手柄重新连上，游戏就会继续。</string>
+    <string name="pad_wait_cancel">取消</string>
     <string name="keyboard_title">输入文字</string>
     <string name="keyboard_ok">确定</string>
     <string name="keyboard_cancel">取消</string>
     <string name="keyboard_invalid">请检查字数和允许输入的字符</string>
     <!-- 游戏局加载页（同 iOS ios/loadpage.m）；游戏库：「App 设置」「游戏设置」两节与手柄钮（同 iOS「游戏设置」「手柄」「未连接手柄」） -->
     <string name="load_starting">正在启动…</string>
+    <string name="load_restarting">正在重新启动…</string>
     <string name="settings_app_section">App 设置</string>
     <string name="settings_game_section">游戏设置</string>
     <string name="controllers_title">手柄</string>
     <string name="controllers_none">未连接手柄</string>
+    <string name="assign_menu">分配玩家…</string>
+    <string name="assign_title">分配玩家</string>
+    <string name="assign_hint">从 P1 开始，依次在每位玩家的手柄上按任意键。没登记的手柄连着也不会成为玩家。</string>
+    <string name="assign_waiting">在手柄上按任意键</string>
+    <string name="assign_restart">重新开始</string>
+    <string name="assign_automatic">恢复自动（按连接顺序）</string>
+    <string name="assign_save_failed">没能保存分配结果，请再试一次。</string>
+    <string name="assign_ok">好</string>
     <!-- 首次进入游戏库的引导（FirstRunGuide，同 iOS S2ArmGuideView 三页） -->
     <string name="guide_kicker_settings">设置</string>
     <string name="guide_kicker_cheats">金手指</string>
@@ -439,7 +475,7 @@
     <string name="guide_settings_app">**右上角齿轮**：整个 App 的设置，画质、联机、故障报修都在这里。</string>
     <string name="guide_settings_game">**选中一款游戏，点顶栏的调节图标（游戏设置）**：这款的存档、社区补丁、语言和 mod。</string>
     <string name="guide_settings_ingame">**游戏里左上角的齿轮**，随时打开游戏内菜单：按键位置、金手指等。</string>
-    <string name="guide_cheats_import">在金手指面板点**「导入 txt」**放进金手指文件，**默认是关的**。</string>
+    <string name="guide_cheats_import">在金手指面板点**「导入 .txt / .zip」**放进金手指文件，**默认是关的**。</string>
     <string name="guide_cheats_ingame">游戏里：**左上角齿轮 → 金手指**，想用哪条就打开哪条，约 1 秒生效。</string>
     <string name="guide_report_where">**右上角齿轮 → 最下面的「故障报修」**。</string>
     <string name="guide_report_code">写一句发生了什么（必填），点上传，会拿到一个 **D-** 开头的短码，贴到群里或 GitHub 帖子就行。</string>

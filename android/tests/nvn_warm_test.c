@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #include "nvn_diag.h"
+#include "nvn_vk_driver_cache.h"
 #include "../../android/native/nvn/nvn_warm.h"
 #include "../../android/native/nvn/nvn_vk_prog_warm.h"
 #include "../../android/native/nvn/nvn_vk_gfx_warm.h"
@@ -39,6 +40,22 @@
 // 本程序第二次带 NVK_WARM_OFF=1 起，断言起不来线程。
 static int g_flag = 1;
 static int g_prog_total = 6, g_pipe_total = 4;
+// 假时钟只在调度器走到空闲等待时推进。两个槽先后到期，第二槽先发布。
+static atomic_int retry_ms, retry_ok;
+static int retry_mode, retry_count[2], retry_at[2], retry_first = -1;
+int64_t retry_clock_ms(void) { return 1000 + atomic_load(&retry_ms); }
+void retry_sleep(unsigned ms) { atomic_fetch_add(&retry_ms, (int)ms); }
+static int delayed_publish(int i) {
+    assert(i == 0 || i == 1);
+    const int now = atomic_load(&retry_ms);
+    assert((!retry_count[i] || now > retry_at[i]) && "unpublished retry spun without waiting");
+    retry_at[i] = now;
+    assert(++retry_count[i] <= (retry_mode == 2 ? 260 : 12) && "no retry backoff");
+    if ((!i && retry_mode == 2) || now < (i ? 5 : 200)) return 1;
+    if (retry_first < 0) retry_first = i;
+    atomic_fetch_add(&retry_ok, 1);
+    return 0;
+}
 static int g_prog_taken, g_pipe_taken;
 static atomic_int g_order_violation;    // 管线先于程序被取走 = 1
 static atomic_int g_retry_prog = 2;     // 前 2 次调用返回 1（在途），之后成功
@@ -57,6 +74,31 @@ static atomic_int g_red_seen;
 uint32_t g_nvn_diag;
 static atomic_int g_periodic_lane_logs, g_periodic_save_logs;
 static atomic_int g_periodic_prog_calls, g_periodic_pipe_calls;
+// 桩：后端驱动管线缓存（nvn_gpu_vk_pipe_cache_status / kick）。created = 本局经缓存建出条数，committed = 已写出的代际；
+//   kick 起一次写出即把 committed 推到 created（写盘线程完成），记次数与第一次的时刻；busy = 1 时报「正在写」。
+static _Atomic uint64_t g_plc_created, g_plc_committed;
+static atomic_int g_plc_kicks, g_plc_busy;
+static _Atomic int64_t g_plc_first_kick_ms;
+int nvn_gpu_vk_pipe_cache_status(struct nvk_driver_cache_status *out, int measure) {
+    (void)measure; memset(out, 0, sizeof *out);
+    out->created = atomic_load(&g_plc_created); out->committed = atomic_load(&g_plc_committed);
+    out->persistent = 1; out->saving = atomic_load(&g_plc_busy);
+    return 1;
+}
+int nvn_gpu_vk_pipe_cache_kick(void) {
+    if (atomic_load(&g_plc_created) <= atomic_load(&g_plc_committed)) return 0;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t zero = 0; atomic_compare_exchange_strong(&g_plc_first_kick_ms, &zero, (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+    atomic_fetch_add(&g_plc_kicks, 1);
+    atomic_store(&g_plc_committed, atomic_load(&g_plc_created));
+    return 1;
+}
+static atomic_int g_burst_logs, g_burst_flag = 1;   // NVK_TEST_BURST：成批新配方提前落盘的日志行数 / 开关 nvk_warm_burst_save
+static _Atomic uint64_t g_pipe_recorded;            // 桩 nvk_pipe_warm_stats.recorded（本局新收管线配方累计）
+static _Atomic uint64_t g_prog_changed, g_prog_touch; // 桩 nvk_prog_warm_stats.changed（载荷变更）/ 额外的 recorded（只碰热度的使用）
+static _Atomic int64_t g_burst_first_ms;            // 第一行「成批新配方提前落盘」的单调钟毫秒（0 = 没有）
+static atomic_int g_draw_save_logs;                 // 「绘制路径新建后清单提前落盘」行数
+static _Atomic int64_t g_draw_save_first_ms;        // 其第一行的单调钟毫秒
 static atomic_int g_creation_feedback_reported, g_cache_lane_reported;
 static atomic_int g_alias_published[256];
 static atomic_int g_pipe_rc1_count;
@@ -77,11 +119,13 @@ static void take_token(void) {
 static _Atomic long g_fake_first_pend;
 long nvn_vk_pipe_demand_pending(void) { return atomic_load(&g_fake_first_pend); }
 
+static _Atomic uint64_t g_plc_draw;   // 桩：绘制路径新建累计（warm_tick_plc 的判据输入）
 enum nvk_pipe_feedback_mode nvn_vk_pipe_creation_stats(struct nvk_pipe_creation_stats out[NVK_PIPE_CREATION_BUCKETS]) {
     memset(out, 0, sizeof(*out) * NVK_PIPE_CREATION_BUCKETS);
     out[NVK_PIPE_GFX_WARM] = (struct nvk_pipe_creation_stats){.created = 2, .valid = 1, .no_feedback = 1,
                                                           .app_hit = 1, .driver_ns = 100, .driver_p95_le_ns = 103,
                                                           .wall_ns = 200};
+    out[NVK_PIPE_COMPUTE_DRAW].created = atomic_load(&g_plc_draw);   // NVK_TEST_BURST=plc*：绘制路径新建（桩）
     return NVK_PIPE_FEEDBACK_ON;
 }
 
@@ -92,6 +136,7 @@ void nvn_vk_lane_counts(struct nvk_lane_counts *out) {
 
 int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_warm")) return g_flag;
+    if (!strcmp(name, "nvk_warm_burst_save")) return atomic_load(&g_burst_flag);
     if (!strcmp(name, "nvk_warm_alias_first")) {
         int ov = atomic_load(&g_alias_first_flag);
         return ov >= 0 ? ov : dflt;
@@ -107,6 +152,16 @@ void nvn_plat_log(int level, const char *cls, const char *text) {
         atomic_store(&g_creation_feedback_reported, 1);
     if (text && strstr(text, "nvk warm 定期落盘"))
         atomic_fetch_add(&g_periodic_save_logs, 1);
+    if (text && strstr(text, "nvk warm 成批新配方提前落盘")) {
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+        int64_t zero = 0; atomic_compare_exchange_strong(&g_burst_first_ms, &zero, (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+        atomic_fetch_add(&g_burst_logs, 1);
+    }
+    if (text && strstr(text, "nvk warm 绘制路径新建后清单提前落盘")) {
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+        int64_t zero = 0; atomic_compare_exchange_strong(&g_draw_save_first_ms, &zero, (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+        atomic_fetch_add(&g_draw_save_logs, 1);
+    }
     if (text && strstr(text, "nvk cache_lane phase=periodic"))
         atomic_fetch_add(&g_periodic_lane_logs, 1);
     if (text && strstr(text, "nvk cache_lane phase=final complete=1") &&
@@ -159,12 +214,70 @@ void nvk_gfx_warm_persist(struct nvk_gfx_warm_plan *plan) {
     assert(plan == &g_gfx_plan && atomic_load(&g_gfx_finished) == 1);
     atomic_fetch_add(&g_gfx_persisted, 1);
 }
+// 并行预热池替身（nvk_gpl_warm_canon / _poll / _stop）：一条线程按序号建，停局在两份之间看。合同：计划要等池停了（线程收齐）才释放
+static atomic_int g_pool_live, g_pool_done, g_pool_exited, g_pool_fail;
+static pthread_t g_pool_th;
+static size_t g_pool_count;
+static void *pool_main(void *unused) {
+    (void)unused;
+    for (size_t i = 0; i < g_pool_count && !g_gfx_plan.stopping(g_gfx_plan.user); i++) {
+        nvk_gfx_warm_build(&g_gfx_plan, i);
+        atomic_fetch_add(&g_pool_done, 1);
+    }
+    atomic_store(&g_pool_exited, 1);
+    return NULL;
+}
+int nvk_gpl_warm_canon(struct nvk_gfx_warm_plan *plan, size_t count, int (*stopping)(void *), void *user) {
+    assert(plan == &g_gfx_plan && count == 2 && stopping && !user && !atomic_load(&g_pool_live));
+    if (atomic_load(&g_pool_fail)) return 0;
+    g_pool_count = count;
+    atomic_store(&g_pool_live, 1);
+    assert(!pthread_create(&g_pool_th, NULL, pool_main, NULL));
+    return 1;
+}
+int nvk_gpl_warm_canon_poll(size_t *done) {
+    if (!atomic_load(&g_pool_live)) return -1;
+    *done = (size_t)atomic_load(&g_pool_done);
+    return atomic_load(&g_pool_exited);
+}
+static atomic_int hints_closed;
+void nvk_gfx_hints_open(void) { atomic_store(&hints_closed, 0); }
+void nvk_gfx_hints_close(void) { atomic_store(&hints_closed, 1); }
+void nvk_gfx_hints_release(void) { assert(!atomic_load(&g_pool_live)); nvk_gfx_hints_close(); }
 void nvk_gfx_warm_end(struct nvk_gfx_warm_plan *plan) {
     if (!plan) return;
     assert(plan == &g_gfx_plan);
+    assert(!atomic_load(&g_pool_live));   // 池还在建就释放计划 = 释放后使用
     atomic_fetch_add(&g_gfx_ended, 1);
 }
 
+static int g_gpl_warm_test;
+static atomic_int g_gpl_warm_started, g_gpl_warm_sealed, g_gpl_warm_persisted, g_gpl_warm_stopped;
+static atomic_int g_gpl_warm_seal_order_err;
+
+int nvn_gpu_vk_gpl_warm_supported(void) { return g_gpl_warm_test ? 1 : 0; }
+int nvn_gpu_vk_gpl_pre_seen(int *out_clip_neg1) { if (out_clip_neg1) *out_clip_neg1 = 0; return 0; }
+int nvk_gpl_warm_start(int have_programs, int (*stopping)(void *), void *user) {
+    (void)stopping; (void)user;
+    if (!g_gpl_warm_test) return 0;
+    assert(have_programs && atomic_load(&g_prog_loaded) > 0);
+    atomic_fetch_add(&g_gpl_warm_started, 1);
+    return 1;
+}
+void nvk_gpl_warm_seal(void) {
+    if (g_prog_taken < g_prog_total || g_pipe_taken > 0) atomic_store(&g_gpl_warm_seal_order_err, 1);
+    atomic_fetch_add(&g_gpl_warm_sealed, 1);
+}
+void nvk_gpl_warm_persist(void) {
+    atomic_fetch_add(&g_gpl_warm_persisted, 1);
+}
+void nvk_gpl_warm_stop(void) {
+    atomic_fetch_add(&g_gpl_warm_stopped, 1);
+    if (atomic_load(&g_pool_live)) {
+        pthread_join(g_pool_th, NULL);
+        atomic_store(&g_pool_live, 0);
+    }
+}
 int nvk_prog_warm_load(void) {
     if (g_gfx_test) assert(atomic_load(&g_gfx_begun) == 0);
     atomic_fetch_add(&g_prog_loaded, 1);
@@ -200,6 +313,7 @@ int nvk_prog_warm_take_alias(struct nvk_prog_rec *out) {
 }
 static atomic_int g_prog_attempts[64];
 int nvk_prog_warm_build(const struct nvk_prog_rec *rec) {
+    if (retry_mode) return delayed_publish(rec->identity[0]);
     take_token();
     if (rec->alias) {
         atomic_store(&g_alias_published[rec->identity[0]], 1);
@@ -238,6 +352,8 @@ void nvk_prog_warm_stats(struct nvk_prog_warm_stats *o) {
     o->built = (uint64_t)atomic_load(&g_prog_built);
     o->failed = (uint64_t)atomic_load(&g_prog_failed);
     o->pending = (uint64_t)(g_prog_total - g_prog_taken);
+    o->recorded += atomic_load(&g_prog_touch);
+    o->changed = atomic_load(&g_prog_changed);
 }
 
 int nvk_pipe_warm_load(void) { return g_pipe_total; }
@@ -260,6 +376,7 @@ int nvk_pipe_warm_take(struct nvk_pipe_rec *out) {
 }
 static void warm_list_done_check(void) { assert(g_prog_taken == g_prog_total && g_pipe_taken == g_pipe_total && "recipes run after last session's list"); }
 int nvk_pipe_warm_build(const struct nvk_pipe_rec *rec) {
+    if (retry_mode) return delayed_publish(rec->prog_identity[0]);
     take_token();
     if (getenv("NVK_TEST_ALIAS_FIRST")) {
         if (!atomic_load(&g_alias_published[rec->prog_identity[0]])) {
@@ -286,6 +403,7 @@ void nvk_pipe_warm_stats(struct nvk_pipe_warm_stats *o) {
     o->loaded = (uint64_t)g_pipe_total;
     o->built = (uint64_t)atomic_load(&g_pipe_built);
     o->pending = (uint64_t)(g_pipe_total - g_pipe_taken);
+    o->recorded = atomic_load(&g_pipe_recorded);
 }
 
 // ---- 用例 ----
@@ -302,6 +420,7 @@ static void t_disable(int delay_us) {
     int64_t t0 = now_ms();
     int rc = nvk_warm_stop();
     int64_t dt = now_ms() - t0;
+    assert(atomic_load(&hints_closed));
     printf("无预热线程（快落盘）：Stop 耗时 %lld 毫秒、返回 %d\n", (long long)dt, rc);
     // 有界由 Stop 自己的 500 毫秒统一截止保证、它的结论就是返回码：0 = 截止内写完。不再另卡墙钟（进程被停顿几秒就假红）
     assert(rc == 0);        // saver 在预算内把清单写完
@@ -322,7 +441,7 @@ static void t_stop_without_thread_slow(void) {
     int64_t dt = now_ms() - t0;
     printf("无预热线程 + 慢落盘：Stop 耗时 %lld 毫秒、返回 %d\n", (long long)dt, rc);
     assert(rc == 1);        // 预算内没写完
-    assert(dt < SLOW_SAVE_US / 1000);   // 没等这次落盘（等了就是整段 3 秒，见负对照）
+    // 「没等这次落盘」按事件判（下一条 g_saved == 0：Stop 返回时 3 秒的写盘还没结束），不另卡墙钟上沿（负载高就误红）
     assert(atomic_load(&g_saved) == 0);
     assert(atomic_load(&g_red_seen) == 1);
     assert(strstr(g_stop_line, "清单落盘 未完成") != NULL);
@@ -345,7 +464,7 @@ static void t_stop_budget_slow(void) {
     int64_t dt = now_ms() - t0;
     printf("慢落盘：Stop 耗时 %lld 毫秒、返回 %d\n", (long long)dt, rc);
     assert(rc == 1);        // 预算内没完成
-    assert(dt < SLOW_SAVE_US / 1000);   // 没等这次落盘（等了就是整段 3 秒，见负对照）
+    // 「没等这次落盘」按事件判（下一条 g_saved == 0：Stop 返回时 3 秒的写盘还没结束），不另卡墙钟上沿（负载高就误红）
     assert(atomic_load(&g_saved) == 0);   // 到点时 3 秒的写盘还没结束
     assert(atomic_load(&g_red_seen) == 1);
     assert(strstr(g_stop_line, "清单落盘 未完成") != NULL);
@@ -519,10 +638,23 @@ static void t_progress_race(void) {
     printf("t_progress_race ok（两个读线程共读 %ld 次，done %ld / total %ld）\n", reads, w.done, w.total);
 }
 
+// stop：0 = 建完收尾；1 = 建第一份时停局；2 = 池没起来（配方不建、不收尾，计划照常释放）
 static void t_libpack_gfx(int stop) {
     g_gfx_test = 1;
-    g_gfx_stop = stop;
+    g_gfx_stop = stop == 1;
+    atomic_store(&g_pool_fail, stop == 2);
     nvk_warm_start();
+    if (stop == 2) {
+        s2a_warm_state w;
+        assert(wait_done(10, 3000, &w));
+        for (int i = 0; i < 3000 && !atomic_load(&hints_closed); ++i) usleep(1000);
+        assert(atomic_load(&hints_closed) && "no pool, no hint consumer");
+        assert(nvk_warm_stop() == 0);
+        assert(!atomic_load(&g_gfx_begun) && !atomic_load(&g_gfx_finished) && !atomic_load(&g_gfx_persisted));
+        assert(atomic_load(&g_gfx_ended) == 1);
+        printf("LibPack graphics background: pool unavailable -> built=0 finished=0 released=1\n");
+        return;
+    }
     if (stop) {
         int64_t deadline = now_ms() + 3000;
         while (!atomic_load(&g_gfx_begun) && now_ms() < deadline) usleep(1000);
@@ -530,6 +662,9 @@ static void t_libpack_gfx(int stop) {
     } else {
         s2a_warm_state w;
         assert(wait_done(12, 3000, &w) && w.total == 12);
+        // 进度先到 12，收尾（finished + 落盘）在预热线程看到池里各路都退了之后：等到它，再停局
+        int64_t deadline = now_ms() + 3000;
+        while (!atomic_load(&g_gfx_persisted) && now_ms() < deadline) usleep(1000);
     }
     assert(nvk_warm_stop() == 0);
     assert(atomic_load(&g_gfx_built) == (stop ? 1 : 2));
@@ -573,20 +708,106 @@ static void t_alias_first(const char *mode) {
     assert(atomic_load(&g_alias_builds) == 4);
     assert(atomic_load(&g_alias_order_violation) == 0);
     if (is_legacy) {
-        assert(tt.pipe_built == 4);
-        assert(tt.pipe_failed == 12);
+        // 旧顺序仍先发 12 条未就绪配方。退避时能发布变体，槽内 8 条随即命中，只有溢出的 4 条失败。
+        assert(tt.pipe_built == 12);
+        assert(tt.pipe_failed == 4);
         assert(atomic_load(&g_pipe_rc1_count) >= 12);
-        assert(strstr(pline, "管线 载入 16 / 记录 0 / 建 4 / 失败 12") != NULL);
+        assert(strstr(pline, "管线 载入 16 / 记录 0 / 建 12 / 失败 4") != NULL);
         assert(strstr(pline, "重试溢出丢弃 程序 0 / 管线 4") != NULL);
     } else {
         assert(tt.pipe_built == 16);
         assert(tt.pipe_failed == 0);
         assert(atomic_load(&g_pipe_rc1_count) == 0);
-        assert(dt < 3000);
+        // 没有 5 秒空等由计数判（rc1 = 0、建 16 / 失败 0），不另卡墙钟上沿
         assert(strstr(pline, "管线 载入 16 / 记录 0 / 建 16 / 失败 0") != NULL);
         assert(strstr(pline, "重试溢出丢弃 程序 0 / 管线 0") != NULL);
     }
     printf("t_alias_first(%s) ok\n", mode);
+}
+
+// 成批新配方提前落盘（nvn_warm_burst.h，合同：安静 2 秒、离上次落盘 ≥ 5 秒、至少 16 条）：开局后马上收 40 条新配方，
+//   开局 5 秒（离开局时那次「上次落盘」满 5 秒，40 条早已安静 2 秒）就该落一次，不等开局 10 秒的第一次定期落盘。
+//   期望手算：首行出现在开局后 [5000, 9000) 毫秒（上界留出 1 秒调度余量、仍在 10 秒定期之前），且只 1 行（之后没新配方）。
+//   on = 缺省开（一批管线新配方）；prog = 一批程序清单载荷变更（管线 0 条：安卓上新内容几乎全在程序清单）；
+//   hot = 程序只被反复使用（recorded 涨 4000、载荷不变）→ 10 秒前 0 行；off = nvk_warm_burst_save=0：10 秒前 0 行。
+//   负对照 -DNVN_WARM_NEG_NO_BURST 跑 on 必红。
+static void t_burst(const char *mode) {
+    const int on = strcmp(mode, "off") != 0, expect = !strcmp(mode, "on") || !strcmp(mode, "prog");
+    g_flag = 1;
+    atomic_store(&g_burst_flag, on);
+    atomic_store(&g_pipe_recorded, 0); atomic_store(&g_prog_changed, 0); atomic_store(&g_prog_touch, 0);
+    atomic_store(&g_burst_logs, 0); atomic_store(&g_burst_first_ms, 0);
+    const int64_t t0 = now_ms();
+    nvk_warm_start();
+    if (!strcmp(mode, "prog")) atomic_store(&g_prog_changed, 40);        // 进新区域：一批 40 份新程序
+    else if (!strcmp(mode, "hot")) atomic_store(&g_prog_touch, 4000);    // 只是老程序被反复用：热度变、载荷不变
+    else atomic_store(&g_pipe_recorded, 40);                             // 进新区域：一批 40 条首遇管线
+    while (now_ms() - t0 < 9500) usleep(10000);
+    const int64_t first = atomic_load(&g_burst_first_ms), dt = first ? first - t0 : -1;
+    printf("成批新配方（%s）：提前落盘 %d 行，首行在开局后 %lld 毫秒\n", mode, atomic_load(&g_burst_logs), (long long)dt);
+    if (expect) {
+        assert(atomic_load(&g_burst_logs) == 1 && "burst save: one early save before the 10 s periodic");
+        assert(dt >= 5000);   // 上沿不卡（负载高就误红）：走的是成批这条路由日志行区分（定期落盘是另一种行），9.5 秒内恰 1 行
+    } else {
+        assert(atomic_load(&g_burst_logs) == 0);
+    }
+    assert(nvk_warm_stop() == 0);
+}
+
+// 驱动管线缓存成批提前写出（warm_tick_plc）：开局即在绘制路径建 40 条（一批首遇计算管线），之后再没新的绘制路径新建。
+//   期望手算：协调线程下一轮就叫（不等安静；距上次叫的 5 秒门对第一次不起作用），首次在开局后 [0, 1000) 毫秒，9.5 秒内只 1 次；
+//   不等 10 秒的预热清单定期落盘。
+//   plctrickle = 绘制路径每 300 毫秒新建 1 条、一直不停（真机首遇一批拖十几秒）：第 4 条在约 1200 毫秒 → 叫；5 秒门 → 约 6200 毫秒再叫；
+//     下一次要 ≥ 11200 毫秒，9.5 秒内恰 2 次。负对照 -DWARM_PLC_QUIET_MS=2000（第二版「等安静」）跑 plctrickle 必红（一次都不叫）。
+//   plc = 缺省开；plcmix = 同时预热线程每 50 毫秒建 1 条（created 一直在涨，真机冷局就是这样）：照样 1 次、同一窗口——
+//     第一版数总数，这一档永远等不到安静（vivo pb_C2 一次没叫）；plcwarm = 只有预热建、绘制路径 0 条：0 次；
+//   plcoff = nvk_warm_burst_save=0：0 次；plcbusy = 后端一直在写：0 次（不叫第二份）。
+//   负对照 -DNVN_WARM_NEG_NO_BURST 跑 plc 必红（只剩后端「建管线那一刻」的判，桩里不建 = 永远不写）。
+static atomic_int g_plc_feed_stop;
+static void *plc_feed(void *arg) {   // 预热线程持续建管线的替身：经缓存建出条数每 50 毫秒 +1
+    (void)arg;
+    while (!atomic_load(&g_plc_feed_stop)) { atomic_fetch_add(&g_plc_created, 1); usleep(50000); }
+    return NULL;
+}
+static void t_plc(const char *mode) {
+    g_flag = 1;
+    atomic_store(&g_burst_flag, strcmp(mode, "plcoff") != 0);
+    atomic_store(&g_plc_created, 0); atomic_store(&g_plc_committed, 0); atomic_store(&g_plc_kicks, 0);
+    atomic_store(&g_plc_first_kick_ms, 0); atomic_store(&g_plc_busy, !strcmp(mode, "plcbusy"));
+    atomic_store(&g_plc_draw, 0); atomic_store(&g_plc_feed_stop, 0);
+    atomic_store(&g_draw_save_logs, 0); atomic_store(&g_draw_save_first_ms, 0);
+    const int feed = !strcmp(mode, "plcmix") || !strcmp(mode, "plcwarm"), trickle = !strcmp(mode, "plctrickle");
+    pthread_t feeder;
+    const int64_t t0 = now_ms();
+    nvk_warm_start();
+    if (feed) assert(pthread_create(&feeder, NULL, plc_feed, NULL) == 0);
+    if (strcmp(mode, "plcwarm") && !trickle) { atomic_fetch_add(&g_plc_created, 40); atomic_store(&g_plc_draw, 40); }
+    for (int64_t next = t0 + 300; now_ms() - t0 < 9500; usleep(10000))
+        if (trickle && now_ms() >= next) { next += 300; atomic_fetch_add(&g_plc_created, 1); atomic_fetch_add(&g_plc_draw, 1); }
+    if (feed) { atomic_store(&g_plc_feed_stop, 1); pthread_join(feeder, NULL); }
+    const int64_t first = atomic_load(&g_plc_first_kick_ms), dt = first ? first - t0 : -1;
+    const int64_t sfirst = atomic_load(&g_draw_save_first_ms), sdt = sfirst ? sfirst - t0 : -1;
+    printf("驱动缓存成批写出（%s）：叫写出 %d 次，首次在开局后 %lld 毫秒；清单绘制路径新建后落盘 %d 次，首次 %lld 毫秒\n", mode,
+           atomic_load(&g_plc_kicks), (long long)dt, atomic_load(&g_draw_save_logs), (long long)sdt);
+    if (!strcmp(mode, "plc") || !strcmp(mode, "plcmix")) {
+        assert(atomic_load(&g_plc_kicks) == 1 && "plc burst: one early driver cache write");
+        assert(dt >= 0);   // 不等安静由 plcmix（一直在建、永不安静）照样叫 1 次判，不另卡 1 秒上沿
+    } else if (trickle) {
+        assert(atomic_load(&g_plc_kicks) == 2 && "plc trickle: a write every 5 s while first-use builds keep coming");
+        assert(dt >= 1000);   // 不等安静由「9.5 秒内恰 2 次」判（等安静的写法一次都不叫，见负对照），不另卡 2.5 秒上沿
+    } else {
+        assert(atomic_load(&g_plc_kicks) == 0);
+    }
+    // 清单那条同判据（≥ 4 条、不等安静），但 5 秒门从「上次落盘」算、开局时刻就算一次（last_save 初值 = 开局）：
+    //   一批在开局即来 → 约 5000 毫秒落 1 次，期望 [5000, 6000)；下一次要 ≥ 10 秒，9.5 秒内只 1 次。零星新建同样 1 次、同一窗口
+    //   （清单 30 秒定期在单测里是 10 秒，到不了）。busy 只挡驱动缓存、不挡清单：plcbusy 照样 1 次。
+    if (!strcmp(mode, "plc") || !strcmp(mode, "plcmix") || !strcmp(mode, "plcbusy") || trickle) {
+        assert(atomic_load(&g_draw_save_logs) == 1 && "draw batch: one early manifest save");
+        assert(sdt >= 5000);   // 5 秒门是下沿；上沿不卡：走的是绘制路径这条由日志行区分，9.5 秒内恰 1 行
+    } else {
+        assert(atomic_load(&g_draw_save_logs) == 0);
+    }
+    assert(nvk_warm_stop() == 0);
 }
 
 int main(void) {
@@ -596,10 +817,38 @@ int main(void) {
     const char *slow = getenv("NVK_WARM_SLOW_SAVE_US");
     const int delay_us = slow && slow[0] ? atoi(slow) : 0;
     g_flag = off && off[0] == '1' ? 0 : 1;
+    if (getenv("NVK_TEST_STOP_ONLY")) {
+        assert(nvk_warm_stop() == 0 && atomic_load(&g_saved));
+        assert(atomic_load(&hints_closed) && "stop without start");
+        return 0;
+    }
+    if (getenv("NVK_TEST_RETRY_CLOCK")) {
+        const char *kind = getenv("NVK_TEST_RETRY_CLOCK");
+        retry_mode = strstr(kind, "-timeout") ? 2 : 1;
+        g_prog_total = !strncmp(kind, "prog", 4) ? 2 : 0;
+        g_pipe_total = 2 - g_prog_total;
+        nvk_warm_start();
+        s2a_warm_state w = {0};
+        for (int i = 0; i < 5000; i++) {
+            s2a_warm_progress(&w);
+            if (w.phase == WARM_DONE) break;
+            usleep(1000);
+        }
+        assert(nvk_warm_stop() == 0 && atomic_load(&g_saved));
+        assert(w.phase == WARM_DONE && w.done == 2);
+        assert(atomic_load(&retry_ok) == 3 - retry_mode && retry_first == 1 && retry_at[1] == 5 &&
+               "ready retry blocked by slot zero");
+        if (retry_mode == 2) assert(retry_at[0] == (g_prog_total ? 20000 : 5000));
+        printf("delayed publish first=%d attempts=%d/%d\n", retry_first, retry_count[0], retry_count[1]);
+        return 0;
+    }
     const char *af = getenv("NVK_TEST_ALIAS_FIRST");
     if (af) { t_alias_first(af); return 0; }
     const char *gfx = getenv("NVK_TEST_LIBPACK_GFX");
-    if (gfx) { t_libpack_gfx(!strcmp(gfx, "stop")); return 0; }
+    if (gfx) { t_libpack_gfx(!strcmp(gfx, "stop") ? 1 : !strcmp(gfx, "nopool") ? 2 : 0); return 0; }
+    const char *burst = getenv("NVK_TEST_BURST");
+    if (burst && !strncmp(burst, "plc", 3)) { t_plc(burst); printf("nvk warm scheduler test: ok（驱动缓存 %s）\n", burst); return 0; }
+    if (burst) { t_burst(burst); printf("nvk warm scheduler test: ok（成批落盘 %s）\n", burst); return 0; }
     if (getenv("NVK_TEST_PROGRESS")) { t_progress(); printf("nvk warm scheduler test: ok（进度）\n"); return 0; }
     if (getenv("NVK_TEST_PROGRESS_RACE")) { t_progress_race(); printf("nvk warm scheduler test: ok（进度并发）\n"); return 0; }
     if (!g_flag) {
@@ -611,6 +860,23 @@ int main(void) {
     if (delay_us > 0) {
         t_stop_budget_slow();
         printf("nvk warm scheduler test: ok（慢落盘 3 秒）\n");
+        return 0;
+    }
+    if (getenv("NVK_TEST_GPL_WARM")) {
+        g_gpl_warm_test = 1;
+        g_prog_total = 4; g_pipe_total = 4; g_alias_total = 0;
+        g_prog_frozen = g_prog_total; g_pipe_frozen = g_pipe_total;
+        atomic_store(&g_retry_prog, 0);
+        nvk_warm_start();
+        s2a_warm_state w;
+        for (int i = 0; i < 5000; i++) { s2a_warm_progress(&w); if (w.phase == WARM_DONE) break; usleep(1000); }
+        assert(w.phase == WARM_DONE && w.done == 8);
+        assert(atomic_load(&g_gpl_warm_started) == 1);
+        assert(atomic_load(&g_gpl_warm_sealed) == 1);
+        assert(atomic_load(&g_gpl_warm_seal_order_err) == 0);
+        assert(nvk_warm_stop() == 0);
+        assert(atomic_load(&g_gpl_warm_stopped) == 1);
+        printf("nvk warm scheduler test: ok（GPL warm 并行非阻塞 + seal 时序 + stop 回收）\n");
         return 0;
     }
     t_order_and_counts();

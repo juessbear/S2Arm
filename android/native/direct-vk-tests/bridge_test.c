@@ -212,6 +212,19 @@ int main(int argc, char **argv) {
         "vkUpdateDescriptorSetWithTemplateKHR"};
     for (unsigned j = 0; j < sizeof required_aliases / sizeof *required_aliases; j++)
         CHECK(gdpa(DEVICE, required_aliases[j]));
+    // 12-21：按名取 Vulkan 入口的一款大型沙盒游戏建设备前后要的入口（实机 host.log「driver=yes bridge=no」逐个读出）。
+    //   缺 vkGetPhysicalDeviceFeatures 它停在建设备前（黑屏），缺后面这些建完设备也不出画面
+    CHECK(gipa(i, "vkGetPhysicalDeviceFeatures"));
+    const char *by_name_game[] = {"vkResetCommandBuffer", "vkCreatePipelineCache", "vkDestroyPipelineCache",
+        "vkGetPipelineCacheData", "vkMergePipelineCaches", "vkCreateComputePipelines", "vkResetDescriptorPool",
+        "vkFreeDescriptorSets", "vkUpdateDescriptorSets", "vkDeviceWaitIdle", "vkCmdDraw", "vkCmdDrawIndirect",
+        "vkCmdDrawIndexedIndirect", "vkCmdDispatch", "vkCmdDispatchIndirect", "vkCmdSetStencilReference",
+        "vkCmdSetBlendConstants", "vkCmdUpdateBuffer", "vkCmdClearColorImage", "vkCmdClearDepthStencilImage",
+        "vkCmdClearAttachments", "vkCmdResolveImage", "vkCmdBlitImage", "vkGetImageSubresourceLayout", "vkCmdCopyImage",
+        "vkCreateQueryPool", "vkCmdResetQueryPool", "vkCmdWriteTimestamp", "vkCmdCopyQueryPoolResults",
+        "vkDestroyQueryPool", "vkGetCalibratedTimestampsEXT"};
+    for (unsigned j = 0; j < sizeof by_name_game / sizeof *by_name_game; j++)
+        if (!gdpa(DEVICE, by_name_game[j])) { fprintf(stderr, "FAIL 直连桥查不到 %s\n", by_name_game[j]); CHECK(0); }
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &allocator};
     VkDevice d = VK_NULL_HANDLE;
     CHECK(GET(vkCreateDevice)((VkPhysicalDevice)(uintptr_t)0x500, &di, NULL, &d) == VK_ERROR_FEATURE_NOT_PRESENT);
@@ -264,7 +277,8 @@ int main(int argc, char **argv) {
     CHECK(GET(vkCreateViSurfaceNN)(i, &vi, NULL, &s) == VK_ERROR_SURFACE_LOST_KHR);
     CHECK(s2a_wsi_revoke(lease, 0) == 0); offer();
     create_error = VK_SUCCESS;
-    CHECK(GET(vkCreateViSurfaceNN)(i, &vi, NULL, &s) == VK_SUCCESS && s == SURFACE);
+    // 客体拿到桥接层的稳定句柄，不是驱动的 surface（切后台时宿主 surface 换代，客体句柄不变）
+    CHECK(GET(vkCreateViSurfaceNN)(i, &vi, NULL, &s) == VK_SUCCESS && s && s != SURFACE);
     VkSurfaceKHR extra = VK_NULL_HANDLE;
     CHECK(GET(vkCreateViSurfaceNN)(i, &vi, NULL, &extra) == VK_ERROR_TOO_MANY_OBJECTS && !extra);
     CHECK(s2a_wsi_revoke(lease, 0) == ETIMEDOUT);

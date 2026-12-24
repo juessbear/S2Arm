@@ -191,6 +191,10 @@ internal static unsafe class Program
     private static ulong TexBindless2D(int dest, int coord, int handle) =>
         0xDE80000000000000UL | (7UL << 16) | (2UL << 28) | (0xFUL << 31) |
         ((ulong)handle << 20) | ((ulong)coord << 8) | (uint)dest;
+    // TLD.B：绑定句柄的纹素缓冲读（Dim 0 = 1D，bindless + IntCoords 按纹理缓冲解释；InstTldB 顶层操作码 0xDD）
+    private static ulong TldB1D(int dest, int coord, int handle) =>
+        0xDD00000000000000UL | (7UL << 16) | (0xFUL << 31) |
+        ((ulong)handle << 20) | ((ulong)coord << 8) | (uint)dest;
     private static ulong Ast4Pos(int reg) =>
         0xEFF0000000000000UL | (0xFFUL << 39) | (3UL << 47) | (0x70UL << 20) | (7UL << 16) | (0xFFUL << 8) | (uint)reg;
     private static byte[] Guest(bool fragment, ulong[] ops, int[] reads = null)
@@ -248,6 +252,20 @@ internal static unsafe class Program
         BinaryPrimitives.WriteUInt32LittleEndian(code.AsSpan(12), 7u << 24);
         BinaryPrimitives.WriteUInt32LittleEndian(code.AsSpan(16), 3);
         return code;
+    }
+
+    // 模块里有没有这条 OpExecutionMode（操作码 16，第 3 字是模式号；EarlyFragmentTests = 9）
+    private static bool SpvHasExecutionMode(JsonElement stage, uint mode)
+    {
+        uint[] words = MemoryMarshal.Cast<byte, uint>(stage.GetProperty("spirv").GetBytesFromBase64()).ToArray();
+        for (int i = 5; i < words.Length;)
+        {
+            int count = (int)(words[i] >> 16);
+            if (count == 0 || i + count > words.Length) throw new InvalidDataException("invalid SPIR-V instruction");
+            if ((words[i] & 0xffff) == 16 && count >= 3 && words[i + 2] == mode) return true;
+            i += count;
+        }
+        return false;
     }
 
     // 从实际模块的 Location/OpVariable/类型声明读跨阶段接口；GS 输入按 SPIR-V 规则多一层顶点数组。
@@ -567,6 +585,47 @@ internal static unsafe class Program
             BinaryPrimitives.WriteUInt64LittleEndian(code.AsSpan((i / 3 * 4 + i % 3 + 1) * 8), ops[i]);
         return code;
     }
+    // SULD / SUST（按分量，Rgba）：InstTable 0xEB0/0xEB2 顶层模式；Dest 0..7、SrcA 8..15、谓词 16..18、Rgba 20..23、
+    //   目的谓词 30..32、Dim 33..35（3 = 2D）、句柄 36..48。源：坐标 R0/R1、数据 R4..R7，二维图像句柄 72（槽 0）。
+    private static ulong SuldRgba(int dest, int srcA, int tid, int dim = 3) =>
+        0xEB08000000000000UL | ((ulong)tid << 36) | ((ulong)dim << 33) | (7UL << 30) | (0xFUL << 20) | (7UL << 16) | ((ulong)srcA << 8) | (uint)dest;
+    private static ulong SustRgba(int src, int srcA, int tid, int dim = 3) =>
+        0xEB28000000000000UL | ((ulong)tid << 36) | ((ulong)dim << 33) | (0xFUL << 20) | (7UL << 16) | ((ulong)srcA << 8) | (uint)src;
+    private static byte[] ComputeImageLoadStoreGuest() => ComputeOps(
+        Fadd32i(0, 0f), Fadd32i(1, 0f), SuldRgba(4, 0, 72), Fadd32i(0, 0f), Fadd32i(1, 0f), SustRgba(4, 0, 72));
+    // OpVectorShuffle 结果分量恰为 [2,1,0,3] 的条数（R/B 互换）。
+    // 计算着色器 SPIR-V 的子组事实：原生子组运算（OpGroupNonUniform* 333–366）+ 车道号 / 车道掩码输入（BuiltIn 41、4416–4420）的条数，OpControlBarrier 用到的执行范围（2 工作组、3 子组）
+    private static (int native, SortedSet<uint> scopes) WarpFacts(byte[] result)
+    {
+        using JsonDocument doc = ParseResult(result);
+        uint[] w = MemoryMarshal.Cast<byte, uint>(doc.RootElement.GetProperty("content").GetProperty("stages")[0].GetProperty("spirv").GetBytesFromBase64()).ToArray();
+        var consts = new Dictionary<uint, uint>();
+        int native = 0;
+        var scopeIds = new List<uint>();
+        for (int i = 5; i < w.Length && (w[i] >> 16) != 0; i += (int)(w[i] >> 16))
+        {
+            uint op = w[i] & 0xffff, wc = w[i] >> 16;
+            if (op == 43 && wc == 4) consts[w[i + 2]] = w[i + 3];
+            if (op >= 333 && op <= 366) native++;
+            if (op == 71 && wc >= 4 && w[i + 2] == 11 && (w[i + 3] == 41 || (w[i + 3] >= 4416 && w[i + 3] <= 4420))) native++;
+            if (op == 224) scopeIds.Add(w[i + 1]);
+        }
+        return (native, new SortedSet<uint>(scopeIds.Select(id => consts.TryGetValue(id, out uint v) ? v : uint.MaxValue)));
+    }
+
+    private static int CountRbSwapShuffles(byte[] spv)
+    {
+        uint[] w = MemoryMarshal.Cast<byte, uint>(spv.AsSpan()).ToArray();
+        int n = 0;
+        for (int i = 5; i < w.Length;)
+        {
+            int count = (int)(w[i] >> 16), op = (int)(w[i] & 0xffff);
+            if (count == 0 || i + count > w.Length) throw new InvalidDataException("invalid SPIR-V instruction");
+            if (op == 79 && count >= 9 && w[i + 5] == 2 && w[i + 6] == 1 && w[i + 7] == 0 && w[i + 8] == 3) n++;
+            i += count;
+        }
+        return n;
+    }
 
     private static byte[] ComputeTextureGuest()
     {
@@ -602,7 +661,7 @@ internal static unsafe class Program
     private static readonly string[] FragmentTypes = { "Float", "Uint", "Sint" };
 
     private static byte[] ProfileJson(string profileHash = null, uint maxTextures = 64,
-        string closure = null, bool transformFeedback = false, bool? vertexStores = null, int computeInvocations = 0)
+        string closure = null, bool transformFeedback = false, bool? vertexStores = null, int computeInvocations = 0, int subgroupSize = 32)
     {
         SupportLayout support = SupportLayout.Compile();
         using var stream = new MemoryStream();
@@ -665,7 +724,7 @@ internal static unsafe class Program
             w.WriteNumber("maximumImagesPerStage", 16);
             w.WriteNumber("maximumComputeSharedMemorySize", 32768);
             w.WriteNumber("maximumSupportedAnisotropy", 16);
-            w.WriteNumber("shaderSubgroupSize", 32);
+            w.WriteNumber("shaderSubgroupSize", subgroupSize);
             w.WriteNumber("storageBufferOffsetAlignment", 16);
             w.WriteNumber("textureBufferOffsetAlignment", 16);
             w.WriteNumber("gatherBiasPrecision", 0);
@@ -720,7 +779,8 @@ internal static unsafe class Program
     }
 
     private static byte[] CapsJson(bool geometry = false, bool interlock = false, uint sampledImages = 64,
-        string schema = null, string duplicateField = null, bool gsOccQuery = false, ulong deviceLocalBytes = 12884901888UL)
+        string schema = null, string duplicateField = null, bool gsOccQuery = false, ulong deviceLocalBytes = 12884901888UL,
+        uint storageBuffers = 4)
     {
         using var stream = new MemoryStream();
         using (var w = new Utf8JsonWriter(stream))
@@ -739,7 +799,7 @@ internal static unsafe class Program
             w.WriteNumber("maxPerStageDescriptorSamplers", 16);
             w.WriteNumber("maxPerStageDescriptorSampledImages", sampledImages);
             w.WriteNumber("maxPerStageDescriptorUniformBuffers", 12);
-            w.WriteNumber("maxPerStageDescriptorStorageBuffers", 4);
+            w.WriteNumber("maxPerStageDescriptorStorageBuffers", storageBuffers);
             w.WriteNumber("maxPerStageDescriptorStorageImages", 4);
             w.WriteNumber("maxUniformBufferRange", 65536);
             w.WriteNumber("maxStorageBufferRange", 134217728);
@@ -804,7 +864,8 @@ internal static unsafe class Program
         string textureFacts = null, bool transformFeedback = false, uint localSize = 1,
         byte[] overrideCode = null, int controlX = -1, uint fsCbUse = 0, string closure = null,
         string textureBufferLengths = null, uint csCbUse = 0, uint sharedBytes = 0, string[] attributeTypes = null,
-        bool linked = false, byte[] vsControl = null, uint vsCbUse = 0)
+        bool linked = false, byte[] vsControl = null, string stageTextureBufferLengths = null,
+        uint vsCbUse = 0)
     {
         using var stream = new MemoryStream();
         using (var w = new Utf8JsonWriter(stream))
@@ -887,6 +948,11 @@ internal static unsafe class Program
             {
                 w.WritePropertyName("textureBufferLengths");
                 w.WriteRawValue(textureBufferLengths);
+            }
+            if (stageTextureBufferLengths != null)
+            {
+                w.WritePropertyName("stageTextureBufferLengths");
+                w.WriteRawValue(stageTextureBufferLengths);
             }
             w.WriteNumber("samplerArrayLength", 8);
             w.WriteNumber("textureArrayLength", 64);
@@ -1103,6 +1169,29 @@ internal static unsafe class Program
                   "real compile: FMNMX emits GLSL NMin / NMax, no FMin / FMax (GLSL ops " + string.Join(",", ops) + ")");
         }
 
+        // #2750：Maxwell 64 位归约 RED.E.ADD.U64 不再拒编。LDC.64 R0:R1 = c0[0x510]（片元存储缓冲 0 地址）、
+        //   RED.E.ADD.U64 [R0:R1], R2:R3，两字落到存储缓冲的两个 32 位 OpAtomicIAdd。
+        {
+            ulong ldc64 = 0xEF9500000007FF00UL | (0x510UL << 20);
+            ulong red64 = 0xEBF8000000000000UL | (7UL << 16) | (2UL << 20) | 2UL | (1UL << 48);
+            byte[] fsRed64 = Guest(true, new[] { ldc64, red64, Fadd32i(0, 1f), Fadd32i(1, 0f), Fadd32i(2, 0f), Fadd32i(3, 1f) });
+            try
+            {
+                using JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(RequestJson(profile, "graphics", 1, 1, "red-u64",
+                    Guest(false, new[] { Ald4(0), Ast4Pos(0) }), fsRed64, fsCbUse: 1)));
+                byte[] spv = doc.RootElement.GetProperty("content").GetProperty("stages")[1].GetProperty("spirv").GetBytesFromBase64();
+                uint[] words = MemoryMarshal.Cast<byte, uint>(spv).ToArray();
+                int addAtomics = 0;
+                for (int i = 5; i < words.Length && (words[i] >> 16) != 0; i += (int)(words[i] >> 16))
+                    if ((words[i] & 0xffff) == 234) addAtomics++;   // OpAtomicIAdd
+                Check(addAtomics == 2, "real compile: Maxwell RED.E.ADD.U64 emits two OpAtomicIAdd, got " + addAtomics);
+            }
+            catch (Exception e)
+            {
+                Check(false, "real compile: Maxwell RED.E.ADD.U64 rejected: " + e.Message);
+            }
+        }
+
         // Switch 2（NVN2）程序：控制段是 NVN2 的（魔数 0x98761234、版本 0xc9、0xd8 字节）时现编器开 Ampere 前端，答三个 Ampere 查询、计算阶段按 NVN2 控制段核线程组。
         //   机器码按公开编码手写（同 tests/ampere_isa/cases.py：NAK sm70_encode.rs 字段，128 位指令），期望值不跑被测实现就能写出：
         //   片元四条 MOV 立即数写出的位型必须作为常量出现在片元 SPIR-V 里；计算阶段读 c[0] 驱动常量时 c0 布局按控制段字节逐项手算。
@@ -1236,6 +1325,111 @@ internal static unsafe class Program
                     if (op == 61 && rowTypes.Contains(words[i + 1])) loads++;
                 }
                 Check(loads == 8, $"NVN2 runtime HMMA: expected eight packed row loads, got {loads}");
+            }
+
+            // Ampere 的 REDUX / MATCH 在宽于 32 的宿主子组上（Adreno 是 64）：一个子组装两个 warp，第 w 个 warp 在 32w .. 32w + 31 道。
+            //   每道读「本 warp 的第 k 道」（读源 = (道号 & 0x60) | k）、活跃掩码取本 warp 那个字，同 SHFL / VOTE 的宽度处理。
+            //   修前读物理道 0..31、ballot 只取第 0 字：64 宽机器上每个子组后半个 warp 规约的是前半个 warp 的值（一款大型 3D 游戏测光整片发白）。
+            //   期望不跑被测实现就能写出：两条指令各对 32 道逐道交换，共 64 次 → 宿主 32 宽：64 个常量读源、只取 ballot 第 0 字（行为不变）；
+            //   宿主 64 / 128 宽：常量读源 0、64 个读源都是 (道号 & ~31) | k，ballot 取到第 0..1 / 0..3 字；宿主 16 宽：具名编译失败。负对照：修前 64 宽 64 个常量读源、只取第 0 字。
+            {
+                var warpCode = new List<UInt128> { MovC(0, 0, 4), MovC(3, 0, 5) };
+                warpCode.Add(Ins(0x3a1, (16, 1), (24, 3), (79, 1)));                         // MATCH.ANY R1, R3
+                warpCode.Add(Ins(0x3c4, (16, 4), (24, 0), (78, 3)));                         // REDUX.SUM UR4, R0
+                warpCode.Add(Ins(0x002 | 6u << 9, (16, 2), (24, 255), (32, 4), (72, 0xf)));  // MOV R2, UR4
+                warpCode.Add(Ins(0xb82, (16, 12), (24, 255), (38, 0x10), (73, 5)));          // R12:R13 = c[0][0x10]（存储槽 0 地址）
+                warpCode.Add(Ins(0x386, (24, 12), (32, 1), (73, 4), (76, 1)));               // STG [R12], R1
+                warpCode.Add(Ins(0x386, (24, 12), (32, 2), (40, 4), (73, 4), (76, 1)));      // STG [R12 + 4], R2
+                warpCode.Add(exit);
+                var warpStage = Nvn2(null, A(warpCode.ToArray()), 5, csFacts);
+                byte[] WarpReq(int hostLanes) => Patch(RequestJson(ProfileJson(subgroupSize: hostLanes), "compute", 2, 1, "nvn2-warp-" + hostLanes, cs: cs, localSize: 64, sharedBytes: 0x100),
+                    (0, warpStage.code, warpStage.ctl, warpStage.c1));
+                // 交换读源为常量的个数 / 交换总数 / 读源经过 & ~31（0xffffffe0）的个数 / 从 ballot 结果取到的字号
+                (int constIdx, int total, int based, SortedSet<uint> wordsTaken) Shuffles(int hostLanes)
+                {
+                    using JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(WarpReq(hostLanes)));
+                    uint[] words = MemoryMarshal.Cast<byte, uint>(doc.RootElement.GetProperty("content")
+                        .GetProperty("stages")[0].GetProperty("spirv").GetBytesFromBase64()).ToArray();
+                    HashSet<uint> consts = [], ballots = [], baseIds = [], maskConst = [];
+                    SortedSet<uint> taken = [];
+                    var orOf = new Dictionary<uint, (uint a, uint b)>();
+                    var alias = new Dictionary<uint, uint>();   // OpBitcast / OpCopyObject / 读局部变量的结果 → 源（翻译器经局部变量周转、int / uint 之间转一次）
+                    var stored = new Dictionary<uint, uint>();  // 局部变量 → 最近一次存进去的值（这段是直线代码）
+                    uint Root(uint id) { while (alias.TryGetValue(id, out uint s)) id = s; return id; }
+                    int ci = 0, n = 0, nb = 0;
+                    for (int i = 5; i < words.Length; i += (int)(words[i] >> 16))
+                    {
+                        uint op = words[i] & 0xffff, wc = words[i] >> 16;
+                        if (op == 43) { consts.Add(words[i + 2]); if (words[i + 3] == 0xffffffe0u) maskConst.Add(words[i + 2]); }   // OpConstant
+                        if (op == 339) ballots.Add(words[i + 2]);                                                                   // OpGroupNonUniformBallot
+                        if (op == 81 && wc == 5 && ballots.Contains(words[i + 3])) taken.Add(words[i + 4]);                        // OpCompositeExtract <ballot> w
+                        if ((op == 124 || op == 83) && wc == 4) alias[words[i + 2]] = words[i + 3];                                 // OpBitcast / OpCopyObject
+                        if (op == 62) stored[words[i + 1]] = words[i + 2];                                                          // OpStore
+                        if (op == 61 && wc == 4 && stored.TryGetValue(words[i + 3], out uint sv)) alias[words[i + 2]] = sv;         // OpLoad
+                        if (op == 199 && (maskConst.Contains(Root(words[i + 3])) || maskConst.Contains(Root(words[i + 4])))) baseIds.Add(words[i + 2]);   // OpBitwiseAnd x, ~31
+                        if (op == 197) orOf[words[i + 2]] = (Root(words[i + 3]), Root(words[i + 4]));                               // OpBitwiseOr
+                        if (op == 345 && wc == 6)                                                                                   // OpGroupNonUniformShuffle
+                        {
+                            n++; uint src = Root(words[i + 5]);
+                            if (consts.Contains(src)) ci++;
+                            if (baseIds.Contains(src) || orOf.TryGetValue(src, out var o) && (baseIds.Contains(o.a) || baseIds.Contains(o.b))) nb++;   // k = 0 时 | 0 被折掉
+                        }
+                    }
+                    return (ci, n, nb, taken);
+                }
+                foreach (int lanes in new[] { 32, 64, 128 })
+                {
+                    var r = Shuffles(lanes);
+                    int warps = lanes / 32;
+                    bool ok = warps == 1
+                        ? r.constIdx == 64 && r.total == 64 && r.based == 0 && r.wordsTaken.SetEquals(new uint[] { 0 })
+                        : r.constIdx == 0 && r.total == 64 && r.based == 64 && r.wordsTaken.SetEquals(Enumerable.Range(0, warps).Select(w => (uint)w));
+                    Check(ok, $"REDUX / MATCH on a {lanes}-lane host: " + (warps == 1 ? "64 shuffles from constant lanes, ballot word 0 only (as before)" : $"every shuffle reads lane (host lane & ~31) | k, active mask from words 0..{warps - 1}")
+                        + $" (constant sources {r.constIdx}, total {r.total}, warp-based {r.based}, ballot words {string.Join(",", r.wordsTaken)})");
+                }
+                // #2918：宿主 16 宽（天玑 Mali）。计算着色器按 32 道形态出码、由 S2ANarrowWarp 按工作组序号 + 共享内存 + 工作组屏障模拟（它的逐线程语义对照在
+                //   tests/narrow_warp）：编译成功，SPIR-V 里不剩原生子组运算（OpGroupNonUniform* 333–366）和车道号 / 车道掩码输入（BuiltIn 41、4416–4420），有工作组屏障。
+                //   修前：具名失败「host subgroup of 16 lanes」（D-2WD4 / D-J9GX 张量核层就是这样没了）。图形阶段没有共享内存：仍具名失败，不出半个 warp 的错值
+                string narrow = Fail(WarpReq(16));
+                Check(narrow == null, "REDUX / MATCH in a compute shader on a 16-lane host compiles through the 32-lane emulation" + (narrow == null ? "" : ": " + narrow));
+                if (narrow == null)
+                {
+                    var f = WarpFacts(DirectShaderCompiler.Compile(WarpReq(16)));
+                    Check(f.native == 0 && f.scopes.Contains(2) && !f.scopes.Contains(3),
+                        $"REDUX / MATCH on a 16-lane host: no native subgroup op or lane input left, workgroup barriers only (native {f.native}, barrier scopes {string.Join(",", f.scopes)})");
+                }
+                var fsWarp = Nvn2(Sph(2u | 3u << 5 | 5u << 10, true), A(MovC(0, 0, 4), MovC(3, 0, 5), Ins(0x3a1, (16, 1), (24, 3), (79, 1)), Movi(0, colors[0]), Movi(2, colors[2]), Movi(3, colors[3]), exit), 1);
+                string gfxNarrow = Fail(Patch(RequestJson(ProfileJson(subgroupSize: 16), "graphics", 1, 1, "nvn2-warp-fs-16", vs, fs), (0, vs2.code, vs2.ctl, vs2.c1), (1, fsWarp.code, fsWarp.ctl, fsWarp.c1)));
+                Check(gfxNarrow != null && gfxNarrow.Contains("host subgroup of 16 lanes") && gfxNarrow.Contains("compute shaders"),
+                    "MATCH in a fragment shader on a 16-lane host fails by name (no shared memory for the emulation): " + gfxNarrow);
+                string gfxWide = Fail(Patch(RequestJson(ProfileJson(subgroupSize: 32), "graphics", 1, 1, "nvn2-warp-fs-32", vs, fs), (0, vs2.code, vs2.ctl, vs2.c1), (1, fsWarp.code, fsWarp.ctl, fsWarp.c1)));
+                Check(gfxWide == null, "the same fragment shader on a 32-lane host compiles (the failure above is the narrow host, not the shader): " + gfxWide);
+
+                // HMMA.16816 f16（安卓走 SPIR-V 直出的有序辅助函数，块读写之间有屏障）：16 宽上一个 warp 跨两个子组，块屏障要是工作组屏障；32 宽照旧子组屏障
+                byte[] HmmaReq(int hostLanes) => Patch(RequestJson(ProfileJson(subgroupSize: hostLanes), "compute", 2, 1, "nvn2-hmma-" + hostLanes, cs: cs, localSize: 64, sharedBytes: 0x100),
+                    (0, hmmaStage.code, hmmaStage.ctl, hmmaStage.c1));
+                // 结果依赖里「问宿主子组宽度」的条数（直连编译器每问一次记一条、不去重；设备端按有没有这条判程序用没用 warp 指令，nvn_vk_warp_lanes.h）：
+                //   宽宿主与改前同样——HMMA.16816 问 2 次（改前 ALaneId 一次、S2ANarrowWarp 入口一次）、没有 warp 指令的图形程序 0 次（改前只在计算阶段问）
+                static int WidthQueries(byte[] result)
+                {
+                    using JsonDocument d = ParseResult(result);
+                    return d.RootElement.GetProperty("content").GetProperty("dependencies").EnumerateArray().Count(q => q.GetProperty("method").GetString() == "QueryHostSubgroupSize");
+                }
+                foreach (int lanes in new[] { 32, 64 })
+                {
+                    int hq = WidthQueries(DirectShaderCompiler.Compile(HmmaReq(lanes)));
+                    int gq = WidthQueries(DirectShaderCompiler.Compile(Patch(RequestJson(ProfileJson(subgroupSize: lanes), "graphics", 1, 1, "nvn2-graphics-" + lanes, vs, fs), (0, vs2.code, vs2.ctl, vs2.c1), (1, fs2.code, fs2.ctl, fs2.c1))));
+                    Check(hq == 2 && gq == 0, $"{lanes}-lane host: width queries recorded as before (HMMA.16816 {hq}, want 2; graphics without warp ops {gq}, want 0)");
+                }
+                foreach (int lanes in new[] { 16, 32 })
+                {
+                    string hf = Fail(HmmaReq(lanes));
+                    Check(hf == null, $"HMMA.16816 on a {lanes}-lane host compiles" + (hf == null ? "" : ": " + hf));
+                    if (hf != null) continue;
+                    var f = WarpFacts(DirectShaderCompiler.Compile(HmmaReq(lanes)));
+                    bool ok = lanes == 16 ? f.native == 0 && f.scopes.SetEquals(new uint[] { 2 }) : f.scopes.SetEquals(new uint[] { 3 });
+                    Check(ok, $"HMMA.16816 on a {lanes}-lane host: block barriers {(lanes == 16 ? "workgroup (2), no native lane input" : "subgroup (3), as before")} (native {f.native}, barrier scopes {string.Join(",", f.scopes)})");
+                }
             }
 
             // 控制段 +0x58 是 64、请求说 32：按 NVN2 控制段核出不一致（读的是 +0x58，不是 Switch 1 的 +0x748）
@@ -1549,11 +1743,63 @@ internal static unsafe class Program
                       !texPool[0].TryGetProperty("slot", out _), "texture pool array: one fs binding, count = texture pool length 64, no slot");
                 Check(sampPool.Length == 1 && sampPool[0].GetProperty("count").GetInt32() == 8 && !sampPool[0].TryGetProperty("slot", out _) &&
                       !sampPool[0].TryGetProperty("samp_slot", out _), "sampler pool array: one binding, count = sampler pool length 8, no slot");
+                // 整池贴图已读标记（S2APoolReadMark，回放层按读回收）：读整池的片元带一条 poolMark 存储绑定（只这一个阶段），
+                //   片元除了写标记没有别的副作用 → 强制提前做片元测试（写标记不该关掉提前深度测试）；顶点阶段不读池，不带标记、不改执行模式
+                JsonElement[] marks = binds.Where(b => b.GetProperty("kind").GetString() == "poolMark").ToArray();
+                Check(marks.Length == 1 && marks[0].GetProperty("stage").GetString() == "fs" && marks[0].GetProperty("count").GetInt32() == 1,
+                      "pool read mark: exactly one fs poolMark binding (" + string.Join(" ", binds.Select(b => b.GetRawText())) + ")");
+                JsonElement[] stages = doc.RootElement.GetProperty("content").GetProperty("stages").EnumerateArray().ToArray();
+                Check(stages.Length == 2 && SpvHasExecutionMode(stages[1], 9) && !SpvHasExecutionMode(stages[0], 9),
+                      "pool read mark: the marking fragment keeps early fragment tests (EarlyFragmentTests on fs only)");
             }
             catch (Exception error) { Check(false, "pool array compiles to two pool bindings: " + error.Message); }
             // 负对照：池长到 16 位布局表达不了（65535）时不收成池绑定，照旧具名拒
             string bigPool = Encoding.UTF8.GetString(poolReq).Replace("\"textureArrayLength\":64", "\"textureArrayLength\":65535");
             Throws("UNSUPPORTED_PROGRAM", () => DirectShaderCompiler.Compile(Encoding.UTF8.GetBytes(bigPool)), "texture pool of 65535 entries is not taken as a pool binding");
+        }
+
+        // 纹素缓冲句柄追不到槽（TLD.B 的句柄来自属性）：整池回退不能拿伪句柄 0x40000000 / cbufSlot 0 去查贴图格式，
+        //   也不生成普通贴图池：编译结果是一条整池纹素缓冲（pool = "buffer-texture"，声明值类浮点）+ 采样器池（同 GenerateBindlessAccess）。
+        {
+            byte[] fsTbufPool = Guest(true, new[] { Ald(1, 0, 4), Fadd32i(2, 0f), TldB1D(0, 2, 4) }, new[] { 1 });
+            try
+            {
+                using JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(RequestJson(profile, "graphics", 1, 1, "tbuf-pool-array", vs, fsTbufPool)));
+                JsonElement[] binds = doc.RootElement.GetProperty("content").GetProperty("bindings").EnumerateArray().ToArray();
+                JsonElement[] tbufPool = binds.Where(b => b.TryGetProperty("pool", out JsonElement p) && p.GetString() == "buffer-texture").ToArray();
+                JsonElement[] sampPool = binds.Where(b => b.TryGetProperty("pool", out JsonElement p) && p.GetString() == "sampler").ToArray();
+                Check(tbufPool.Length == 1 && tbufPool[0].GetProperty("stage").GetString() == "fs" &&
+                      tbufPool[0].GetProperty("source").GetString() == "buffer-texture" &&
+                      tbufPool[0].GetProperty("count").GetInt32() == 64 && !tbufPool[0].TryGetProperty("slot", out _),
+                      "buffer texture pool array: one fs binding, source buffer-texture, count 64, no slot (" + string.Join(" ", binds.Select(b => b.GetRawText())) + ")");
+                Check(sampPool.Length == 1 && sampPool[0].GetProperty("count").GetInt32() == 8,
+                      "buffer texture pool array keeps the sampler pool binding (" + string.Join(" ", binds.Select(b => b.GetRawText())) + ")");
+                Check(!doc.RootElement.GetProperty("content").GetProperty("dependencies").EnumerateArray().Any(d =>
+                      d.GetProperty("method").GetString() == "QueryTextureFormat" && d.GetProperty("arguments").GetString().Contains("1073741824")),
+                      "buffer texture pool array does not query legacy QueryTextureFormat for the pool pseudo-handle");
+            }
+            catch (Exception error) { Check(false, "buffer texture pool array compiles to pool bindings: " + error.Message); }
+        }
+
+        // 句柄数组在游戏自己的 UBO 里、按运行时下标取（LDC R4 = c[9][R5 + 0x40]，R5 来自属性、取值不可证）：#3109 一款 Switch 2 游戏片头的片元
+        //   读几百项的句柄表。上游 BindlessToArray 会把它改成「c9 起 N 个句柄」的数组（要游戏 UBO 长度事实，展开后每项一个绑定，
+        //   一个阶段几百项，撞后端每阶段 64 项绑定的上限）。安卓直连宿主有整池描述符数组（NVN_RB_TEXP / SAMPP），句柄留给着色器按池查：
+        //   结果必须是两条 pool 绑定（贴图池长 64、采样器池长 8），不是贴图数组，也不要 UBO 长度事实
+        {
+            byte[] fsUboArr = Guest(true, new[] { Ald(1, 0, 5), Ldc(4, 0x40, 9, 5), Fadd32i(2, 0.5f), Fadd32i(3, 0.5f), TexBindless2D(0, 2, 4) }, new[] { 1 });
+            const string arrFact = "[{\"stage\":\"fs\",\"handle\":0,\"cbufSlot\":-1,\"samplerType\":\"2d\",\"format\":\"R8G8B8A8Unorm\",\"isBuffer\":false,\"normalized\":true,\"separate\":false,\"arrayLength\":1}]";
+            try
+            {
+                using JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(RequestJson(profile, "graphics", 1, 1, "ubo-handle-array", vs, fsUboArr, textureFacts: arrFact, fsCbUse: 1u << 9)));
+                JsonElement[] binds = doc.RootElement.GetProperty("content").GetProperty("bindings").EnumerateArray().ToArray();
+                JsonElement[] texPool = binds.Where(b => b.TryGetProperty("pool", out JsonElement p) && p.GetString() == "texture").ToArray();
+                JsonElement[] sampPool = binds.Where(b => b.TryGetProperty("pool", out JsonElement p) && p.GetString() == "sampler").ToArray();
+                JsonElement[] texArr = binds.Where(b => b.GetProperty("kind").GetString() == "texture" && !b.TryGetProperty("pool", out _)).ToArray();
+                Check(texPool.Length == 1 && texPool[0].GetProperty("count").GetInt32() == 64 && texPool[0].GetProperty("stage").GetString() == "fs" &&
+                      sampPool.Length == 1 && sampPool[0].GetProperty("count").GetInt32() == 8 && texArr.Length == 0,
+                      "UBO handle array at a runtime index: texture pool 64 + sampler pool 8, no per-element texture binding (" + string.Join(" ", binds.Select(b => b.GetRawText())) + ")");
+            }
+            catch (Exception error) { Check(false, "UBO handle array at a runtime index compiles to two pool bindings: " + error.Message); }
         }
 
         // 句柄在游戏自己的 UBO 里（认领 #999）：LDC Rh, c[4][off]; TEX.B Rd, Rcoord, Rh。真实编译器、真实 BindlessElimination。
@@ -1618,6 +1864,70 @@ internal static unsafe class Program
                 UboFact(256, 5) + "]", 1u << 4);
             Check(got.StartsWith("MISSING_FACT ", StringComparison.Ordinal) && got.EndsWith("has no source (stage=fs,handle=256,cbufSlot=4)", StringComparison.Ordinal),
                 "a c4 handle without its exact fact is MISSING_FACT at (fs, 256, 4): " + got);
+
+            // 文明六双用户 UBO 分离句柄（c15 字节 0x10 / 字 4、c16 字节 0x18 / 字 6，LOP.OR 拼成 SeparateSamplerHandle）：
+            //   打包坐标：cbufSlot = PackSlots(15, 16) = 1114127 (0x11000F)，handle = PackOffsets(4, 6, SeparateSamplerHandle) = 268533764 (0x10018004)。
+            //   必须走完整 DirectShaderCompiler.Compile（含 DirectProgram.Parse → 翻译 → ResolvePoolSlots → JSON 输出），不绕过请求解析。
+            {
+                int sepSlots = TextureHandle.PackSlots(15, 16);
+                int sepHandle = TextureHandle.PackOffsets(4, 6, TextureHandleType.SeparateSamplerHandle);
+                uint cbUse1516 = (1u << 15) | (1u << 16);
+                byte[] fsSep2D = Guest(true, new[] {
+                    Ldc(6, 0x10, 15), Ldc(7, 0x18, 16), LopOr(4, 6, 7),
+                    Fadd32i(2, 0.5f), Fadd32i(3, 0.5f), TexBindless2D(0, 2, 4) });
+                string missSep = UboTextures("ubo-sep-missing", fsSep2D, "[]", cbUse1516);
+                Check(missSep.StartsWith("MISSING_FACT ", StringComparison.Ordinal) &&
+                      missSep.EndsWith("has no source (stage=fs,handle=4,cbufSlot=15)", StringComparison.Ordinal),
+                    "c15/c16 separate handle without fact reports unpacked MISSING_FACT: " + missSep);
+
+                string sep2DFact = "[" + UboFact(sepHandle, sepSlots) + "]";
+                using JsonDocument sep2DResult = ParseResult(DirectShaderCompiler.Compile(
+                    RequestJson(profile, "graphics", 1, 1, "ubo-sep-2d", vs, fsSep2D, textureFacts: sep2DFact, fsCbUse: cbUse1516)));
+                JsonElement b2d = sep2DResult.RootElement.GetProperty("content").GetProperty("bindings").EnumerateArray()
+                    .Single(b => b.GetProperty("kind").GetString() == "texture");
+                Check(!b2d.TryGetProperty("slot", out _) && !b2d.TryGetProperty("uboSlot", out _) &&
+                      b2d.GetProperty("uboHandle").GetProperty("slot").GetInt32() == 12 &&
+                      b2d.GetProperty("uboHandle").GetProperty("offset").GetInt32() == 16 &&
+                      b2d.GetProperty("uboHandle").GetProperty("pair").GetProperty("slot").GetInt32() == 13 &&
+                      b2d.GetProperty("uboHandle").GetProperty("pair").GetProperty("offset").GetInt32() == 24 &&
+                      !b2d.GetProperty("uboHandle").GetProperty("pair").GetProperty("sid").GetBoolean() &&
+                      b2d.GetProperty("sampler").GetProperty("source").GetString() == "ubo" &&
+                      b2d.GetProperty("sampler").GetProperty("handle").GetProperty("slot").GetInt32() == 12 &&
+                      b2d.GetProperty("sampler").GetProperty("handle").GetProperty("offset").GetInt32() == 16 &&
+                      b2d.GetProperty("sampler").GetProperty("handle").GetProperty("pair").GetProperty("slot").GetInt32() == 13 &&
+                      b2d.GetProperty("sampler").GetProperty("handle").GetProperty("pair").GetProperty("offset").GetInt32() == 24,
+                    "c15/c16 separate 2D compiles end-to-end to uboHandle(pair) + sampler(ubo): " + b2d.GetRawText());
+
+                // TLD 纹素缓冲（buffer-texture）：走同样的 c15/c16 分离句柄，输出 uboHandle(pair) 且不带 sampler
+                ulong tldBindless1D = 0xdd00000000000000UL | (7UL << 16) | (15UL << 31) | (4UL << 20) | (2UL << 8) | 0UL;
+                byte[] fsSepTbuf = Guest(true, new[] {
+                    Ldc(6, 0x10, 15), Ldc(7, 0x18, 16), LopOr(4, 6, 7),
+                    Fadd32i(2, 0.0f), tldBindless1D });
+                string sepTbufFact = "[{\"stage\":\"fs\",\"handle\":" + sepHandle + ",\"cbufSlot\":" + sepSlots +
+                    ",\"samplerType\":\"buffer\",\"format\":\"R8G8B8A8Unorm\",\"isBuffer\":true,\"normalized\":false,\"separate\":false,\"arrayLength\":1}]";
+                using JsonDocument sepTbufResult = ParseResult(DirectShaderCompiler.Compile(
+                    RequestJson(profile, "graphics", 1, 1, "ubo-sep-tbuf", vs, fsSepTbuf, textureFacts: sepTbufFact, fsCbUse: cbUse1516)));
+                JsonElement btb = sepTbufResult.RootElement.GetProperty("content").GetProperty("bindings").EnumerateArray()
+                    .Single(b => b.GetProperty("kind").GetString() == "texture");
+                Check(btb.GetProperty("source").GetString() == "buffer-texture" &&
+                      !btb.TryGetProperty("slot", out _) && !btb.TryGetProperty("uboSlot", out _) &&
+                      !btb.TryGetProperty("sampler", out _) &&
+                      btb.GetProperty("uboHandle").GetProperty("slot").GetInt32() == 12 &&
+                      btb.GetProperty("uboHandle").GetProperty("offset").GetInt32() == 16 &&
+                      btb.GetProperty("uboHandle").GetProperty("pair").GetProperty("slot").GetInt32() == 13 &&
+                      btb.GetProperty("uboHandle").GetProperty("pair").GetProperty("offset").GetInt32() == 24,
+                    "c15/c16 separate buffer-texture compiles end-to-end to uboHandle(pair) without sampler: " + btb.GetRawText());
+
+                // 负对照：非法打包句柄（类型 4 或 cbuf 越界 c19）仍被 DirectProgram.Parse 按 MISSING_FIELD 拒收
+                int badTypeHandle = TextureHandle.PackOffsets(4, 6, TextureHandleType.Direct);
+                int badSlot = TextureHandle.PackSlots(15, 19);
+                Throws("MISSING_FIELD", () => DirectShaderCompiler.Compile(
+                    RequestJson(profile, "graphics", 1, 1, "ubo-sep-bad-type", vs, fsSep2D, textureFacts: "[" + UboFact(badTypeHandle, sepSlots) + "]", fsCbUse: cbUse1516)),
+                    "DirectProgram.Parse rejects invalid packed handle type 4");
+                Throws("MISSING_FIELD", () => DirectShaderCompiler.Compile(
+                    RequestJson(profile, "graphics", 1, 1, "ubo-sep-bad-slot", vs, fsSep2D, textureFacts: "[" + UboFact(sepHandle, badSlot) + "]", fsCbUse: cbUse1516)),
+                    "DirectProgram.Parse rejects packed cbufSlot outside c3..c18");
+            }
         }
 
         // C2 探针：c2 句柄表里的运行时句柄（先看现实现拒在哪一句）。
@@ -1800,6 +2110,17 @@ internal static unsafe class Program
             Check(JsonDocument.Parse(DirectProfileComposer.Compose(CapsJson(sampledImages: 524288), closure))
                 .RootElement.GetProperty("capabilities").GetProperty("maximumTexturesPerStage").GetUInt32() == 64,
                 "a device limit above the descriptor layout clamps to 64");
+            // 存储缓冲：翻译器每阶段最多 32 个槽（NVN 存储表 16 + 计算 UBO 指针表 16）；设备报 524288 时按布局封顶 32。
+            byte[] storage32Profile = DirectProfileComposer.Compose(CapsJson(storageBuffers: 524288), closure);
+            using (JsonDocument storageProfile = JsonDocument.Parse(storage32Profile))
+            {
+                Check(storageProfile.RootElement.GetProperty("capabilities").GetProperty("maximumStorageBuffersPerStage").GetUInt32() == 32,
+                    "compute storage descriptor layout admits all 32 translator slots");
+                var storageAllocator = new DirectAllocator(DirectProfile.Parse(storageProfile.RootElement, "storage allocator"));
+                for (int i = 0; i < 32; i++) storageAllocator.Storage("cs", i);
+                Throws("RESOURCE_LIMIT", () => storageAllocator.Storage("cs", 32),
+                    "33rd per-stage storage descriptor exceeds the 32-slot layout");
+            }
             Throws("UNSUPPORTED_PROFILE", () => DirectProfileComposer.Compose(CapsJson(schema: "s2a-device-caps-v2"), closure),
                 "unknown caps schema rejected");
             Throws("DUPLICATE_KEY", () => DirectProfileComposer.Compose(
@@ -2481,6 +2802,37 @@ internal static unsafe class Program
                     $"raw SULD.D of an RG32F image: {(formatless ? "Unknown" : "R32ui")} with uint sampled type (got format {format}, uint {uintSampled}, images {images})");
             }
         }
+        // 存储图像格式覆盖：BGRA8 家族贴图（格式事实 Bgra8Unorm）由编译器声明 Rgba8 并在 imageLoad / imageStore 互换 R/B；
+        //   同形 RGBA8 事实仍走无格式声明、不插互换（行为不变）。对应安卓真机 Adreno B8G8R8A8 不能当存储图像（#2662）。
+        {
+            string reqJson(string format) =>
+                "[{\"stage\":\"cs\",\"handle\":72,\"cbufSlot\":-1,\"samplerType\":\"2d\",\"format\":\"" + format +
+                "\",\"isBuffer\":false,\"normalized\":true,\"separate\":false,\"arrayLength\":1}]";
+            using (JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(
+                       RequestJson(profile, "compute", 2, 1, "img-bgra", cs: ComputeImageLoadStoreGuest(), textureFacts: reqJson("Bgra8Unorm")))))
+            {
+                JsonElement stage = doc.RootElement.GetProperty("content").GetProperty("stages")[0];
+                (uint format, bool uintSampled, int images) = StorageImageDecl(stage);
+                byte[] spv = stage.GetProperty("spirv").GetBytesFromBase64();
+                Check(images == 1 && !uintSampled && format == 4,
+                    $"Bgra8Unorm storage image declares SPIR-V Rgba8 (format 4) with float sampled type (got format {format}, uint {uintSampled}, images {images})");
+                Check(CountRbSwapShuffles(spv) == 2, $"Bgra8Unorm image load + store each swap R/B (shuffles {CountRbSwapShuffles(spv)})");
+                var fmtDeps = doc.RootElement.GetProperty("content").GetProperty("dependencies").EnumerateArray()
+                    .Where(d => d.GetProperty("method").GetString() == "QueryS2AStorageImageFormat").ToArray();
+                Check(fmtDeps.Length >= 1 && fmtDeps.Any(d => d.GetProperty("value").GetString() == "Bgra8Unorm"),
+                    "Bgra8Unorm storage image records the format override dependency");
+            }
+            foreach (string other in new[] { "R8G8B8A8Unorm", "Unknown" })
+            {
+                using JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(
+                    RequestJson(profile, "compute", 2, 1, "img-other", cs: ComputeImageLoadStoreGuest(), textureFacts: reqJson(other))));
+                JsonElement stage = doc.RootElement.GetProperty("content").GetProperty("stages")[0];
+                (uint format, _, int images) = StorageImageDecl(stage);
+                byte[] spv = stage.GetProperty("spirv").GetBytesFromBase64();
+                Check(images == 1 && format == 0 && CountRbSwapShuffles(spv) == 0,
+                    $"{other} storage image keeps the upstream formatless declaration without R/B swap (format {format}, shuffles {CountRbSwapShuffles(spv)})");
+            }
+        }
         byte[] computeRequest = RequestJson(profile, "compute", 2, 1, "req-compute", cs: cs);
         using (JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(computeRequest)))
         {
@@ -2672,6 +3024,26 @@ internal static unsafe class Program
                 "same-binding-number dynamic UBO in another set must not poison c0 reads");
             Check(DirectComputeC0Reads.Analyze(C0ReadSetCollisionFixture(), 1, 1) == null,
                 "dynamic index on that same (set,binding) is still unknown");
+        }
+        // 先从槽 0 取一对地址字，再经它取数或写回槽 0：走池表哨兵槽 0xff（偏移 0 只读池表，偏移 1 写日志位图）。
+        //   写在源码 / 回放层同样降成池表内偏移，写日志随后按位回写；不再整条拒编。
+        foreach (bool store in new[] { false, true })
+        {
+            ulong[] words = { 0, 0xEF9500003107FF00UL, 0xEED5200000070002UL,
+                store ? 0xEEDC200000070204UL : 0xEED4200000070204UL, 0, 0xEEDC200000870004UL, Exit, 0 };
+            byte[] code = new byte[words.Length * 8];
+            for (int i = 0; i < words.Length; i++) BinaryPrimitives.WriteUInt64LittleEndian(code.AsSpan(i * 8), words[i]);
+            byte[] request = RequestJson(profile, "compute", 2, 1, "pool-indirect", cs: code, csCbUse: 1);
+            using JsonDocument doc = ParseResult(DirectShaderCompiler.Compile(request));
+            var pools = doc.RootElement.GetProperty("content").GetProperty("bindings").EnumerateArray()
+                .Where(b => b.TryGetProperty("cbSlot", out var slot) && slot.GetInt32() == 255).ToArray();
+            var map = pools.Single(b => b.GetProperty("cbOffset").GetInt32() == 0);
+            Check(!map.GetProperty("rw").GetBoolean() &&
+                  !map.TryGetProperty("uboSlot", out _) && !map.TryGetProperty("nvnSlot", out _),
+                  "池表绑定不冒充用户常量缓冲或存储槽");
+            Check(pools.Length == (store ? 2 : 1) &&
+                  (store ? pools.Single(b => b.GetProperty("cbOffset").GetInt32() == 4).GetProperty("rw").GetBoolean() : true),
+                  store ? "间接写带可写写日志绑定（偏移 4）" : "间接读只声明池表、不声明写日志");
         }
         using (JsonDocument alignedDoc = ParseResult(DirectShaderCompiler.Compile(
             RequestJson(profile, "compute", 2, 1, "aligned-c0", cs: ComputeStorageGuest(0x310), csCbUse: 1))))
@@ -3145,7 +3517,7 @@ internal static unsafe class Program
                 + "{\"stage\":\"fs\",\"handle\":72,\"cbufSlot\":-1,\"samplerType\":\"2d\",\"format\":\"R8G8B8A8Unorm\",\"isBuffer\":false,\"normalized\":false,\"separate\":false,\"arrayLength\":1}"
                 + "]";
             byte[] matrixRequest = RequestJson(profile, "graphics", 1, 1, "tex-matrix", vs, fs, textureFacts: facts,
-                textureBufferLengths: "{\"0\":8}");
+                textureBufferLengths: "{\"0\":8}", stageTextureBufferLengths: "{\"vs\":{\"4\":2},\"fs\":{\"4\":12}}");
             using JsonDocument doc = JsonDocument.Parse(matrixRequest);
             DirectProgram program = DirectProgram.Parse(doc.RootElement.GetProperty("program"), "program", matrixProfile);
             var matrixAccessor = new DirectGpuAccessor(matrixProfile, program, program.StageOf("fs"), 5,
@@ -3192,6 +3564,15 @@ internal static unsafe class Program
             Check(matrixAccessor.QueryTextureArrayLengthFromBuffer(0) == 8, "texture buffer length is a handle count");
             Throws("MISSING_FACT", () => matrixAccessor.QueryTextureArrayLengthFromBuffer(1),
                 "an unlisted texture buffer slot is a missing fact");
+            // 分阶段 UBO 绑定长度：VS / FS 同一 cbuf 槽可绑不同大小，按各自阶段取；没列的槽 / 别的阶段是缺事实
+            Check(matrixAccessor.QueryTextureArrayLengthFromBuffer(4) == 12, "fs UBO length uses the fs entry");
+            Check(vsMatrix.QueryTextureArrayLengthFromBuffer(4) == 2, "vs UBO length uses the vs entry for the same cbuf slot");
+            Throws("MISSING_FACT", () => matrixAccessor.QueryTextureArrayLengthFromBuffer(5),
+                "an unlisted stage UBO length is a missing fact");
+            // 报缺原文带阶段和槽：宿主按 (阶段, 槽) 学（android nvk_shader.c ubo_need_learn 照这个格式解析）
+            try { matrixAccessor.QueryTextureArrayLengthFromBuffer(5); }
+            catch (DirectCompileException e)
+            { Check(e.Message == "QueryTextureArrayLengthFromBuffer has no source (stage=fs,slot=5)", "missing buffer length names stage and slot: " + e.Message); }
 
             // 反射到的 cbuf 句柄只有在同句柄直接事实存在时才放行：native 按 handleIndex
             // 找回同一个 NVN 组合槽；没有直接事实的 cbuf 句柄仍是未实现路径。
@@ -3265,14 +3646,30 @@ internal static unsafe class Program
             Check(UboShape("texture", "texture", 1, 18, 0x3FFF, 1, false) == "bound 15/65532/-1", "c18 last word of a 64 KiB UBO is bound");
             // 被拒消息尾巴（#999）：「 [kind=<绑定种类> handle=<HandleIndex 原值> word=<字偏移> count=<绑定个数> array=<数组长度> key=<程序键，没有写 ->]」；
             //   用例不给程序键，所以是 key=-；期望值手算：普通句柄 word = handle；count / array 就是 UboShape 传进去的两个数
+            Check(UboShape("texture", "buffer-texture", 1, 4, 256, 1, false) == "bound 1/1024/-1",
+                "user-UBO buffer-texture handle binds to uboSlot/uboOffset without a combined slot");
+            // 分离的贴图 / 采样器句柄在两个用户 UBO 里（如文明六 c15/c16：cbufSlot=0x11000F=1114127，handle=0x10030000 等）：
+            //   类型 1（SeparateSamplerHandle）与类型 2（SeparateSamplerId）均解包出两个 UBO 槽与字节偏移。
+            {
+                int civSlots = TextureHandle.PackSlots(15, 16); // 1114127 (0x11000F)
+                int civHandle = TextureHandle.PackOffsets(4, 6, TextureHandleType.SeparateSamplerHandle); // 0x10018004
+                int sidHandle = TextureHandle.PackOffsets(0, 12, TextureHandleType.SeparateSamplerId);    // 0x20030000
+                Check(UboShape("texture", "texture", 1, civSlots, civHandle, 1, false) == "bound 12/16/-1",
+                    "separate user-UBO c15/c16 texture handle binds to uboSlot 12 / uboOffset 16");
+                Check(UboShape("texture", "buffer-texture", 1, civSlots, sidHandle, 1, false) == "bound 12/0/-1",
+                    "separate user-UBO c15/c16 buffer-texture handle binds to uboSlot 12 / uboOffset 0");
+            }
             foreach (var (what, shape, tail, outcome) in new[] {
                 ("image", "image", "[kind=image handle=256 word=256 count=1 array=1 key=-]", UboShape("image", "image", 1, 4, 256, 1, false)),
-                ("buffer texture", "buffer texture", "[kind=texture handle=256 word=256 count=1 array=1 key=-]", UboShape("texture", "buffer-texture", 1, 4, 256, 1, false)),
                 ("separate", "separate", "[kind=texture handle=256 word=256 count=1 array=1 key=-]", UboShape("texture", "texture", 1, 4, 256, 1, true)),
-                ("array", "array", "[kind=texture handle=0 word=0 count=4 array=4 key=-]", UboShape("texture", "texture", 4, 4, 0, 4, false)),
-                ("offset past 64 KiB", "offset outside 64 KiB", "[kind=texture handle=16384 word=16384 count=1 array=1 key=-]", UboShape("texture", "texture", 1, 4, 0x4000, 1, false)) })
+                ("array count mismatch", "array", "[kind=texture handle=0 word=0 count=2 array=4 key=-]", UboShape("texture", "texture", 2, 4, 0, 4, false)),
+                ("offset past 64 KiB", "offset outside 64 KiB", "[kind=texture handle=16384 word=16384 count=1 array=1 key=-]", UboShape("texture", "texture", 1, 4, 0x4000, 1, false)),
+                ("array past 64 KiB", "offset outside 64 KiB", "[kind=texture handle=16382 word=16382 count=4 array=4 key=-]", UboShape("texture", "texture", 4, 4, 0x3FFE, 4, false)) })
                 Check(outcome == "UNSUPPORTED_PROGRAM fs: texture handle from cbuf slot 4 is not implemented (" + shape + ") " + tail,
                     "user-UBO " + what + " handle stays unsupported: " + outcome);
+            // BindlessToArray 的用户 UBO 句柄数组（火纹角色 / 战斗着色器）：count 与描述符数组长度一致时放行，回放按 uboOffset + 8k 逐项读
+            Check(UboShape("texture", "texture", 4, 4, 0, 4, false) == "bound 1/0/-1",
+                "a user-UBO handle array binds uboSlot 1 / uboOffset 0 / no slot: " + UboShape("texture", "texture", 4, 4, 0, 4, false));
             // 图像句柄从 c2 图像句柄表读（字 72 + 2k，空轨 2nd 9000 计算「cbuf slot 2」）：有同字直接事实（宿主按图像槽出）→ 绑同号图像槽；
             //   没有事实的槽、表外的字、数组照旧报未接
             string c2Img = UboShape("image", "image", 1, 2, 72, 1, false);
@@ -4038,6 +4435,86 @@ internal static unsafe class Program
                     catch (DirectCompileException error) { Check(false, "real translator: a type-1 UBO handle must compile: " + error.Code + " " + error.Message); }
                 }
             }
+            // ---- #3457：类型 1 / 2 句柄，贴图半在 c2 分离贴图表、采样器半在游戏 UBO ----
+            //   真机（Mali-G720，一款大型 3D 游戏）MISSING_FACT 里的数：cbufSlot = 720898，handle = 536871002 / 536887386 / 536887388 / 537034872 / 537034876。
+            //   手算：720898 = 0xB0002 = 2 | 11 << 16 = PackSlots(2, 10)（贴图 c2、采样器 c10 = NVN UBO 7）；
+            //   0x2000005A = (90, 0, 类型 2)、0x2000405A = (90, 1)、0x2000405C = (92, 1)、0x20028078 = (120, 10)、0x2002807C = (124, 10)（字 1 << 14 = 0x4000，10 << 14 = 0x28000）。
+            //   期望：事实取 c2 那个分离贴图字 (字, 2, separate) 的事实；绑定 slot = 贴图字、采样器 UBO 槽 7 / 字节偏移 = 字 × 4、sid = 类型 2。
+            {
+                string FactM(string stage, int word, string samplerType, bool separate) =>
+                    "{\"stage\":\"" + stage + "\",\"handle\":" + word + ",\"cbufSlot\":2,\"samplerType\":\"" + samplerType + "\",\"format\":\"Unknown\",\"isBuffer\":false," +
+                    "\"normalized\":true,\"separate\":" + (separate ? "true" : "false") + ",\"arrayLength\":1}";
+                string factsM = "[" + string.Join(",", new[] {
+                    FactM("fs", 90, "2d", true), FactM("fs", 92, "cube", true), FactM("vs", 90, "3d", true),
+                    FactM("fs", 120, "2d", false) }) + "]";   // 字 120 只有非分离事实：不取；字 124 没有事实
+                using JsonDocument docM = JsonDocument.Parse(RequestJson(profile, "graphics", 1, 1, "c2-ubo-sampler", vs, fs, textureFacts: factsM));
+                DirectProgram progM = DirectProgram.Parse(docM.RootElement.GetProperty("program"), "program", p3);
+                var vaM = new DirectGpuAccessor(p3, progM, progM.StageOf("vs"), 1, new DirectAllocator(p3), new List<DirectQuery>());
+                var faM = new DirectGpuAccessor(p3, progM, progM.StageOf("fs"), 5, new DirectAllocator(p3), new List<DirectQuery>());
+                int slotsM = TextureHandle.PackSlots(2, 10);
+                int Mix(int tex, int samp) => TextureHandle.PackOffsets(tex, samp, TextureHandleType.SeparateSamplerId);
+                int Mix1(int tex, int samp) => TextureHandle.PackOffsets(tex, samp, TextureHandleType.SeparateSamplerHandle);
+                Check(slotsM == 720898 && Mix(90, 0) == 536871002 && Mix(90, 1) == 536887386 && Mix(92, 1) == 536887388 && Mix(120, 10) == 537034872 && Mix(124, 10) == 537034876,
+                    "hand-computed c2 + UBO sampler handles and slots equal the numbers in the device log");
+                try
+                {
+                    Check(faM.QuerySamplerType(Mix(90, 0), slotsM) == SamplerType.Texture2D && faM.QuerySamplerType(Mix(90, 1), slotsM) == SamplerType.Texture2D &&
+                          faM.QuerySamplerType(Mix(92, 1), slotsM) == SamplerType.TextureCube && faM.QuerySamplerType(Mix1(92, 1), slotsM) == SamplerType.TextureCube,
+                        "a type-2 / type-1 handle with the texture half in c2 and the sampler half in a user UBO takes the c2 separate fact of the texture word");
+                    Check(vaM.QuerySamplerType(Mix(90, 0), slotsM) == SamplerType.Texture3D, "the same handle in vs takes vs's own c2 fact");
+                    Check(faM.QuerySamplerType(Mix(90, 0), TextureHandle.PackSlots(2, 3)) == SamplerType.Texture2D && faM.QuerySamplerType(Mix(90, 0), TextureHandle.PackSlots(2, 18)) == SamplerType.Texture2D,
+                        "the sampler cbuf (c3 / c18, both user cbufs) does not take part in the fact lookup");
+                }
+                catch (DirectCompileException e) { Check(false, "c2 + UBO sampler fact queries should resolve: " + e.Code + " " + e.Message); }
+                foreach (var (what, handle, slots) in new (string, int, int)[] {
+                    ("a non-separate c2 fact is not taken", Mix(120, 10), slotsM),
+                    ("a word without any fact", Mix(124, 10), slotsM),
+                    ("an odd texture word is not a separate texture slot", Mix(91, 1), slotsM),
+                    ("a sampler-table word is not a separate texture slot", Mix(346, 1), slotsM),
+                    ("a sampler cbuf 19 is not a user cbuf", Mix(90, 1), TextureHandle.PackSlots(2, 19)),
+                    ("a sampler cbuf 1 is not a user cbuf", Mix(90, 1), TextureHandle.PackSlots(2, 1)),
+                    ("a texture half in c4 is not this form", Mix(90, 1), TextureHandle.PackSlots(4, 10)),
+                    ("the same numbers as a combined handle", TextureHandle.PackOffsets(90, 1, TextureHandleType.CombinedSampler), slotsM) })
+                {
+                    string r;
+                    try { faM.QuerySamplerType(handle, slots); r = "no exception"; }
+                    catch (DirectCompileException e) { r = e.Code + " " + e.Message; }
+                    Check(r.StartsWith("MISSING_FACT ", StringComparison.Ordinal) && r.EndsWith(" has no source (stage=fs,handle=" + handle + ",cbufSlot=" + slots + ")", StringComparison.Ordinal),
+                        "c2 + UBO sampler, " + what + ": MISSING_FACT with the coordinates as they came: " + r);
+                }
+                DirectStage fsStageM = progM.StageOf("fs");
+                foreach (var (what, handle, slot, off, sid) in new[] {
+                    ("device handle 536887386", Mix(90, 1), 90, 4, true),
+                    ("device handle 536871002", Mix(90, 0), 90, 0, true),
+                    ("type 1, word 92 / sampler word 1", Mix1(92, 1), 92, 4, false) })
+                {
+                    string r = Resolve3(faM, fsStageM, "fs", ShaderStage.Fragment, handle, slotsM, 1, out DirectBinding b);
+                    Check(r == "bound" && b.Slot == slot && b.UboSamplerSlot == 7 && b.UboSamplerOffset == off && b.UboSamplerSid == sid &&
+                          b.UboSlot == -1 && b.SamplerSlot == -1 && b.ConstSampler == -1,
+                        "c2 + UBO sampler " + what + ": " + r + " slot=" + b.Slot + " samp=" + b.UboSamplerSlot + "/" + b.UboSamplerOffset + "/" + b.UboSamplerSid + " ubo=" + b.UboSlot);
+                }
+                string arrM = Resolve3(faM, fsStageM, "fs", ShaderStage.Fragment, Mix(90, 1), slotsM, 2, out DirectBinding bArrM);
+                Check(arrM.StartsWith("UNSUPPORTED_PROGRAM fs: texture handle from cbuf slot 720898 is not implemented (separate sampler array)", StringComparison.Ordinal) &&
+                      bArrM.UboSamplerSlot == -1,
+                    "a c2 + UBO sampler handle array is rejected by name and binds nothing: " + arrM);
+                // 真实翻译器：LDC c2[0x168] 取贴图字（字 90）、LDC c10[0x4] 取采样器字（字 1）、LOP.OR 拼成句柄（类型 1）、TEX.B 取样。
+                //   期望：贴图绑定 slot 90 + sampler{source:ubo, handle{slot 7, offset 4, sid false}}，没有 uboHandle / samp_slot / constSampler / uboSlot
+                {
+                    byte[] shaderM = Guest(true, new[] { Fadd32i(2, 0.5f), Fadd32i(3, 0.5f), Ldc(6, 0x168, 2), Ldc(7, 0x4, 10), LopOr(4, 6, 7), TexBindless2D(0, 2, 4) });
+                    try
+                    {
+                        using JsonDocument r = ParseResult(DirectShaderCompiler.Compile(RequestJson(profile, "graphics", 1, 1, "c2-ubo-sampler-real", vs, shaderM,
+                            textureFacts: factsM, fsCbUse: (1u << 2) | (1u << 10))));
+                        JsonElement b = r.RootElement.GetProperty("content").GetProperty("bindings").EnumerateArray().Single(x => x.GetProperty("kind").GetString() == "texture");
+                        JsonElement h = b.GetProperty("sampler").GetProperty("handle");
+                        string got = b.GetProperty("slot").GetInt32() + " " + b.GetProperty("sampler").GetProperty("source").GetString() + " " +
+                            h.GetProperty("slot").GetInt32() + "/" + h.GetProperty("offset").GetInt32() + "/" + h.GetProperty("sid").GetBoolean() + " " +
+                            string.Join(",", new[] { "uboHandle", "samp_slot", "constSampler", "uboSlot", "uboOffset" }.Where(f => b.TryGetProperty(f, out _)));
+                        Check(got == "90 ubo 7/4/False ", "real translator: a handle from c2 / c10 emits slot 90 and a ubo sampler on c10 word 1: " + got);
+                    }
+                    catch (DirectCompileException error) { Check(false, "real translator: a c2 + UBO sampler handle must compile: " + error.Code + " " + error.Message); }
+                }
+            }
         }
 
         // 7c) guest UBO：c[0] 的 LDC 必须变成 set0 binding1 的 uniform binding、槽位 0，
@@ -4546,7 +5023,53 @@ internal static unsafe class Program
 
         // 10) 支持缓冲布局身份稳定。
         SupportLayout a1 = SupportLayout.Compile(), a2 = SupportLayout.Compile();
-        Check(a1.Hash == a2.Hash && a1.RequiredSize > 0 && a1.Binding == 0 && a1.Fields.Length >= 8, "support layout stable");
+        Check(ReferenceEquals(a1, a2) && a1.Hash == a2.Hash && a1.RequiredSize > 0 && a1.Binding == 0 && a1.Fields.Length >= 8, "support layout stable singleton");
+
+        // 11) DirectProfile 缓存正负控 + ReadOnlyMemory 切片零拷贝 + 8 线程并发编译（验证 SpirvGenerator 池=8 与单次反射无竞态）
+        {
+            byte[] profA = ProfileJson(vertexStores: true);
+            byte[] profB = ProfileJson(vertexStores: false);
+            using JsonDocument dA1 = JsonStrict.Parse(profA, 1 << 20);
+            using JsonDocument dA2 = JsonStrict.Parse(profA, 1 << 20);
+            using JsonDocument dB = JsonStrict.Parse(profB, 1 << 20);
+            DirectProfile pA1 = DirectProfile.Parse(dA1.RootElement, "p");
+            DirectProfile pA2 = DirectProfile.Parse(dA2.RootElement, "p");
+            DirectProfile pB = DirectProfile.Parse(dB.RootElement, "p");
+            Check(ReferenceEquals(pA1, pA2), "DirectProfile.Parse hits cache on byte-identical profile JSON");
+            Check(!ReferenceEquals(pA1, pB) && pA1.Caps.SupportsVertexStoreAndAtomics && !pB.Caps.SupportsVertexStoreAndAtomics,
+                  "DirectProfile.Parse misses cache when profile JSON differs");
+            byte[] badProf = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(profA).Replace("\"1.1\"", "\"1.3\""));
+            using JsonDocument dBad = JsonStrict.Parse(badProf, 1 << 20);
+            Throws("UNSUPPORTED_PROFILE", () => DirectProfile.Parse(dBad.RootElement, "p"),
+                   "DirectProfile.Parse still rejects mutated invalid profile JSON");
+
+            byte[] req = RequestJson(profA, "graphics", 1, 1, "mt-pool8", VertexStoreGuest(), FsUniform(), vsCbUse: 1);
+            byte[] expectedOut = DirectShaderCompiler.Compile(req);
+            // 模拟 ArrayPool.Rent 尾部带脏字节的 ReadOnlyMemory 切片
+            byte[] padded = new byte[req.Length + 64];
+            Array.Fill(padded, (byte)'X');
+            Buffer.BlockCopy(req, 0, padded, 0, req.Length);
+            byte[] sliceOut = DirectShaderCompiler.Compile(new ReadOnlyMemory<byte>(padded, 0, req.Length));
+            Check(expectedOut.AsSpan().SequenceEqual(sliceOut), "Compile(ReadOnlyMemory<byte>) with trailing padding matches Compile(byte[]) byte-for-byte");
+
+            // 8 线程并行编译压力验证（覆盖 GeneratorPoolCount=8、单次反射及 volatile 档案缓存）
+            var barrier = new System.Threading.Barrier(8);
+            var results = new byte[32][];
+            var tasks = new System.Threading.Tasks.Task[8];
+            for (int t = 0; t < 8; t++)
+            {
+                int tid = t;
+                tasks[t] = System.Threading.Tasks.Task.Run(() =>
+                {
+                    barrier.SignalAndWait();
+                    for (int k = 0; k < 4; k++)
+                        results[tid * 4 + k] = DirectShaderCompiler.Compile(new ReadOnlyMemory<byte>(padded, 0, req.Length));
+                });
+            }
+            System.Threading.Tasks.Task.WaitAll(tasks);
+            bool allSame = results.All(r => r != null && r.AsSpan().SequenceEqual(expectedOut));
+            Check(allSame, "8-thread concurrent Compile produces 32/32 byte-identical results");
+        }
 
         Console.WriteLine(_failures == 0
             ? $"direct-compiler: ok ({_checks} checks)"

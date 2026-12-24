@@ -102,7 +102,8 @@ int nvn_plat_flag(const char *name, int dflt);
 #endif
 #define NVK_SPLIT_IDLE_DEFAULT 0
 
-// 显卡空闲时通道中间交段（rp_exec.c sub_split_pass，nvk_split_idle_pass 笔数）：鸿蒙 64（S2Harmony 原值）；安卓缺省关，待安卓真机证据再开
+// 显卡空闲时通道中间交段（rp_exec.c sub_split_pass，nvk_split_idle_pass 笔数）：
+//   鸿蒙 64，安卓和其余平台缺省关。安卓调试包设 128 可恢复原来的空闲交段阈值。
 #if defined(__OHOS__)
 #define NVK_SPLIT_IDLE_PASS_DEFAULT 64
 #else

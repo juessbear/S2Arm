@@ -63,9 +63,10 @@ public final class LibraryActivity extends Activity {
     private final Set<String> libraryStale = new HashSet<>();   // 能玩、但出包预编库是给别的 App 版本出的款：状态点黄，开始时提示一句（不拦）
     private final java.util.Map<String, String> names = new java.util.HashMap<>();
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final LibraryRelaunch relaunch = new LibraryRelaunch(this, ui, this::show, text -> { status.setTextColor(0xFFFF5252); show(text); });
     private static final int SAVE_DIAGNOSTICS = 4,
         PICK_MOD_ZIP = 5, PICK_MOD_DIR = 6, PICK_SAVE = 7, EXPORT_SAVE = 8,
-        PICK_DRIVER_ZIP = 10, PICK_DRIVER_DIR = 11;
+        PICK_DRIVER_ZIP = 10, PICK_DRIVER_DIR = 11, PICK_SAVE_TREE = 12;
     private static final int REQUEST_GAME_NOTIFICATIONS = 9;
     private static final String STATE_NOTIFICATION_LAUNCH = "pendingNotificationLaunch";
     private String pendingNotificationLaunch;
@@ -204,25 +205,10 @@ public final class LibraryActivity extends Activity {
                 display.edit().putBoolean("fps", checked).apply();
         });
         appSection.addView(fpsOverlay);
-        // 即时存档开关（全部游戏共用，与游戏内菜单同一个文件 SnapEntry）：下次起局生效；写失败把勾选恢复成文件里的值
-        snapSetting = new CheckBox(this);
-        snapSetting.setText(R.string.snap_setting);
-        snapSetting.setTextColor(0xFFFFFFFF);
-        snapSetting.setChecked(SnapEntry.enabled(getFilesDir()));
-        snapSetting.setOnCheckedChangeListener((button, checked) -> {
-            if (SnapEntry.enabled(getFilesDir()) == checked) return;
-            try {
-                SnapEntry.setEnabled(getFilesDir(), checked);
-            } catch (IOException error) {
-                android.util.Log.w("S2Arm", "Snapshot switch write failed: " + error.getMessage());
-                button.setChecked(!checked);
-                android.widget.Toast.makeText(this, R.string.snap_toggle_failed, android.widget.Toast.LENGTH_SHORT).show();
-            }
-        });
-        appSection.addView(snapSetting);
-        TextView snapNote = new TextView(this); snapNote.setText(R.string.snap_setting_note);
-        snapNote.setTextColor(0xFFB0B0B0); snapNote.setTextSize(12);
-        appSection.addView(snapNote);
+        // 浮层分项（#3252）：帧数 / 内存 / 温度可分别关，缺省都开；存 display/fps_frames、fps_memory、fps_temperature
+        appSection.addView(fpsItem(display, PerfBrief.PREF_FPS, R.string.fps_overlay_item_fps));
+        appSection.addView(fpsItem(display, PerfBrief.PREF_MEMORY, R.string.fps_overlay_item_memory));
+        appSection.addView(fpsItem(display, PerfBrief.PREF_TEMPERATURE, R.string.fps_overlay_item_temperature));
         // 浮层位置（#2993）：上中（缺省，原位置）/ 四角，存 display/fps_pos，游戏进程开局与回前台时读（MainActivity.placeFrameRate）
         android.widget.LinearLayout fpsPosRow = new android.widget.LinearLayout(this);
         fpsPosRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
@@ -243,22 +229,50 @@ public final class LibraryActivity extends Activity {
         });
         fpsPosRow.addView(fpsPos);
         appSection.addView(fpsPosRow);
-        // 画质：高画质（打开 EASU 等上屏增强）/ 更省电（缺省）。存在 display 偏好 quality_high，游戏进程开局时读（MainActivity → NativeBridge.configureHighQuality）
-        android.widget.RadioGroup quality = new android.widget.RadioGroup(this);
-        quality.setOrientation(android.widget.RadioGroup.HORIZONTAL);
-        android.widget.RadioButton high = new android.widget.RadioButton(this), saver = new android.widget.RadioButton(this);
-        high.setId(android.view.View.generateViewId()); saver.setId(android.view.View.generateViewId());
-        high.setText(R.string.quality_high); saver.setText(R.string.quality_saver);
-        high.setTextColor(0xFFFFFFFF); saver.setTextColor(0xFFFFFFFF);
-        quality.addView(high); quality.addView(saver);
-        quality.check(display.getBoolean("quality_high", false) ? high.getId() : saver.getId());
-        quality.setOnCheckedChangeListener((group, id) -> {
-            boolean on = id == high.getId();
-            if (display.getBoolean("quality_high", false) != on) display.edit().putBoolean("quality_high", on).apply();
+        // 即时存档开关（全部游戏共用，与游戏内菜单同一个文件 SnapEntry）：下次起局生效；写失败把勾选恢复成文件里的值
+        snapSetting = new CheckBox(this);
+        snapSetting.setText(R.string.snap_setting);
+        snapSetting.setTextColor(0xFFFFFFFF);
+        snapSetting.setChecked(SnapEntry.enabled(getFilesDir()));
+        snapSetting.setOnCheckedChangeListener((button, checked) -> {
+            if (SnapEntry.enabled(getFilesDir()) == checked) return;
+            try {
+                SnapEntry.setEnabled(getFilesDir(), checked);
+            } catch (IOException error) {
+                android.util.Log.w("S2Arm", "Snapshot switch write failed: " + error.getMessage());
+                button.setChecked(!checked);
+                android.widget.Toast.makeText(this, R.string.snap_toggle_failed, android.widget.Toast.LENGTH_SHORT).show();
+            }
         });
-        appSection.addView(quality);
+        appSection.addView(snapSetting);
+        TextView snapNote = new TextView(this); snapNote.setText(R.string.snap_setting_note);
+        snapNote.setTextColor(0xFFB0B0B0); snapNote.setTextSize(12);
+        appSection.addView(snapNote);
+        // 画质提升（#3413，同 iOS 同名项四档）：标准（缺省）/ 2D 游戏专用 / 锐利放大（EASU）/ FSR 锐化放大。存 display/scaling_filter，
+        //   游戏进程开局时读（MainActivity → NativeBridge.configureScalingFilter）；旧「高画质 / 更省电」按 ScalingFilter.index 迁过来
+        android.widget.LinearLayout qualityRow = new android.widget.LinearLayout(this);
+        qualityRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        TextView qualityLabel = new TextView(this);
+        qualityLabel.setText(R.string.scaling_filter); qualityLabel.setTextColor(0xFFFFFFFF);
+        qualityRow.addView(qualityLabel);
+        android.widget.Spinner quality = new android.widget.Spinner(this);
+        android.widget.ArrayAdapter<CharSequence> qualityItems = android.widget.ArrayAdapter.createFromResource(this,
+            R.array.scaling_filter_labels, android.R.layout.simple_spinner_item);
+        qualityItems.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        quality.setAdapter(qualityItems);
+        quality.setSelection(ScalingFilter.index(display.getString(ScalingFilter.PREF, null), display.getBoolean(ScalingFilter.LEGACY_PREF, false)));
+        quality.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(android.widget.AdapterView<?> parent, android.view.View view, int which, long id) {
+                String value = ScalingFilter.value(which);
+                if (!value.equals(display.getString(ScalingFilter.PREF, null)))
+                    display.edit().putString(ScalingFilter.PREF, value).remove(ScalingFilter.LEGACY_PREF).apply();
+            }
+            @Override public void onNothingSelected(android.widget.AdapterView<?> parent) { }
+        });
+        qualityRow.addView(quality);
+        appSection.addView(qualityRow);
         android.widget.TextView qualityNote = new android.widget.TextView(this);
-        qualityNote.setText(R.string.quality_note); qualityNote.setTextColor(0xFFB0B0B0); qualityNote.setTextSize(12);
+        qualityNote.setText(R.string.scaling_filter_note); qualityNote.setTextColor(0xFFB0B0B0); qualityNote.setTextSize(12);
         appSection.addView(qualityNote);
         // App 界面语言（UiLanguageSettings，同 iOS「界面语言」）：七项，重开 App 后生效（下面那句常驻提示，选了再弹一次）
         Button uiLanguage = new Button(this);
@@ -898,6 +912,15 @@ public final class LibraryActivity extends Activity {
         return "mod";
     }
 
+    private static String pickedName(android.content.ContentResolver cr, android.net.Uri uri) {
+        try (android.database.Cursor c = cr.query(uri, new String[] {android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToNext() && c.getString(0) != null) return c.getString(0);
+        } catch (RuntimeException ignored) {
+            // Provider without a display name: staged as .bin (not .s2asave), so the service's message is still right.
+        }
+        return null;
+    }
+
     private void show(String text) { status.setText(text); status.setVisibility(android.view.View.VISIBLE); }
 
     /** GPU 就绪检查：设备档案 + capprobe 判定，一页文本，可复制。 */
@@ -1185,6 +1208,17 @@ public final class LibraryActivity extends Activity {
         });
     }
 
+    private CheckBox fpsItem(android.content.SharedPreferences display, String key, int label) {
+        CheckBox box = new CheckBox(this);
+        box.setText(label);
+        box.setTextColor(0xFFFFFFFF);
+        box.setChecked(display.getBoolean(key, true));
+        box.setOnCheckedChangeListener((button, checked) -> {
+            if (display.getBoolean(key, true) != checked) display.edit().putBoolean(key, checked).apply();
+        });
+        return box;
+    }
+
     @Override protected void onResume() {
         super.onResume();
         fpsOverlay.setChecked(getSharedPreferences("display", MODE_PRIVATE).getBoolean("fps", false));
@@ -1192,6 +1226,7 @@ public final class LibraryActivity extends Activity {
         // 回到页面先收起上一轮的状态行（启动中、切换等待、诊断已导出、导入结果…），再重新扫描。
         status.setVisibility(android.view.View.GONE);
         importLines.clear();
+        relaunch.ifAsked();   // 上一局要求重新起局（LibraryRelaunch；新建或 onNewIntent 之后都走到这里；取一次就从 intent 上摘掉）
         if (shelf != null) shelf.refreshPlaytime();   // 刚玩完回来：重读游玩时间
         if (library != null) {
             boolean receive = getIntent().hasExtra(EXTRA_IMPORT_RECEIVE);
@@ -1251,9 +1286,14 @@ public final class LibraryActivity extends Activity {
             show(getString(R.string.import_save_select_game));
             return;
         }
-        pendingSaveTitle = title;
-        startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
-            .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), PICK_SAVE);
+        new android.app.AlertDialog.Builder(this).setTitle(R.string.import_save)
+            .setItems(new CharSequence[] {getString(R.string.import_save_pick_file), getString(R.string.import_save_pick_folder)},
+                (dialog, which) -> {
+                    pendingSaveTitle = title;
+                    startActivityForResult(which == 0
+                        ? new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                        : new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), which == 0 ? PICK_SAVE : PICK_SAVE_TREE);
+                }).show();
     }
 
     private java.io.File saveStaging() { return new java.io.File(getCacheDir(), "save-import"); }
@@ -1384,19 +1424,39 @@ public final class LibraryActivity extends Activity {
 
     private static void discardSave(java.nio.file.Path path) {
         if (path == null) return;
-        try { java.nio.file.Files.deleteIfExists(path); }
-        catch (java.io.IOException error) { android.util.Log.w("S2Arm", "Save import staging cleanup failed", error); }
+        SaveArchive.deleteTree(path);
     }
 
-    private void inspectSave(String title, android.net.Uri uri) {
+    private void inspectSave(String title, android.net.Uri uri) { inspectSave(title, uri, false); }
+
+    private void inspectSaveFolder(String title, android.net.Uri tree) { inspectSave(title, tree, true); }
+
+    private void inspectSave(String title, android.net.Uri uri, boolean folder) {
         importSaveButton.setEnabled(false);
         show(getString(R.string.import_save_reading));
         new Thread(() -> {
             java.nio.file.Path staged = null;
             try {
-                try (java.io.InputStream input = getContentResolver().openInputStream(uri)) {
-                    if (input == null) throw new java.io.IOException("save_open");
-                    staged = SaveArchive.stage(saveStaging().toPath(), input, -1);
+                if (folder) {
+                    java.util.Map<String, String> ids = new java.util.HashMap<>();
+                    java.util.Set<String> dirs = new java.util.LinkedHashSet<>();
+                    GameLibrary.walk(getContentResolver(), uri, ids, dirs);
+                    java.util.List<String> files = new java.util.ArrayList<>();
+                    for (String path : ids.keySet()) if (!dirs.contains(path)) files.add(path);
+                    staged = SaveArchive.stageFolder(saveStaging().toPath(), dirs, files, rel -> {
+                        String id = ids.get(rel);
+                        if (id == null) throw new java.io.IOException("save_open");
+                        java.io.InputStream input = getContentResolver().openInputStream(
+                            android.provider.DocumentsContract.buildDocumentUriUsingTree(uri, id));
+                        if (input == null) throw new java.io.IOException("save_open");
+                        return input;
+                    });
+                } else {
+                    try (java.io.InputStream input = getContentResolver().openInputStream(uri)) {
+                        if (input == null) throw new java.io.IOException("save_open");
+                        staged = SaveArchive.stage(saveStaging().toPath(), input, -1,
+                            SaveArchive.extension(pickedName(getContentResolver(), uri)));
+                    }
                 }
                 SaveImport.Preview preview = saveImport().inspect(title, staged);
                 runOnUiThread(() -> {
@@ -1415,8 +1475,9 @@ public final class LibraryActivity extends Activity {
     }
 
     private void confirmSave(SaveImport.Preview preview) {
-        StringBuilder message = new StringBuilder(getString(R.string.import_save_summary,
-            label(preview.title), preview.files, preview.bytes));
+        StringBuilder message = new StringBuilder(preview.community
+            ? getString(R.string.import_save_community_summary, label(preview.title), preview.files, preview.bytes)
+            : getString(R.string.import_save_summary, label(preview.title), preview.files, preview.bytes));
         for (Object warning : preview.warnings) message.append("\n\n").append(warning);
         boolean[] confirmed = {false};
         android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
@@ -1442,7 +1503,10 @@ public final class LibraryActivity extends Activity {
             try {
                 SaveImport.Receipt receipt = saveImport().restore(preview);
                 runOnUiThread(() -> {
-                    if (!isDestroyed()) show(getString(R.string.import_save_done, receipt.files));
+                    if (isDestroyed()) return;
+                    show(receipt.pending
+                        ? getString(R.string.import_save_pending_done, label(receipt.title), receipt.files)
+                        : getString(R.string.import_save_done, receipt.files));
                 });
             } catch (java.io.IOException | BootContract.BadGame | RuntimeLibrary.Rejected | RuntimeException | LinkageError error) {
                 runOnUiThread(() -> { if (!isDestroyed()) showSaveError(error); });
@@ -1567,11 +1631,13 @@ public final class LibraryActivity extends Activity {
                 else { SaveExport.discard(export); show(getString(R.string.export_save_cancelled)); }
             }
         }
-        if (request == PICK_SAVE) {
+        if (request == PICK_SAVE || request == PICK_SAVE_TREE) {
             String title = pendingSaveTitle;
             pendingSaveTitle = null;
-            if (title != null && result == RESULT_OK && data != null && data.getData() != null)
-                inspectSave(title, data.getData());
+            if (title != null && result == RESULT_OK && data != null && data.getData() != null) {
+                if (request == PICK_SAVE) inspectSave(title, data.getData());
+                else inspectSaveFolder(title, data.getData());
+            }
         }
     }
 

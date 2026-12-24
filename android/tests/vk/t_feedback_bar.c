@@ -31,7 +31,8 @@ VkResult nvn_plat_vk_surface_create(VkInstance i,void *w,VkSurfaceKHR *s){(void)
 int nvn_plat_window_size(void *w,uint32_t *x,uint32_t *y){(void)w;(void)x;(void)y;return 0;}
 void nvn_plat_safepoint(void){}
 int nvn_plat_flag(const char *n,int d){if(!strcmp(n,"nvk_dq"))return dq_mode;if(!strcmp(n,"nvk_desc_memo"))return desc_memo;return d;}
-void nvn_plat_log(int l,const char *c,const char *s){(void)l;fprintf(stderr,"[%s] %s\n",c?c:"",s?s:"");}
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
+void nvn_plat_log(int l,const char *c,const char *s){(void)l;s2a_test_logf("[%s] %s\n",c?c:"",s?s:"");}
 static void done(void *u,const nvn_gpu_done *d){(void)u;REQUIRE(d->status==NVN_GPU_DONE_OK);}
 static nvn_gpu_shader shader(const char *dir,const char *name,nvn_gpu_stage stage,const nvn_gpu_layout *layout) {
     char path[1024];REQUIRE(snprintf(path,sizeof path,"%s/%s.spv",dir,name)<(int)sizeof path);
@@ -55,8 +56,9 @@ static void begin_pass(nvn_gpu_cmd c,nvn_gpu_view view,int load) {
 enum { C_BORROW, C_BARRIER, C_CLEAR, C_THREE, C_REPASS, C_XCLEAR, C_CLEAR_OTHER, C_LOAD_CLEAR, C_PARTIAL, C_MIXED, C_DEPTH, C_ALT, C_CS, C_BAD_CLEAR, C_STENCIL, C_COLLIDE_ONE, C_EVICT_OLD, C_EVICT_UNKNOWN, C_EVICT_WRITTEN, C_N };
 static const char *const names[C_N]={"borrow","barrier","clear","three","repass","xclear","clear-other","load-clear","partial-clear","mixed-clear","depth-clear","snap-recopy","compute-write","invalid-clear","stencil-clear","collide-one","evict-old","evict-unknown","evict-written"};
 static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
-    observer_reset();begins=0;ncases++;
+    observer_stop();begins=0;ncases++;
     nvn_gpu_open_desc od={0};od.host_device=device;od.app_label="feedback-bar";GPU(nvn_gpu_open(&od,&err));
+    observer_reset();
     printf("feedback-bar begin dq=%d case=%s\n",dq_mode,names[which]);
     const int mixed = which == C_MIXED;
     observed_expect_samples = mixed ? 2 : 1;
@@ -218,7 +220,7 @@ static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
         REQUIRE(rc.code == NVN_GPU_E_ARG && strstr(err.why,"clear_rect"));
     }
     nvn_gpu_view_release(att); nvn_gpu_tex_release(image);
-    nvn_gpu_buf_release(rb,NULL,NULL);nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(5000000000ull,&err));
+    nvn_gpu_buf_release(rb,NULL,NULL);nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));
     REQUIRE(observed_early_destroy==0);
 }
 int main(int argc,char **argv) {

@@ -16,6 +16,112 @@ using S2A.OnPhone.Common;
 namespace S2A.OnPhone.Extract;
 
 
+// ---------------- Frostbite 数据卷 *.cas（graphics/tools/shbake/frostbite_cas.py 同一套规则，12-21 #3315） ----------------
+// 块头 8 字节 {原长 u32 大端, 压缩码, 0x70 | 压缩长高 4 位, 压缩长低 16 位 u16 大端}；块链之间夹裸数据。认块不看压缩码：不压缩（压缩长 = 原长）
+//   或载荷开头是 Oodle 块头 / zstd 帧头 / zlib 头。按文件顺序解开首尾相接，分窗（与上一窗重叠）交给 Visit。
+static class FrostbiteCas
+{
+    public const string EXT = ".cas";
+    const long MAXRAW = 1L << 24, PROBE = 4L << 20; const int PROBE_RUN = 4;
+    internal static long WIN = 128L << 20, OVL = 16L << 20;   // 同 frostbite_cas.WIN / OVL
+    static readonly byte[] ZSTD = { 0x28, 0xb5, 0x2f, 0xfd };
+    public static readonly string[] NAMES = { "", "raw", "oodle", "zstd", "zlib" };
+    public const int RAW = 1, OODLE = 2, ZST = 3, ZLIB = 4;
+    // o 处的块 → (种类, 原长, 压缩长)；不像块头 → 种类 0
+    public static (int k, long raw, long cl) Kind(Mem m, long o, long n)
+    {
+        if (o + 8 > n) return (0, 0, 0);
+        long raw = m.U32BE(o); int fl = m.U8(o + 5); long cl = (long)(fl & 0x0F) << 16 | m.U16BE(o + 6);
+        if ((fl & 0xF0) != 0x70 || raw <= 0 || raw > MAXRAW || cl == 0 || o + 8 + cl > n) return (0, 0, 0);
+        if (cl == raw) return (RAW, raw, cl);
+        if (UePak.OODLE_HEADS.Any(h => m.Eq(o + 8, h))) return (OODLE, raw, cl);
+        if (m.Eq(o + 8, ZSTD)) return (ZST, raw, cl);
+        int b0 = m.U8(o + 8), b1 = cl >= 2 ? m.U8(o + 9) : -1;
+        if (b1 >= 0 && (b0 & 0x0F) == 8 && ((b0 << 8) | b1) % 31 == 0) return (ZLIB, raw, cl);
+        return (0, 0, 0);
+    }
+    static bool Pair(Mem m, long o, long n)
+    {
+        var k = Kind(m, o, n);
+        if (k.k == 0) return false;
+        long q = o + 8 + k.cl;
+        return q == n || Kind(m, q, n).k != 0;
+    }
+    // 同 frostbite_cas._HDR.search(m, from, end)：首字节 0 / 1、第 6 字节高 4 位 0x7 的下一处（6 字节都在 end 内）；没有 → -1
+    static long NextHdr(Mem m, long from, long end)
+    {
+        const long CH = 16L << 20;
+        for (long a = from; a + 6 <= end; a += CH)
+        {
+            long b = Math.Min(end, a + CH + 5); var sp = m.Span(a, b);
+            for (int i = 0; i + 6 <= sp.Length; i++) if (sp[i] <= 1 && (sp[i + 5] & 0xF0) == 0x70) return a + i;
+        }
+        return -1;
+    }
+    // 按文件顺序 → (是块, 偏移, 种类, 原长, 压缩长) / (裸数据, 偏移, 0, 0, 长)；块链上块头像就认（资源末块后面紧跟裸数据），只有裸数据之后的续走处要两块连得上
+    public static IEnumerable<(bool blk, long o, int k, long raw, long cl)> Walk(Mem m, long n)
+    {
+        long o = 0;
+        while (o < n)
+        {
+            var k = Kind(m, o, n);
+            if (k.k != 0) { yield return (true, o, k.k, k.raw, k.cl); o += 8 + k.cl; continue; }
+            long s = o, r = NextHdr(m, o + 1, n);
+            while (r >= 0 && !Pair(m, r, n)) r = NextHdr(m, r + 1, n);
+            o = r >= 0 ? r : n;
+            yield return (false, s, 0, 0, o - s);
+        }
+    }
+    public static bool Recognize(string name, Mem m, long n)
+    {
+        if (!name.EndsWith(EXT, StringComparison.OrdinalIgnoreCase)) return false;
+        long end = Math.Min(n, PROBE);
+        for (long r = NextHdr(m, 0, end); r >= 0; r = NextHdr(m, r + 1, end))
+        {
+            long o = r; int run = 0;
+            while (run < PROBE_RUN && o < n) { var k = Kind(m, o, n); if (k.k == 0) break; run++; o += 8 + k.cl; }
+            if (run == PROBE_RUN || (run > 0 && o == n)) return true;
+        }
+        return false;
+    }
+    public static byte[] Decode(Mem m, (bool blk, long o, int k, long raw, long cl) b, Func<byte[], long, byte[]> oodle, Func<byte[], long, byte[]> zstd)
+    {
+        var p = m.Bytes(b.o + 8, b.o + 8 + b.cl);
+        byte[] r = b.k == RAW ? p : b.k == OODLE ? oodle(p, b.raw) : b.k == ZST ? zstd(p, b.raw) : Inflater.Decompress(p, Inflater.Zlib);
+        if (r == null || r.Length != b.raw) throw new PyValueError($"Frostbite cas：{Py.Hx(b.o)} 处的块解出 {r?.Length ?? 0} 字节，要 {b.raw}");
+        return r;
+    }
+    // 按文件顺序解开首尾相接，每攒够 WIN 字节交出一窗（与上一窗重叠 OVL）；stat 记各种类块数 / 裸数据字节
+    public static IEnumerable<byte[]> Windows(Mem m, long n, Func<byte[], long, byte[]> oodle, Func<byte[], long, byte[]> zstd, Action<string, long> stat)
+    {
+        var buf = new List<byte[]>(); long size = 0; byte[] tail = Array.Empty<byte>();
+        foreach (var it in Walk(m, n))
+        {
+            byte[] b;
+            if (it.blk)
+            {
+                // 同 frostbite_cas.windows：链尾块（Pair 判否）解不开按裸数据收（卷里旧数据恰好带像样的块头）；两块连得上的块解不开照旧抛
+                try { b = Decode(m, it, oodle, zstd); stat($"Frostbite cas 块（{NAMES[it.k]}）", 1); }
+                catch (Exception e) when ((e is PyValueError || e is ZlibError) && !Pair(m, it.o, n)) { b = m.Bytes(it.o, it.o + 8 + it.cl); stat("Frostbite cas 链尾块解不开（按裸数据）", 1); }
+            }
+            else { b = m.Bytes(it.o, it.o + it.cl); stat("Frostbite cas 裸数据（字节）", b.Length); }
+            buf.Add(b); size += b.Length;
+            if (size >= WIN)
+            {
+                var d = Cat(tail, buf); yield return d;
+                tail = OVL > 0 ? d.AsSpan((int)Math.Max(0, d.Length - OVL)).ToArray() : Array.Empty<byte>(); buf.Clear(); size = 0;
+            }
+        }
+        if (buf.Count > 0) yield return Cat(tail, buf);
+    }
+    static byte[] Cat(byte[] tail, List<byte[]> buf)
+    {
+        var d = new byte[tail.Length + buf.Sum(x => (long)x.Length)]; Buffer.BlockCopy(tail, 0, d, 0, tail.Length); long at = tail.Length;
+        foreach (var x in buf) { Buffer.BlockCopy(x, 0, d, (int)at, x.Length); at += x.Length; }
+        return d;
+    }
+}
+
 // ---------------- SARC（nxfmt.sarc_members） ----------------
 static class Sarc
 {
@@ -186,7 +292,7 @@ static class Pkz
     }
 }
 
-// ---------------- 厂商归档（telltale / volition_vpp / idtech_idcl / kitpak / hgpak） ----------------
+// ---------------- 厂商归档（telltale / volition_vpp / idtech_idcl / ue3pkg / kitpak / hgpak） ----------------
 static class Vendor
 {
     static readonly byte[][] TT = { "NCTT"u8.ToArray(), "ZCTT"u8.ToArray(), "ECTT"u8.ToArray(), "4ATT"u8.ToArray() };
@@ -196,6 +302,7 @@ static class Vendor
         foreach (var m in TT) if (d.Eq(0, m)) return "telltale";
         if (d.N >= 0x28 && d.U32(0) == VPP_MAGIC && d.U32(4) == 10) return "volition_vpp";
         if (d.N >= 8 && d.Eq(0, "IDCL"u8) && d.U32(4) == 12) return "idtech_idcl";
+        if (d.N >= 4 && d.Eq(0, UE3_TAG) && Ue3Chain(d) != null) return "ue3pkg";   // 大文件的 0x80 字节探头认不出它：big_split 另用 Ue3File 按段头判
         return null;
     }
     /// 认出的归档 → 成员（目录先整个核完、越界就抛；内容逐个解）；加密 / 不支持返回 null
@@ -203,6 +310,7 @@ static class Vendor
     {
         "telltale" => TelltaleMembers(d),
         "volition_vpp" => VppMembers(d),
+        "ue3pkg" => Ue3Members(d, oodle),
         _ => IdclMembers(d, oodle),
     };
 
@@ -296,6 +404,76 @@ static class Vendor
                 else yield return (e.nm, d.Bytes(data + e.so, data + e.so + e.ul));
             }
         }
+    }
+
+    // UE3 式包（graphics/tools/shbake/ue3pkg.py 同一套规则，12-17 #3288）：不压缩的包头 + 首尾相接到文件尾的压缩段，
+    //   段头 {标签, 块长, 压缩总长, 原文总长} + 每块 {压缩长, 原长} + 各块字节，字段宽 u32 / u64；块用游戏自带 Oodle 解（手机上没有 → 读不了、具名报）
+    static readonly byte[] UE3_TAG = { 0xc1, 0x83, 0x2a, 0x9e };
+    // get(偏移, 长) 取字节：整读的包（Mem）或按需读盘（RomFile，只读段头与块表、跳过块数据：big_split 判大文件，同 ue3pkg.chain_file）；n = 文件长
+    static (List<(long, long)> bl, long q, long e)? Ue3Seg(Func<long, long, Mem> get, long n, long p, int w)
+    {
+        if (p + 4 * w > n) return null;
+        var h = get(p, 4 * w);
+        ulong R(Mem m, long o) => w == 8 ? m.U64(o) : m.U32(o);
+        ulong tag = R(h, 0), bs = R(h, w), cs = R(h, 2 * w), us = R(h, 3 * w);
+        if (tag != 0x9E2A83C1 || bs < 0x1000 || bs > 1 << 24 || cs == 0 || cs > (ulong)n || us == 0 || us > 1UL << 31) return null;
+        long nb = (long)((us + bs - 1) / bs), q = p + 4 * w;
+        if (q + 2L * w * nb > n) return null;
+        var t = get(q, 2L * w * nb);
+        var bl = new List<(long, long)>(); ulong sc = 0, su = 0;
+        for (long i = 0; i < nb; i++)
+        {
+            ulong c = R(t, 2 * w * i), u = R(t, 2 * w * i + w);
+            if (u == 0 || u > bs || c == 0) return null;
+            sc += c; su += u; bl.Add(((long)c, (long)u));
+        }
+        if (sc != cs || su != us) return null;
+        long e = q + 2L * w * nb + (long)cs;
+        return e <= n ? (bl, q + 2L * w * nb, e) : null;
+    }
+    // 段链可能的起点：0（整文件就是压缩段、没有包头），再按顺序是包头之后各处标签（head = 开头那段字节）
+    static IEnumerable<long> Ue3Starts(Mem head) { yield return 0; for (long s = head.Find(UE3_TAG, 1); s >= 0; s = head.Find(UE3_TAG, s + 1)) yield return s; }
+    static (long hl, List<(long q, List<(long, long)> bl)> segs)? Ue3Walk(Func<long, long, Mem> get, long n, IEnumerable<long> starts)
+    {
+        foreach (long s in starts)
+            foreach (int w in new[] { 4, 8 })
+            {
+                long p = s; var segs = new List<(long, List<(long, long)>)>();
+                while (p < n)
+                {
+                    var r = Ue3Seg(get, n, p, w);
+                    if (r is null) break;
+                    segs.Add((r.Value.q, r.Value.bl)); p = r.Value.e;
+                }
+                // 首块是 Oodle 块头才算（unreal_pak.OODLE_HEADS 同族）：同布局的纹理缓存 *.tfc 走别的压缩（0100D560102C8000 / 0100DE70085E8000 真包量过），不认、照旧盲扫
+                if (segs.Count > 0 && p == n) { var b = get(segs[0].Item1, 2); return UePak.OODLE_HEADS.Any(x => b.Eq(0, x)) ? (s, segs) : null; }
+            }
+        return null;
+    }
+    static (long hl, List<(long q, List<(long, long)> bl)> segs)? Ue3Chain(Mem d) =>
+        d.Eq(0, UE3_TAG) ? Ue3Walk((o, k) => d.Sub(o, o + k), d.N, Ue3Starts(d)) : null;
+    const long UE3_SCAN = 1 << 18;   // 按需读盘时只在开头这么多字节里找段链起点（真包的包头 0x7e9 字节），同 ue3pkg.SCAN
+    /// <summary>大文件（big_split）：是不是按块 Oodle 压缩的 UE3 式包，只读段头与块表（同 ue3pkg.chain_file）</summary>
+    public static bool Ue3File(RomFile f)
+    {
+        var head = Mem.Of(f.Read(0, Math.Min(f.Size, UE3_SCAN)));
+        return head.Eq(0, UE3_TAG) && Ue3Walk((o, k) => Mem.Of(f.Read(o, k)), f.Size, Ue3Starts(head)) != null;
+    }
+    static IEnumerable<(string, byte[])> Ue3Members(Mem d, Func<byte[], long, byte[]> oodle)
+    {
+        var c = Ue3Chain(d) ?? throw new PyValueError("UE3 式包：压缩段链走不到文件尾");
+        var outl = new List<byte[]> { d.Bytes(0, c.hl) };
+        foreach (var (q0, bl) in c.segs)
+        {
+            long q = q0;
+            foreach (var (cl, ul) in bl)
+            {
+                var b = oodle(d.Bytes(q, q + cl), ul);
+                if (b == null || b.Length != ul) throw new PyValueError($"UE3 式包：0x{q:x} 处的块解出 {(b?.Length ?? 0)} 字节，要 {ul}");
+                outl.Add(b); q += cl;
+            }
+        }
+        return new List<(string, byte[])> { ("ue3pkg", Py.Cat(outl)) };   // 同 Python 版先整个解完再交出（解不开不计「ue3pkg」）
     }
 
     // id Tech

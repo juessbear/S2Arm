@@ -555,6 +555,20 @@ The script names the device explicitly, never clears logcat and touches only
 `native/module.c` mapping is also host-tested (`tests/module_test.c`; pass
 `<dir> <name>` to map real rewriter output on the host).
 
+## Replay scheduling defaults / 回放调度缺省值
+
+安卓调试入口打开时可用以下开关排障。发布包使用缺省值。
+
+| 开关 | 缺省行为 | 调试对照 |
+| --- | --- | --- |
+| `S2A_DEBUG_CAPACITY_AFFINITY` | 三档且最高档只有一核时，主线程和录制线程保留系统允许的核集合 | 显式指定 `split`、`split2`、`top2grp`、`0` 或 `1` |
+| `debug.s2a.adpf_target_win` | 以近 5 秒最短帧周期计算目标 | `0` 按当前帧计算 |
+| `debug.s2a.nvk_split_dispatch` | 计算派发确实录入并关闭图形通道后，在安全边界交段。须达到常规笔数且至少 64 笔，每帧最多一次 | `0` 关闭派发后交段 |
+| `debug.s2a.nvk_split_seg_draws` | 同段累计 600 笔后，在允许续绘的通道内交段，沿用通道切段上限和保留票检查 | `0` 关闭累计笔数切段，保留单通道长遍切段 |
+| `debug.s2a.nvk_split_idle_pass` | `0`，关闭显卡空闲时的通道内提前交段 | `128` 恢复空闲交段 |
+| `debug.s2a.nvk_split_pass_occ` | 允许遮挡计数跨段，仍检查附件反馈和变换捕获 | `0` 排除已用遮挡计数的会话 |
+| `debug.s2a.nvk_dq_pub_batch` | 会话初始化时锁存开关，同一生产者最多合批 32 条小状态命令，绘制、提交和清空前发布 | `0` 逐条发布 |
+
 ## Vulkan presentation (render thread)
 
 `native/presenter.cpp` owns the Vulkan device, swapchain and frame loop on a
@@ -624,6 +638,18 @@ Measured 2026-10-22:
 The first version built rotated swapchains in the rotated extent (2712×1220 with
 ROTATE_90). A clear colour could not show that; the markers would have. Android 17
 also has one more platform signal handler without `SA_ONSTACK` (45) than Android 15.
+
+## Vulkan synchronization / 屏障与渲染通道同步
+
+下列开关在安卓缺省为 `1`，鸿蒙和其他宿主缺省为 `0`。调试包可在开启会话前将任一项设为 `0` 单独排障，清除属性恢复平台缺省值。
+
+| 调试属性 | 开启时 | 设为 `0` |
+| --- | --- | --- |
+| `debug.s2a.nvk_barrier_opt` | 整图换底合并各级拷贝，按消费阶段收窄传输和游戏屏障，派发或绘制前补齐所需同步 | 逐级逐层拷贝，恢复全屏障，同时停用拆分发布 |
+| `debug.s2a.nvk_barrier_dedup` | 同一命令缓冲只去掉紧邻且相同的单条内存屏障 | 逐条下发 |
+| `debug.s2a.nvk_cs_publish_split` | 开启屏障收窄时，单独发布计算和传输写，遇到待同步图形存储写或未知位回退全屏障 | 含 INVALIDATE_SHADER 的屏障恢复全屏障，定向 nvn_gpu_compute_to_graphics() 与其他窄路径不变 |
+| `debug.s2a.nvk_pd_reopen_exact` | 片元前阶段按实际读取图像的写入代次判断是否重开通道，后续绘制仍检查待同步的写 | 按待同步写入类别保守重开 |
+| `debug.s2a.nvk_pd_seg_inherit` | 连续串行回放段交接待同步状态，重叠录制或插入其他提交时取消交接或补屏障 | 每段开始按此前全部写入待同步处理 |
 
 ## Physical gamepad mapping
 

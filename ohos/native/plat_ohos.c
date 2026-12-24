@@ -171,9 +171,8 @@ int s2a_gfx_mode(void) {
 }
 // The selection is frozen before relocation; until then the mode is not settled (direct_prompt.c waits on it).
 int s2a_gfx_mode_settled(void) { return s2a_direct_selection_current() != NULL; }
-// hle_nvn.c reports each present to Android's GPU-turbo controller (android/native/gpu_turbo.c); OHOS has no
-// KGSL turbo, the system schedules from QoS / Game Service Kit hints (host/performance_ohos.cpp).
-void s2a_android_frame_note(void) {}
+// rp_present.c 的上屏帧率行（android/native/present_fps.c）：鸿蒙读数走回放层分时行，这里空桩
+void s2a_present_fps_note(int path) { (void)path; }
 
 // The shared NVN frontend's bootstrap (hle_nvn.c HLE_FORCE); NULL when the frontend is not linked.
 extern void *h_nvnBootstrapLoader(const char *name) __attribute__((weak));
@@ -195,6 +194,11 @@ uint64_t s2a_direct_lookup(const char *name) {
             if (f) return (uint64_t)(uintptr_t)sw_xstack_wrap(name, f);
         }
     }
+    {   // B′ GL 直通：egl* / gl* 交 GLES 层（同安卓 direct_session.c，规则见 android/native/gfx_plat/gles_host.c）
+        extern uint64_t s2a_gles_direct_lookup(const char *name);   // gfx_plat/gles_host.c（平台壳不引图形内部头，同上面几处就地声明）
+        const uint64_t gl = s2a_gles_direct_lookup(name);
+        if (gl) return gl;
+    }
     const struct s2a_direct_selection *selection = s2a_direct_selection_current();
     if (!selection || selection->mode != 1 || !name) return 0;
     if (strcmp(name, "nvnBootstrapLoader")) return 0;
@@ -208,6 +212,11 @@ uint64_t s2a_direct_lookup(const char *name) {
     if (s2a_nvn_set_xwrap) s2a_nvn_set_xwrap(sw_xstack_wrap);
     // 与 gfxmode.c 一样经切栈桩交给游戏：宿主实现不跑在游戏的小栈上。
     return (uint64_t)(uintptr_t)sw_xstack_wrap(name, (void *)h_nvnBootstrapLoader);
+}
+// 装载器找遍之后（runtime/src/loader.c）：GL 直通的 _gl* / _egl* 与 gl* 核心名空实现（同安卓 direct_session.c）
+uint64_t s2a_direct_stub(const char *name) {
+    extern uint64_t s2a_gles_direct_stub(const char *name);   // gfx_plat/gles_host.c
+    return s2a_gles_direct_stub(name);
 }
 // No Apple tail region on OHOS: callers fall back to their own anonymous mappings.
 void *s2a_tail_map(uint64_t len, int user, int prot) { (void)len; (void)user; (void)prot; return NULL; }

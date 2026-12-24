@@ -8,7 +8,7 @@ int s2a_idle_sig_wanted(void) __attribute__((weak));
 void s2a_idle_note_sig(uint64_t sig, int ok) __attribute__((weak));
 
 enum { ISIG_SLOTS = 3, ISIG_MAX = 64, ISIG_BYTES = ISIG_MAX * ISIG_MAX * 4 };
-struct isig_slot { VkBuffer buf; VkDeviceMemory mem; void *map; uint64_t seq; uint32_t w, h; int pending; };
+struct isig_slot { VkBuffer buf; VkDeviceMemory mem; void *map; VkMemoryPropertyFlags flags; uint64_t seq; uint32_t w, h; int pending; };
 static struct {
     VkImage img; VkDeviceMemory mem; uint32_t w, h, levels;   // 链第 0 级尺寸（源的一半）与级数
     struct isig_slot s[ISIG_SLOTS];
@@ -20,14 +20,32 @@ static int isig_slot_open(struct isig_slot *sl) {
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = ISIG_BYTES, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
     if (vkCreateBuffer(g.d, &bi, NULL, &sl->buf) != VK_SUCCESS) { sl->buf = VK_NULL_HANDLE; return 0; }
     VkMemoryRequirements req; vkGetBufferMemoryRequirements(g.d, sl->buf, &req);
-    uint32_t type = s2a_vk_memory_type(g.dev, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, NULL);
-    VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = type};
-    if (type == UINT32_MAX || ma_alloc(g.d, &ai, &sl->mem, NVK_MA_OTHER) != VK_SUCCESS ||
-        vkBindBufferMemory(g.d, sl->buf, sl->mem, 0) != VK_SUCCESS || vkMapMemory(g.d, sl->mem, 0, ISIG_BYTES, 0, &sl->map) != VK_SUCCESS) {
-        vkDestroyBuffer(g.d, sl->buf, NULL); if (sl->mem) vkFreeMemory(g.d, sl->mem, NULL);
-        memset(sl, 0, sizeof *sl); return 0;
+    // 优先缓存读回。缓存堆分配/映射失败也能退到原先的 coherent 类型。
+    const VkMemoryPropertyFlags prefer[] = {VK_MEMORY_PROPERTY_HOST_CACHED_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0};
+    uint32_t bits = req.memoryTypeBits;
+    for (unsigned k = 0; k < sizeof prefer / sizeof prefer[0]; ++k) {
+        uint32_t type = s2a_vk_memory_type(g.dev, bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | prefer[k], &sl->flags);
+        if (type == UINT32_MAX) continue;
+        bits &= ~(1u << type);
+        VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex = type};
+        VkDeviceMemory mem;
+        if (ma_alloc(g.d, &ai, &mem, NVK_MA_OTHER) != VK_SUCCESS) continue;
+        // 每槽独占一笔分配。映射整笔，非一致内存的失效区间可一直覆盖到分配末尾。
+        void *map;
+        if (vkMapMemory(g.d, mem, 0, VK_WHOLE_SIZE, 0, &map) == VK_SUCCESS) {
+            if (vkBindBufferMemory(g.d, sl->buf, mem, 0) == VK_SUCCESS) {
+                sl->mem = mem; sl->map = map;
+                return 1;
+            }
+            vkUnmapMemory(g.d, mem);
+            vkFreeMemory(g.d, mem, NULL);
+            break;  // 绑定失败后不再用同一缓冲重试
+        }
+        vkFreeMemory(g.d, mem, NULL);
     }
-    return 1;
+    vkDestroyBuffer(g.d, sl->buf, NULL);
+    memset(sl, 0, sizeof *sl);
+    return 0;
 }
 
 static void isig_chain_close(void) {
@@ -53,9 +71,18 @@ static int isig_any_pending(void) {
 }
 
 // 源 w×h → 链第 0 级 ceil(w/2)×ceil(h/2)，一直对半到两边都 ≤ 64
+// 链里下一级的边长：同 Vulkan 的 mip 尺寸 max(1, d >> l)，向下取整。原先对半向上取整，奇数边上每级比图多出一行：
+//   1600x900 的源链第 0 级 800x450，第 2 级算成 113 高（图是 112）、第 4 级 29（图是 28），缩放拷贝与拷回都越界（#3323 校验层
+//   VUID-vkCmdBlitImage-srcOffset-00244 / dstOffset-00249、VUID-vkCmdCopyImageToBuffer-imageSubresource-07972）
+static inline uint32_t isig_half(uint32_t x) { return x > 1 ? x / 2 : 1; }
+// 第 0 级 w0 x h0 起，缩到两边都 ≤ ISIG_MAX 要几级
+static uint32_t isig_levels(uint32_t w0, uint32_t h0) {
+    uint32_t levels = 1;
+    for (uint32_t x = w0, y = h0; x > ISIG_MAX || y > ISIG_MAX; levels++) { x = isig_half(x); y = isig_half(y); }
+    return levels;
+}
 static int isig_chain_for(uint32_t w, uint32_t h) {
-    uint32_t w0 = (w + 1) / 2, h0 = (h + 1) / 2, levels = 1;
-    for (uint32_t x = w0, y = h0; x > ISIG_MAX || y > ISIG_MAX; levels++) { x = (x + 1) / 2; y = (y + 1) / 2; }
+    uint32_t w0 = (w + 1) / 2, h0 = (h + 1) / 2, levels = isig_levels(w0, h0);
     if (g_isig.img && g_isig.w == w0 && g_isig.h == h0) return 1;
     if (isig_any_pending()) return 0;   // 旧链可能还在在途的呈现段里用：这帧不录，等它们都完成
     isig_chain_close();
@@ -74,6 +101,17 @@ static int isig_chain_for(uint32_t w, uint32_t h) {
     return 1;
 }
 
+static uint64_t isig_hash(uint64_t h, const uint8_t *p, size_t n) {
+    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; }
+    return h;
+}
+// 限定 16 KiB 栈帧只在非缓存回退路径出现，避免在 WC 映射上逐字节串行取数。
+static __attribute__((noinline)) uint64_t isig_hash_uncached(uint64_t h, const void *map, size_t n) {
+    uint8_t copy[ISIG_BYTES];
+    memcpy(copy, map, n);
+    return isig_hash(h, copy, n);
+}
+
 // 上屏开头：已完成的签名按序号顺序读回、散列、交出
 static void idle_sig_collect(void) {
     if (!s2a_idle_note_sig) return;
@@ -85,14 +123,23 @@ static void idle_sig_collect(void) {
             if (sl->pending && sl->seq && sl->seq <= done && (!best || sl->seq < best->seq)) best = sl;
         }
         if (!best) return;
-        uint64_t h = 1469598103934665603ULL;   // FNV-1a 64，连尺寸一起散列
-        const uint32_t dim[2] = {best->w, best->h};
-        for (size_t i = 0; i < sizeof dim; i++) { h ^= ((const uint8_t *)dim)[i]; h *= 1099511628211ULL; }
-        const uint8_t *p = best->map; const size_t n = (size_t)best->w * best->h * 4;
-        for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; }
+        int ok = 1;
+        if (!(best->flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            VkMappedMemoryRange range = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                                         .memory = best->mem, .size = VK_WHOLE_SIZE};
+            ok = vkInvalidateMappedMemoryRanges(g.d, 1, &range) == VK_SUCCESS;
+        }
+        uint64_t h = 0;
+        if (ok) {
+            const uint32_t dim[2] = {best->w, best->h};
+            h = isig_hash(1469598103934665603ULL, (const uint8_t *)dim, sizeof dim);
+            const size_t n = (size_t)best->w * best->h * 4;
+            h = (best->flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ?
+                isig_hash(h, best->map, n) : isig_hash_uncached(h, best->map, n);
+        }
         best->pending = 0; best->seq = 0;
         g_isig.reported++;
-        s2a_idle_note_sig(h, 1);
+        s2a_idle_note_sig(h, ok);
     }
 }
 
@@ -130,7 +177,7 @@ static struct isig_slot *idle_sig_record(struct nvn_gpu_cmd_s *c, const nvn_gpu_
     vkCmdBlitImage(cb, st->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_isig.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
     for (uint32_t l = 1; l < g_isig.levels; l++) {
         isig_level_barrier(cb, l - 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        sw = dw; sh = dh; dw = (dw + 1) / 2; dh = (dh + 1) / 2;
+        sw = dw; sh = dh; dw = isig_half(dw); dh = isig_half(dh);
         VkImageBlit b2 = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l - 1, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1}};
         b2.srcOffsets[1] = (VkOffset3D){(int32_t)sw, (int32_t)sh, 1}; b2.dstOffsets[1] = (VkOffset3D){(int32_t)dw, (int32_t)dh, 1};
         vkCmdBlitImage(cb, g_isig.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_isig.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b2, VK_FILTER_LINEAR);

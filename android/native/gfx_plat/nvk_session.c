@@ -2,6 +2,9 @@
 #include "nvn_backend.h"
 #include "nvn_unimpl.h"
 #include "nvn_plat.h"
+#include "nvk_sync_lag.h"
+#include "nvn_dirty.h"
+#include "s2a_direct_host.h"
 #include "nvn_longframe.h"
 #include "rp_exec.h"
 #include "direct/vk_device.h"
@@ -83,7 +86,7 @@ double s2a_direct_vk_display_refresh(void);   // provider_nvk.c：窗口租约�
 
 const char *nvk_session_cache_dir(void) { return g_cache_dir[0] ? g_cache_dir : NULL; }
 
-int nvk_session_open(struct s2a_vk_device *dev, const char *cache_dir, char *why, size_t why_size) {
+static int session_open(struct s2a_vk_device *dev, const char *cache_dir, int gl, char *why, size_t why_size) {
     pthread_mutex_lock(&g_mu);
     if (g_ready) { pthread_mutex_unlock(&g_mu); return 0; }
     if (!nvn_vk_pipe_demand_quiescent()) {
@@ -93,6 +96,7 @@ int nvk_session_open(struct s2a_vk_device *dev, const char *cache_dir, char *why
     }
     snprintf(g_cache_dir, sizeof g_cache_dir, "%s", cache_dir ? cache_dir : "");
     nvn_gpu_open_desc d = {0}; d.host_device = dev; d.cache_dir = nvk_session_cache_dir(); d.app_label = "s2arm";
+    d.diag_dir = nvn_plat_dir(NVN_PLAT_DIR_DIAG);   // 诊断开关落盘目录（nvk_spv_dump）：平台层交给后端，后端不反查平台层
     nvn_gpu_err err = {0};
     nvn_gpu_rc rc = nvn_gpu_open(&d, &err);
     if (!nvn_gpu_ok(rc)) {
@@ -100,6 +104,16 @@ int nvk_session_open(struct s2a_vk_device *dev, const char *cache_dir, char *why
         pthread_mutex_unlock(&g_mu);
         return -1;
     }
+    if (gl) {   // GL 直通：没有 NVN 回放，下面的预热 / 写跟踪 / 首用管线线程都用不上
+        rp_present_external_only(1);
+        g_ready = 1;
+        __android_log_print(ANDROID_LOG_INFO, TAG, "nvk session: backend open for GL direct on %s (replay prewarm / write tracking / "
+                            "first-use pipeline threads not started; present accepts external images only)",
+                            dev && dev->driver_name[0] ? dev->driver_name : "?");
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+    rp_present_external_only(0);
     // Step 2D10-B1：与暂存池同节奏预建 C1 常驻 slab 并预触首 1 MiB（弱符号：不链回放层的宿主单测跳过）
     {
         extern int rp_draw_prewarm_c1(void) __attribute__((weak));
@@ -115,7 +129,16 @@ int nvk_session_open(struct s2a_vk_device *dev, const char *cache_dir, char *why
     //   16 页       207 次、12 毫秒、37 毫秒，10.9 帧
     //   64 页       54 次、2 毫秒、34 毫秒，11.1 帧
     // 块越大一次缺页后要重传的字节越多，但一次缺页加两次改保护的代价抵得上拷两百多 KB。debug.s2a.nvk_chunk_pages 可改（0 = 逐页）。
-    { extern void nvn_dirty_set_chunk_pages(uint32_t); extern void nvn_dirty_set_rearm_max_chunks(uint32_t); extern int nvn_dirty_log_configure(int); extern int nvn_plat_flag(const char *, int);
+    // 弱符号：诊断 Gradle 缺省配置不链入服务层 backing.c，游戏与全链配置提供强符号。
+    if (nvk_sync_lag() == 6 && nvn_plat_flag("nvk_lwb_readwait", NVK_LWB_READWAIT_DEFAULT) > 0) {
+        extern void *plat_backing_dirty_alias(void *addr, size_t size) __attribute__((weak));
+        extern void plat_backing_dirty_unmap(void *alias, size_t size, uintptr_t base) __attribute__((weak));
+        if (plat_backing_dirty_alias && plat_backing_dirty_unmap) {
+            nvn_dirty_rw_configure(plat_backing_dirty_alias, plat_backing_dirty_unmap);
+            s2a_guest_read_prep_register(nvn_dirty_rw_prep);
+        }
+    }
+    {
       int cp = nvn_plat_flag("nvk_chunk_pages", 64);
       nvn_dirty_set_chunk_pages(cp > 0 ? (uint32_t)cp : 0); __android_log_print(ANDROID_LOG_INFO, TAG, "nvk session: 写跟踪保护分块 %d 页", cp);
       // 冷池加保护自适应前瞻窗（Step 2D8-C2，缺省 1 = 32 块即 8 MiB，0 关，>=2 按块数夹紧到 [2, 64]）
@@ -139,6 +162,12 @@ int nvk_session_open(struct s2a_vk_device *dev, const char *cache_dir, char *why
     nvk_warm_start();
     nvn_vk_pipe_demand_start();
     return 0;
+}
+int nvk_session_open(struct s2a_vk_device *dev, const char *cache_dir, char *why, size_t why_size) {
+    return session_open(dev, cache_dir, 0, why, why_size);
+}
+int nvk_session_open_gl(struct s2a_vk_device *dev, char *why, size_t why_size) {
+    return session_open(dev, NULL, 1, why, why_size);
 }
 
 // 会话保留到进程退出时，在 Stop 的剩余时限内等驱动缓存最终代际，并兜底落盘/汇总跨局贴图预上传清单。

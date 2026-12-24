@@ -8,8 +8,10 @@
 #include "direct/attempt.h"
 #include "direct/graphics.h"
 #include "direct_session.h"
+#include "loader.h"
 #include <assert.h>
 #include <errno.h>
+#include <sys/stat.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,12 +22,20 @@
 // own real-Bionic fixture in runtime/direct-vk-tests/session_test.c.
 // vk-prepare（#274）：手动 Vulkan 直连准备失败（如本包没有有效 direct-vulkan.txt）→ 报红一次、不装载模块。
 static int is(const char *s);
+// 多程序合集（runtime.h program_index）：原生按这一支读的目录。v2 用例的期望由用例自己定（根 /frozen/game，v2-program 为 programs/2），替身逐次核对并计数
+static const char *g_expect_data;
+static int g_data_checks;
+static void data_dir_is(const char *dir) {
+    if (!g_expect_data) return;
+    if (strcmp(dir, g_expect_data)) { fprintf(stderr, "data dir %s != %s\n", dir, g_expect_data); abort(); }
+    g_data_checks++;
+}
 int s2a_android_vk_session_prepare(const struct s2a_wsi_api *api, const char *game, const char *state) {
-    (void)api; assert(game && state); return is("vk-prepare") ? EINVAL : 0;
+    (void)api; assert(game && state); data_dir_is(game); return is("vk-prepare") ? EINVAL : 0;
 }
 int s2a_android_vk_skip_module(const char *name) { assert(name); return 0; }
 void s2a_nro_table_load(const char *dir) { assert(dir); }
-void s2a_caps_apply(const char *dir) { (void)dir; }
+void s2a_caps_apply(const char *dir) { assert(dir); data_dir_is(dir); }
 void s2a_game_defaults_apply(const char *dir, const char *caps) { (void)dir; (void)caps; }
 void s2a_fps_start(const char *dir) { assert(dir); }
 // 12-02 补齐 runtime.c 后来接上的外部件（原先这里没有替身，本单测在 main 上链接不过）：一律回中性值、不加行为
@@ -51,6 +61,7 @@ static const char *mode;
 static char trace[2048];
 static int service_calls, guest_calls, stop_calls, argc_calls, guest_entered;
 static char g_v2_state[512];
+static char g_mod_dir[512] = "/frozen/modules";   // 起局的模块目录；v2-dir-gl 换成真目录（目录读面探针真读文件）
 static pthread_t boot_thread;
 static const uint64_t session = 37, pid = 0x0100000000001234ull;
 static void record(const char *s) { assert(strlen(trace)+strlen(s)+2 < sizeof trace); strcat(trace,s); strcat(trace," "); }
@@ -80,6 +91,7 @@ int s2a_android_host_try_enter_guest(void) { if (stop_calls || guest_entered) re
 int s2a_window_ok(void) { record("window"); return !is("window"); }
 int s2a_selfcheck(void) { record("selfcheck"); return !is("selfcheck"); }
 const char *s2a_selfcheck_hint(void) { return "fixture selfcheck rejection"; }
+int s2a_selfcheck_npdm(const char *npdm) { (void)npdm; return 1; }   // 起局按 NPDM 停 32 位款（#3323）：替身一律放行，判定本身由 android/tests/npdm_selfcheck_test 单测
 int s2a_android_guest_writers_init(void) { record("writers-init"); return is("writers-init"); }
 int s2a_track_runtime_prepare(void) { record("track-prepare"); return is("track-prepare"); }
 int s2a_android_tracking_vm_prepare(void) { record("vm-prepare"); return is("vm-prepare"); }
@@ -88,15 +100,68 @@ void s2a_crash_install(void) { record("crash"); }
 void s2a_term_install(void) { record("term"); }
 void s2a_det_init(void) { record("det"); }
 void load_modules(const char *dir, const char **names, int n) {
-    assert(!strcmp(dir,"/frozen/modules") && n == 2 && !strcmp(names[0],"main") && !strcmp(names[1],"sdk"));
+    assert(!strcmp(dir,g_mod_dir) && n == 2 && !strcmp(names[0],"main") && !strcmp(names[1],"sdk"));
     record("load"); if (is("stop-load")) assert(!s2a_android_runtime_request_stop(session));
 }
 void load_modules_from_source(const struct s2a_loader_source *source, const char **names, int count) {
-    assert(is("source-ready") && source==(const struct s2a_loader_source *)0x789 && count==2 && !strcmp(names[0],"main"));
+    assert((is("source-ready") || is("v2-source-gl") || is("v2-source-gl-direct") || is("v2-source-vk-old") || is("v2-source-vk-old-direct") || is("v2-source-vk-generic") || is("v2-source-vk-generic-direct")) &&
+           source==(const struct s2a_loader_source *)0x789 && count==2 && !strcmp(names[0],"main"));
     record("load");
 }
+// GL 客体判定桩：读面起局只有新增两例回 1，其余照原直连路径（真实判法由 android/tests/guest_gl_test.c 覆盖）。
+//   按目录起局（鸿蒙宿主只给 module_dir）：runtime 交来的是模块目录的只读探针，这里核它真按 <目录>/<名> 读文件
+//   （长度、偏移读、缺文件、带斜杠的名字），v2-dir-gl 回 1；其余目录起局的例回 0 照原路径。
+static char g_dir_npdm[600];
+int s2a_loader_source_guest_gl(const struct s2a_loader_source *source, const char *const *names, int n,
+                               char *why, size_t why_n) {
+    assert(n==2 && names && !strcmp(names[0],"main") && source);
+    if (source != (const struct s2a_loader_source *)0x789) {
+        assert(source->read_at && source->size && source->context && !strcmp((const char *)source->context, g_mod_dir));
+        if (!is("v2-dir-gl")) return 0;
+        uint64_t sz = 0; char got[9] = {0};
+        assert(source->size(source->context, "main.patched.bin", &sz) == 0 && sz == 32);
+        assert(source->read_at(source->context, "main.patched.bin", 4, got, 8) == 0 && !strcmp(got, "MOD0-gl!"));
+        assert(source->read_at(source->context, "main.patched.bin", 30, got, 8) != 0);   // 越过文件尾：读不全就失败，不拿半截冒充
+        assert(source->size(source->context, "sdk.patched.bin", &sz) != 0);              // 目录里没有的文件
+        assert(source->size(source->context, "../main.patched.bin", &sz) == EINVAL);     // 只认目录里的文件名
+        if (why && why_n) snprintf(why, why_n, "fixture OpenGL guest from module dir");
+        return 1;
+    }
+    if (!is("v2-source-gl") && !is("v2-source-gl-direct")) return 0;
+    if (why && why_n) snprintf(why, why_n, "fixture OpenGL guest");
+    return 1;
+}
+// Vulkan 客体判定桩（#3328）：旧包（没有 direct-vulkan.txt，本夹具不给 s2a_vk_lib_ready）只有 vk-old 两例回 1、跳过 subsdk1；
+//   vk-generic 两例是「Vulkan 款但驱动换不掉」：回 0、*vulkan = 1，runtime 要选通用 GPU，不登记 vk 直连、不进 NVN 直连。
+//   真实判法由 android/tests/guest_gl_test.c 覆盖。登记桩记下位图与原因，例里核 runtime 真把它交给了 vk 直连准备。
+static unsigned g_vk_derived_mask = ~0u;
+static char g_vk_derived_why[256];
+int s2a_loader_source_guest_vk(const struct s2a_loader_source *source, const char *const *names, int n,
+                               unsigned *skip_mask, int *vulkan, char *why, size_t why_n) {
+    assert(source==(const struct s2a_loader_source *)0x789 && n==2 && names && !strcmp(names[0],"main") && skip_mask && vulkan);
+    *vulkan = 0;
+    if (is("v2-source-vk-generic") || is("v2-source-vk-generic-direct")) {
+        *vulkan = 1;
+        if (why && why_n) snprintf(why, why_n, "fixture: driver supplies non-Vulkan import drv_helper to main");
+        return 0;
+    }
+    if (!is("v2-source-vk-old") && !is("v2-source-vk-old-direct")) return 0;
+    *vulkan = 1;
+    *skip_mask = 1u << 1;
+    if (why && why_n) snprintf(why, why_n, "fixture Vulkan guest: subsdk1");
+    return 1;
+}
+int s2a_android_vk_guest_derived(unsigned skip_mask, const char *why) {
+    g_vk_derived_mask = skip_mask;
+    snprintf(g_vk_derived_why, sizeof g_vk_derived_why, "%s", why ? why : "");
+    return 0;
+}
 unsigned s2a_unresolved_count(void) { return is("unresolved"); }
-uint64_t s2a_mem_init(const char *npdm) { assert(!strcmp(npdm,is("source-ready") ? "/verified/input/main.npdm" : "/frozen/modules/main.npdm")); record("memory"); return is("stack") ? 3 : 0x10000; }
+uint64_t s2a_mem_init(const char *npdm) {
+    assert(!strcmp(npdm, (is("source-ready") || is("v2-source-gl") || is("v2-source-gl-direct") || is("v2-source-vk-old") || is("v2-source-vk-old-direct") || is("v2-source-vk-generic") || is("v2-source-vk-generic-direct"))
+                         ? "/verified/input/main.npdm" : !strcmp(g_mod_dir, "/frozen/modules") ? "/frozen/modules/main.npdm" : g_dir_npdm));
+    record("memory"); return is("stack") ? 3 : 0x10000;
+}
 uint64_t s2a_program_id(void) { return is("identity") ? pid+1 : pid; }
 int s2a_android_services_start(const struct s2a_android_services_request *r, struct s2a_android_services_status *s) {
     assert(r->session_id==session && r->native_owner==(void *)0x123 && r->host_api==&host);
@@ -195,12 +260,32 @@ static int32_t t_prepare(const struct s2a_graphics_descriptor_v1 *d, uint64_t se
     counts->devices = counts->queues = counts->workers = counts->consumers = 1;
     return 0;
 }
-static const struct s2a_direct_provider t_provider = { "host-fixture", t_available, t_prepare, NULL };
+#ifdef S2A_TEST_GLES_LAYER
+// B′ GL 直通构建：EGL 层链着（runtime 按这个弱符号判），provider 有 prepare_gl。S2A_TEST_GL_PREPARE_FAIL=1 时准备失败。
+void *s2a_gles_egl_entry(const char *name) { (void)name; return NULL; }
+static int g_provider_gl_prepares;
+static int32_t t_prepare_gl(uint64_t sess, const char *state, void *user, struct s2a_direct_api_v1 *table,
+                            struct s2a_direct_counts *counts, char *why, size_t why_size) {
+    (void)state; (void)user;
+    g_provider_gl_prepares++;
+    const char *fail = getenv("S2A_TEST_GL_PREPARE_FAIL");
+    if (fail && *fail == '1') { snprintf(why, why_size, "fixture: no native buffer import"); return S2A_DIRECT_RES_UNSUPPORTED; }
+    table->size = S2A_DIRECT_TABLE_SIZE; table->version = S2A_DIRECT_ABI; table->session = sess; table->context = table;
+    table->activate = tp_activate; table->request_stop = tp_stop; table->query = tp_query;
+    table->poll = tp_poll; table->destroy = tp_destroy;
+    counts->devices = counts->queues = 1; counts->workers = counts->consumers = 0;
+    return 0;
+}
+static const struct s2a_direct_provider t_provider = { "host-fixture", t_available, t_prepare, NULL, t_prepare_gl };
+#else
+static const struct s2a_direct_provider t_provider = { "host-fixture", t_available, t_prepare, NULL, NULL };
+#endif
 const struct s2a_direct_provider *s2a_direct_provider_default(void) { return &t_provider; }
 int s2a_direct_frontend_ready(void) { return g_frontend_ready; }
 int s2a_android_services_start_v2(const struct s2a_android_services_request_v2 *r,
                                   struct s2a_android_services_status *s) {
     assert(r->base.version == S2A_ANDROID_SERVICES_ABI_V2 && r->flags == 0);
+    assert(!strcmp(r->base.game_data_dir, "/frozen/game"));   // 多程序合集：服务层永远拿根（它按用户通道序号自己找 programs/<n>/）
     g_v2_services++;
     if (g_v2_seen_direct) {
         assert(r->graphics && r->graphics_mode == S2A_GRAPHICS_DIRECT && r->graphics->session == session);
@@ -253,15 +338,60 @@ int main(int argc,char **argv) {
         r2.services.base.size = S2A_ANDROID_SERVICES_REQUEST_V2_SIZE;
         r2.module_dir = r.module_dir; r2.module_names = r.module_names; r2.module_count = r.module_count;
         r2.program_id = r.program_id;
+        g_expect_data = "/frozen/game";
+        if (is("v2-program")) { r2.program_index = 2; g_expect_data = "/frozen/game/programs/2"; }   // 服务层仍拿根（下面核 g_v2_services）
 
-        int expect_generic = 1, expect_frontend_fail = 0, expect_invalid = 0, expect_manual_direct_fail = 0;
+        int expect_generic = 1, expect_frontend_fail = 0, expect_invalid = 0, expect_manual_direct_fail = 0, expect_gl = 0;
         struct s2a_graphics_descriptor_v1 parsed;
         char why[128];
         assert(!s2a_graphics_descriptor_parse((const uint8_t *)descriptor_json, descriptor_bytes, &parsed, why, sizeof why));
         char key[65];
         assert(!s2a_direct_implementation_key(&parsed, parsed.profile_hashes[0], key, why, sizeof why));
 
-        if (is("v2-generic")) {
+        if (is("v2-dir-gl")) {
+            // 按目录起局（鸿蒙）、判出 OpenGL 客体：描述有效、前端就绪，也必须经模块目录探针判出、自动改走通用 GPU（#3323 鸿蒙 OpenGL 款起局即崩）。
+            int w = snprintf(g_mod_dir, sizeof g_mod_dir, "%.400s/modules", g_v2_state);
+            assert(w > 0 && (size_t)w < sizeof g_mod_dir);
+            assert(mkdir(g_mod_dir, 0700) == 0);
+            char fp[600]; snprintf(fp, sizeof fp, "%s/main.patched.bin", g_mod_dir);
+            FILE *f = fopen(fp, "wb"); assert(f);
+            assert(fwrite("head" "MOD0-gl!" "0123456789abcdefghij", 1, 32, f) == 32); fclose(f);
+            snprintf(g_dir_npdm, sizeof g_dir_npdm, "%s/main.npdm", g_mod_dir);
+            r2.module_dir = g_mod_dir;
+            r2.graphics.json = (const uint8_t *)descriptor_json;
+            r2.graphics.bytes = descriptor_bytes;
+            g_provider_available = 1; g_frontend_ready = 1;
+            expect_generic = 1; g_v2_seen_direct = 0;
+#ifdef S2A_TEST_GLES_LAYER
+            expect_gl = 1; g_frontend_ready = 0;   // GL 直通不要 NVN 前端
+            { const char *f = getenv("S2A_TEST_GL_PREPARE_FAIL"); g_v2_seen_direct = !(f && *f == '1'); }
+#endif
+        } else if (is("v2-source-gl") || is("v2-source-gl-direct")) {
+            // Android 读面起局、判出 OpenGL 客体：即使描述有效、默认直连（MainActivity 传 direct），也自动改走通用 GPU。
+            r2.module_dir = NULL; r2.module_source = (const struct s2a_loader_source *)0x789;
+            r2.npdm_path = "/verified/input/main.npdm";
+            r2.graphics.json = (const uint8_t *)descriptor_json;
+            r2.graphics.bytes = descriptor_bytes;
+            g_provider_available = 1; g_frontend_ready = 1;
+            if (is("v2-source-gl-direct")) r2.mode_preference = S2A_DIRECT_MODE_DIRECT;
+            expect_generic = 1; g_v2_seen_direct = 0;
+#ifdef S2A_TEST_GLES_LAYER
+            expect_gl = 1; g_frontend_ready = 0;
+            { const char *f = getenv("S2A_TEST_GL_PREPARE_FAIL"); g_v2_seen_direct = !(f && *f == '1'); }
+#endif
+        } else if (is("v2-source-vk-old") || is("v2-source-vk-old-direct") || is("v2-source-vk-generic") || is("v2-source-vk-generic-direct")) {
+            // vk-generic：Vulkan 款但驱动换不掉（混 EGL / 驱动带非图形导出）。同样不许冻结 NVN 直连（游戏自带驱动的 nvgpu 通道只有托管 GPU 接得住），
+            //   也不登记 vk 直连，选通用 GPU。手动直连同样。
+            // #3328：0.8.3 出的旧包没有 direct-vulkan.txt，主模块导入 vk*。NVN 描述有效、前端就绪（照旧会冻结 NVN 直连 → 全黑），
+            //   新 App 必须按模块符号表认出 Vulkan 款：不冻结 NVN 直连、把跳过位图交给 vk 直连准备。手动直连同样。
+            r2.module_dir = NULL; r2.module_source = (const struct s2a_loader_source *)0x789;
+            r2.npdm_path = "/verified/input/main.npdm";
+            r2.graphics.json = (const uint8_t *)descriptor_json;
+            r2.graphics.bytes = descriptor_bytes;
+            g_provider_available = 1; g_frontend_ready = 1;
+            if (is("v2-source-vk-old-direct") || is("v2-source-vk-generic-direct")) r2.mode_preference = S2A_DIRECT_MODE_DIRECT;
+            expect_generic = 1; g_v2_seen_direct = 0;
+        } else if (is("v2-generic") || is("v2-program")) {
             // AUTO + 无描述：不大意创建 provider。
         } else if (is("v2-direct") || is("v2-direct-manual") || is("v2-leftover") ||
                    is("v2-closure-stale") || is("v2-closure-same") || is("v2-closure-nostub")) {
@@ -331,6 +461,7 @@ int main(int argc,char **argv) {
             bad.size = 8; assert(s2a_android_runtime_run_v2(&bad) == S2A_RUNTIME_ARGUMENT);
             bad = r2; bad.version = 1; assert(s2a_android_runtime_run_v2(&bad) == S2A_RUNTIME_ARGUMENT);
             bad = r2; bad.mode_preference = 3; assert(s2a_android_runtime_run_v2(&bad) == S2A_RUNTIME_ARGUMENT);
+            bad = r2; bad.program_index = 16; assert(s2a_android_runtime_run_v2(&bad) == S2A_RUNTIME_ARGUMENT);   // 多程序合集序号上限 15
             bad = r2; bad.services.graphics = (const s2a_direct_api_v1 *)&bad;
             assert(s2a_android_runtime_run_v2(&bad) == S2A_RUNTIME_ARGUMENT);
             bad = r2; bad.services.flags = 1; assert(s2a_android_runtime_run_v2(&bad) == S2A_RUNTIME_ARGUMENT);
@@ -341,6 +472,24 @@ int main(int argc,char **argv) {
         }
 
         int rc = s2a_android_runtime_run_v2(&r2);
+        (void)expect_gl;
+#ifdef S2A_TEST_GLES_LAYER
+        if (expect_gl) {
+            // 期望值手写：GL 客体 + 层在 → 直连的 GL 一种（不走描述符准入、不调 NVN prepare、不写 attempt 锁、不要 NVN 前端）；
+            //   准备失败 → 报红停（不退通用、不装模块、不起客体）。
+            const struct s2a_direct_selection *sel = s2a_direct_selection_current();
+            const char *f = getenv("S2A_TEST_GL_PREPARE_FAIL");
+            assert(g_provider_gl_prepares == 1 && g_provider_prepares == 0);
+            if (f && *f == '1') {
+                assert(rc == S2A_RUNTIME_DIRECT && !strstr(trace, "load") && !guest_calls && !g_v2_services && !sel);
+            } else {
+                assert(rc == S2A_RUNTIME_RETURNED && guest_calls == 1 && g_v2_services == 1);
+                assert(sel && sel->decision == S2A_DIRECT_DECISION_DIRECT && sel->mode == 1 && sel->kind == S2A_DIRECT_KIND_GL);
+                assert(sel->counts.devices == 1 && sel->counts.queues == 1 && sel->counts.workers == 0);
+                assert(!s2a_direct_attempt_pending(g_v2_state, key));
+            }
+        } else
+#endif
         if (expect_manual_direct_fail) {
             assert(rc == S2A_RUNTIME_DIRECT && !strstr(trace, "load") && !guest_calls && !g_v2_services);
             // 坏描述在进入会话前就被拒：不创建 device、不写 attempt、不需要停止回调。
@@ -355,8 +504,15 @@ int main(int argc,char **argv) {
             assert(rc == S2A_RUNTIME_RETURNED && guest_calls == 1 && g_v2_services == 1);
             const struct s2a_direct_selection *sel = s2a_direct_selection_current();
             assert(sel);
+            assert(g_data_checks >= 2);   // 能力清单 + Vulkan 准备都按这一支的目录读过（v2-program 为 programs/2）
             if (expect_generic) {
                 assert(sel->decision == S2A_DIRECT_DECISION_GENERIC && g_provider_prepares == 0);
+                if (is("v2-source-vk-old") || is("v2-source-vk-old-direct"))
+                    assert(g_vk_derived_mask == (1u << 1) && strstr(g_vk_derived_why, "subsdk1") &&
+                           strstr(sel->reason, "module symbols, no direct-vulkan.txt"));
+                else if (is("v2-source-vk-generic") || is("v2-source-vk-generic-direct"))
+                    assert(g_vk_derived_mask == ~0u && strstr(sel->reason, "driver modules can't be replaced: generic GPU path"));
+                else assert(g_vk_derived_mask == ~0u);   // 其余例不许登记
             } else {
                 assert(sel->decision == S2A_DIRECT_DECISION_DIRECT && g_provider_prepares == 1);
                 assert(sel->counts.devices == 1 && sel->counts.queues == 1 && sel->counts.workers == 1);

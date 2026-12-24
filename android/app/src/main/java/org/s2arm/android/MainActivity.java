@@ -30,6 +30,9 @@ public class MainActivity extends Activity
     private final GamepadState padMotion = new GamepadState();   // scratch: one stick / trigger event, before its player is known
     private final PadSlots padSlots = new PadSlots();
     private final GamepadState[] morePads = new GamepadState[PadSlots.MAX];   // players 2.., by slot; [0] unused
+    private static final String PREF_PAD_ORDER = "padOrder";   // 手动分配玩家（#3180）：PadOrder.serialize 的文本，没存过 = 按连接顺序
+    private PadOrder padOrder = new PadOrder();
+    private PlayerAssignDialog playerAssign;
     private SurfaceView surface;
     private FrameLayout root;
     private TextView status;
@@ -98,10 +101,15 @@ public class MainActivity extends Activity
     // Vulkan 款直连的冷启动选择（VulkanDirectChoice：通用 / 直连 / AUTO，#274）；与上面 NVN 的 graphicsModePreference 编号不同
     private int coldVulkanChoice = VulkanDirectChoice.DEFAULT;
     private static final String VULKAN_DIRECT_EXTRA = "s2arm.experimental_vulkan_direct";
+    // 诊断手柄（#3180 验收：模拟「2P 手柄断开 / 接回」，不靠实体手柄）：局内控制 intent --es s2arm.diag_pad connect2|drop2，
+    //   s2arm.diag_ 前缀归 DebugGate 管，诊断开关没开时在入口就被剥掉。connect2 照真手柄第一次按键占 2P 槽（padSlots + morePads + publishPadSlots），
+    //   drop2 调真手柄断开的同一个入口 onInputDeviceRemoved；假设备号取不会和系统设备号撞的 Integer.MIN_VALUE
+    private static final String DIAG_PAD_EXTRA = "s2arm.diag_pad";
+    private static final int DIAG_PAD_DEVICE = Integer.MIN_VALUE;
     /** Extras a running Activity handles in onNewIntent (requestOrientation / requestDebugLifecycle / updateFrameRate). */
     private static final java.util.Set<String> CONTROL_EXTRAS = new java.util.HashSet<>(java.util.Arrays.asList(
         "s2arm.finish", "s2arm.fps", "s2arm.fps_pos", "s2arm.orientation", "s2arm.panel", "s2arm.touchpad", "s2arm.touchlog", "s2arm.gamemap",
-        DebugEnvironment.EXTRA, "s2arm.experimental_touch", "s2arm.release_stall_ms", "s2arm.stop_stall_ms", "s2arm.request_stop",
+        DebugEnvironment.EXTRA, DIAG_PAD_EXTRA, "s2arm.experimental_touch", "s2arm.release_stall_ms", "s2arm.stop_stall_ms", "s2arm.request_stop",
         GameActivity.ICON_RESUME_EXTRA, DebugSnapRestore.EXTRA, SnapEntry.EXTRA));
     /** NativeBridge.load succeeded; otherwise the Activity only shows why, and nothing native runs. */
     private boolean runtimeLoaded;
@@ -154,6 +162,41 @@ public class MainActivity extends Activity
             saveAtomicProbe.postDelayed(this, 1000);
         }
     };
+    // 等手柄接回（#3180，共用 direct_prompt.c s2a_pad_wait_poll；文案同 S2A_DPROMPT_PAD_WAIT_*）：多人局里断开一只手柄、游戏拉起手柄设置小程序时，
+    //   服务层照真机在小程序线程上等接回。这里每 0.5 秒问一次：在等就出「连接手柄」对话框（不能点外面关掉），人数变了改正文；
+    //   接回够数服务层自己醒、下次问到 0 就收起；玩家点「取消」按代号取消这一次等待
+    private final android.os.Handler padWaitProbe = new android.os.Handler(android.os.Looper.getMainLooper());
+    private android.app.AlertDialog padWaitDialog;
+    private int padWaitShown;
+    private final int[] padWaitCounts = new int[2];
+    private final Runnable padWaitSample = new Runnable() {
+        @Override public void run() {
+            if (!gameMode || gameStopping || !runtimeLoaded) { dismissPadWait(); return; }
+            int generation = NativeBridge.pollPadWait(padWaitCounts);
+            if (generation == 0) dismissPadWait();
+            else showPadWait(generation, padWaitCounts[0], padWaitCounts[1]);
+            padWaitProbe.postDelayed(this, 500);
+        }
+    };
+    private void showPadWait(int generation, int need, int have) {
+        String body = getString(R.string.pad_wait_body, need, have);
+        if (padWaitDialog != null && padWaitDialog.isShowing() && padWaitShown == generation) { padWaitDialog.setMessage(body); return; }
+        dismissPadWait();
+        padWaitShown = generation;
+        padWaitDialog = new android.app.AlertDialog.Builder(this)
+            .setTitle(R.string.pad_wait_title)
+            .setMessage(body)
+            .setCancelable(false)
+            .setPositiveButton(R.string.pad_wait_cancel, (dialog, which) -> NativeBridge.cancelPadWait(generation))
+            .create();
+        padWaitDialog.setCanceledOnTouchOutside(false);
+        padWaitDialog.show();
+    }
+    private void dismissPadWait() {
+        if (padWaitDialog != null) padWaitDialog.dismiss();
+        padWaitDialog = null;
+        padWaitShown = 0;
+    }
     private SystemPowerSampler powerSampler;   // #48 A5：应用内电池净放电读数（仅游戏局）
     private PowerStateSampler powerState;      // #48 P8：热状态 / 省电模式进共用降档接缝（仅游戏局）
     private android.window.OnBackInvokedCallback gameBackCallback;
@@ -168,6 +211,7 @@ public class MainActivity extends Activity
         if (!(this instanceof GameActivity) && DebugStopForward.forwardStop(this, getIntent())) { finish(); return; }
         if (state != null) touchExport = state.getByteArray("touchLayoutExport");
         if (state != null) pendingDiagnosticSave = state.getString("pendingDiagnosticSave");
+        padOrder = PadOrder.parse(getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_PAD_ORDER, ""));
         gameMode = this instanceof GameActivity;
         if (gameMode) {
             if (GameActivity.libraryRoute(getIntent(), GameSession.running())) {
@@ -459,7 +503,7 @@ public class MainActivity extends Activity
                     tryStartGame();
                 });
             }
-        }, gameMode ? getIntent().getStringExtra(GameActivity.TITLE_EXTRA) : null);
+        }, gameMode ? getIntent().getStringExtra(GameActivity.TITLE_EXTRA) : null, ProgramRelaunch.program(getIntent()));
         graphicsModePreference = graphicsModeFromIntent(getIntent());
         requestOrientation(getIntent());
         updateTouchPad();
@@ -523,11 +567,12 @@ public class MainActivity extends Activity
                 if (error != 0) throw new IllegalStateException("Threaded renderer configuration failed: " + error);
                 Log.i("S2Arm", "Threaded renderer (GPU emulation / Vulkan split): " + threadedMode
                     + (threadedExtra ? " (extra)" : " (default)"));
-                // 玩家画质选项（游戏库页「高画质 / 更省电」，缺省更省电）
-                boolean highQuality = getSharedPreferences("display", MODE_PRIVATE).getBoolean("quality_high", false);
-                error = NativeBridge.configureHighQuality(highQuality);
-                if (error != 0) throw new IllegalStateException("Quality configuration failed: " + error);
-                Log.i("S2Arm", "Quality: " + (highQuality ? "high" : "saver"));
+                // 玩家「画质提升」（游戏库设置页，四档同 iOS，缺省标准）：每次都显式设 S2A_SCALING_FILTER，旧「高画质」偏好按 ScalingFilter 迁移
+                android.content.SharedPreferences display = getSharedPreferences("display", MODE_PRIVATE);
+                String scalingFilter = ScalingFilter.env(display.getString(ScalingFilter.PREF, null), display.getBoolean(ScalingFilter.LEGACY_PREF, false));
+                error = NativeBridge.configureScalingFilter(scalingFilter);
+                if (error != 0) throw new IllegalStateException("Scaling filter configuration failed: " + error);
+                Log.i("S2Arm", "Scaling filter: " + scalingFilter);
                 // 玩家在游戏库「社区补丁…」里的选择（库页起局时放进 intent）：选过才设 S2A_CPATCH_ON，没选过交运行时按表缺省
                 CommunityPatchSettings.apply(getIntent());
                 // 游戏库给这款选的游戏语言（库页起局时放进 intent）：选了才设 S2A_SYSTEM_LANGUAGE、记下语言标签，一个进程只设一次。
@@ -537,6 +582,9 @@ public class MainActivity extends Activity
                 GameVolumeSettings.apply(this, getIntent());
                 // 这款的震动强度档位（同 iOS 按款 0..5，缺省「标准」）：交给原生，手机马达和手柄马达同一档，一个进程只设一次
                 GameRumbleSettings.apply(this, getIntent());
+                // 换程序 / 同程序重启的通道交接文件（ProgramRelaunch）：告诉服务层在哪；不是重新起局就删掉残留
+                try { ProgramRelaunch.apply(getCacheDir(), getIntent()); }
+                catch (android.system.ErrnoException handoffError) { throw new IllegalStateException("Channel handoff configuration failed", handoffError); }
                 // 金手指（同 iOS 面板，四指菜单进入）：起宿主前登记金手指宿主、设这款的金手指目录；服务层 Cheats.cs 的线程只在登记过的宿主上起
                 cheatsDir = CheatsPanel.configure(getFilesDir(), getIntent().getStringExtra(GameActivity.TITLE_EXTRA));
             }
@@ -779,7 +827,7 @@ public class MainActivity extends Activity
                 names, images, fixups, gates, widen, frozen.npdmPath,
                 frozen.revisionDir, frozen.stateDir, frozen.programId,
                 frozen.bootJson, frozen.nativeConsoleMode(), frozen.modePreference,
-                frozen.graphicsDescriptor);
+                frozen.graphicsDescriptor, frozen.program);
             if (rc != 0) throw new IllegalStateException("game launch rejected: " + rc);
             Log.i("S2Arm", "Game startup accepted: " + frozen.titleId + " session " + frozen.sessionId
                 + " consoleMode " + frozen.consoleMode.value);
@@ -793,6 +841,7 @@ public class MainActivity extends Activity
             GameSessionService.begin(this);
             gameLifecycle("started");
             saveAtomicProbe.postDelayed(saveAtomicSample, 1000);   // 存档原子提交判定（共用 direct_prompt.c）
+            padWaitProbe.postDelayed(padWaitSample, 500);           // 等手柄接回提示（#3180，共用 direct_prompt.c）
             panel.setVisibility(android.view.View.GONE);
             if (loadPage != null) loadPage.setVisibility(android.view.View.GONE);   // 起局已受理：收起加载页，接着出游戏画面
             startWarmNotice();
@@ -833,32 +882,46 @@ public class MainActivity extends Activity
         }
     };
 
-    /** 游戏局的加载页（同 iOS ios/loadpage.m 之后启动的样子）：黑底居中，游戏名 + 转圈 + 「正在启动…」；名字没带来就只有后两样。 */
+    /** 游戏局的加载页（同 iOS ios/loadpage.m 之后启动的样子）：黑底居中，游戏名 + 转圈 + 「正在启动…」；名字没带来就只有后两样。
+     *  换程序 / 同程序重启起的这一局（ProgramRelaunch.RELAUNCHED_EXTRA）说「正在重新启动…」，和库页那一段过渡同一个样子、同一句话。 */
     private LinearLayout buildLoadPage(String name) {
-        float dp = getResources().getDisplayMetrics().density;
-        LinearLayout page = new LinearLayout(this);
+        boolean relaunched = getIntent().getBooleanExtra(ProgramRelaunch.RELAUNCHED_EXTRA, false);
+        LinearLayout page = loadPage(this, name, relaunched ? R.string.load_restarting : R.string.load_starting);
+        loadSpinner = page.findViewWithTag(LOAD_SPINNER);
+        loadText = page.findViewWithTag(LOAD_TEXT);
+        return page;
+    }
+
+    static final String LOAD_SPINNER = "load-spinner", LOAD_TEXT = "load-text";
+
+    /** 加载页的样子（游戏局起局、库页等换程序重新起局共用）：黑底居中，名字 + 转圈 + 一行字；挡住下面的点按。 */
+    static LinearLayout loadPage(android.content.Context context, String name, int text) {
+        float dp = context.getResources().getDisplayMetrics().density;
+        LinearLayout page = new LinearLayout(context);
         page.setOrientation(LinearLayout.VERTICAL);
         page.setGravity(android.view.Gravity.CENTER);
         page.setBackgroundColor(Color.BLACK);
-        page.setClickable(true);   // 加载时点不到下面的虚拟手柄
+        page.setClickable(true);   // 加载时点不到下面的虚拟手柄 / 库页
         int side = Math.round(32 * dp);
         page.setPadding(side, side, side, side);
         if (name != null && !name.isEmpty()) {
-            TextView title = new TextView(this);
+            TextView title = new TextView(context);
             title.setText(name); title.setTextColor(Color.WHITE); title.setTextSize(20);
             title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD); title.setGravity(android.view.Gravity.CENTER); title.setMaxLines(2);
             page.addView(title, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         }
-        loadSpinner = new android.widget.ProgressBar(this);
+        android.widget.ProgressBar spinner = new android.widget.ProgressBar(context);
+        spinner.setTag(LOAD_SPINNER);
         LinearLayout.LayoutParams spin = new LinearLayout.LayoutParams(Math.round(32 * dp), Math.round(32 * dp));
         spin.topMargin = Math.round(22 * dp);
-        page.addView(loadSpinner, spin);
-        loadText = new TextView(this);
-        loadText.setText(R.string.load_starting); loadText.setTextColor(0xB3FFFFFF); loadText.setTextSize(15);
-        loadText.setGravity(android.view.Gravity.CENTER);
-        LinearLayout.LayoutParams line = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        line.topMargin = Math.round(14 * dp);
-        page.addView(loadText, line);
+        page.addView(spinner, spin);
+        TextView line = new TextView(context);
+        line.setTag(LOAD_TEXT);
+        line.setText(text); line.setTextColor(0xB3FFFFFF); line.setTextSize(15);
+        line.setGravity(android.view.Gravity.CENTER);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = Math.round(14 * dp);
+        page.addView(line, lp);
         return page;
     }
 
@@ -889,6 +952,8 @@ public class MainActivity extends Activity
         if (cleanEnd) snapClearSaving();   // 我们自己正常收的局（玩家退出、游戏退出、回到这一刻）：存到一半也不算「被系统结束」，下次不提示
         if (frameRate != null) frameRate.setResumed(false);
         saveAtomicProbe.removeCallbacks(saveAtomicSample);
+        padWaitProbe.removeCallbacks(padWaitSample);
+        dismissPadWait();
         if (gameAudioFocus != null) gameAudioFocus.pause();
         try { GameResume.clear(getCacheDir()); }
         catch (java.io.IOException error) { Log.e("S2Arm", "Cannot retire active session receipt", error); }
@@ -987,6 +1052,8 @@ public class MainActivity extends Activity
         if (powerState != null) powerState.start();
         if (phoneFeedback != null) phoneFeedback.resume();   // settings + rotation before the game can ask for six-axis
         if (padFeedback != null) padFeedback.resume();
+        if (padOrder.active()) syncAssignedPads();
+        updateTouchPad();
         tryStartGame();
         if (gameMode) { lifecycleProbe.removeCallbacks(playtimeTick); lifecycleProbe.postDelayed(playtimeTick, 10000); }
         if (gameMode && host != 0 && !gameStopping && getIntent().getBooleanExtra(GameActivity.LIFECYCLE_TEST_EXTRA, false)
@@ -1118,14 +1185,10 @@ public class MainActivity extends Activity
         android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(android.content.Intent.CATEGORY_OPENABLE);
         intent.putExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, true);
-        intent.setType("text/*");
+        // .txt 和 .zip 都要能选：文件管理器给 zip 标的类型不一（application/zip / x-zip-compressed / octet-stream），按 text/* 筛会把 zip 藏掉
+        intent.setType("*/*");
         try {
-            try {
-                startActivityForResult(intent, CheatsPanel.PICK);
-            } catch (android.content.ActivityNotFoundException noTextPicker) {
-                intent.setType("*/*");
-                startActivityForResult(intent, CheatsPanel.PICK);
-            }
+            startActivityForResult(intent, CheatsPanel.PICK);
         } catch (android.content.ActivityNotFoundException error) {
             Log.e("S2Arm", "Cheats picker unavailable: " + error.getMessage());   // 原始串只进日志
             new android.app.AlertDialog.Builder(this).setTitle(R.string.cheats_import_failed)
@@ -1133,7 +1196,7 @@ public class MainActivity extends Activity
         }
     }
 
-    /** 选中的文件原样拷进这款的金手指目录（后台读写），然后回到面板；有没拷成的一并说。 */
+    /** 选中的文件原样拷进这款的金手指目录（txt 直拷，zip 解出里面的 txt；后台读写），然后回到面板；有没拷成的一并说。 */
     private void importCheats(java.util.List<android.net.Uri> picked) {
         java.nio.file.Path dir = cheatsDir.toPath();
         android.content.ContentResolver resolver = getContentResolver();
@@ -1141,13 +1204,14 @@ public class MainActivity extends Activity
             java.util.List<String> bad = new java.util.ArrayList<>();
             for (android.net.Uri uri : picked) {
                 String name = displayName(resolver, uri), why;
+                java.util.List<String> imported = new java.util.ArrayList<>();
                 try {
-                    why = Cheats.importFile(dir, name, resolver.openInputStream(uri));
+                    why = Cheats.importFile(dir, name, resolver.openInputStream(uri), imported);
                 } catch (java.io.IOException | SecurityException | IllegalArgumentException error) {
                     why = String.valueOf(error.getMessage());
                 }
                 if (why != null) bad.add(getString(R.string.cheats_import_bad_item, name, why));
-                else Log.i("S2Arm", "Cheats: imported " + Cheats.importName(name));
+                else for (String n : imported) Log.i("S2Arm", "Cheats: imported " + n);
             }
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
@@ -1238,6 +1302,25 @@ public class MainActivity extends Activity
         }
         requestOrientation(intent); requestDebugLifecycle(intent);
         updateFrameRate(intent);
+        diagPad(intent);
+    }
+    private void diagPad(android.content.Intent intent) {
+        String what = intent == null ? null : intent.getStringExtra(DIAG_PAD_EXTRA);
+        if (what == null || !gameMode || gameStopping) return;
+        if ("connect2".equals(what)) {
+            if (padSlots.find(DIAG_PAD_DEVICE) == PadSlots.NONE) {
+                padSlots.bind(1, DIAG_PAD_DEVICE);
+                morePads[1] = new GamepadState();
+                publishPadSlots();
+                updateTouchPad();
+            }
+        } else if ("drop2".equals(what)) {
+            onInputDeviceRemoved(DIAG_PAD_DEVICE);
+        } else {
+            Log.w("S2Arm", "diag_pad: unknown request " + what + " (connect2 / drop2)");
+            return;
+        }
+        Log.i("S2Arm", "diag_pad " + what + ": player slots " + Integer.toBinaryString(padSlots.occupied()));
     }
 
     private void updateFrameRate(android.content.Intent intent) {
@@ -1389,6 +1472,7 @@ public class MainActivity extends Activity
     // HostApi stop: the runtime ended the session. Tell the player why and leave; the teardown
     // (render thread, surface) is onDestroy's, as for any finish.
     @Override public void onSessionStop(int reason, String detail) {
+        if (reason == ProgramRelaunch.STOP_RELAUNCH && gameMode) { relaunch(detail); return; }
         String why = NativeBridge.stopReason(reason) + (detail.isEmpty() ? "" : ": " + detail);
         if (snapRelaunching) {   // 「回到这一刻」自己发起的收局：转发页已在说「正在回到…」，这句英文调试提示不弹，只记日志
             Log.i("S2Arm", "Snapshot restore: session stop notice not shown (" + why + ")");
@@ -1403,6 +1487,23 @@ public class MainActivity extends Activity
             android.widget.Toast.LENGTH_LONG).show();
         if (gameMode) stopGame(why, true, LastSession.cleanStop(reason));
         else finish();
+    }
+    // 游戏要求换程序 / 同程序重启（ProgramRelaunch）：先把原局起局参数加上序号交给库页（主进程等本进程退出后重新起局），再按正常收局结束这一局
+    private void relaunch(String detail) {
+        int program = ProgramRelaunch.parse(detail);
+        if (program < 0) {
+            String why = "relaunch with a malformed program index \"" + detail + "\"";
+            Log.e("S2Arm", "【红】" + why);
+            stopGame(why, true, false);
+            return;
+        }
+        Log.i("S2Arm", "Game asked to relaunch into program " + program + " (was " + ProgramRelaunch.program(getIntent()) + ")");
+        try {
+            startActivity(ProgramRelaunch.toLibrary(this, getIntent(), program), ProgramRelaunch.quietStart(this));
+        } catch (RuntimeException error) {
+            Log.e("S2Arm", "【红】Cannot hand the relaunch to the library", error);
+        }
+        stopGame("relaunch into program " + program, true, true);
     }
     // Debug: `am start ... --es s2arm.orientation landscape|reverse-landscape|portrait` rotates this activity only;
     // `--es s2arm.panel off|on` hides the diagnostic panel so screenshots show the surface;
@@ -1541,13 +1642,22 @@ public class MainActivity extends Activity
             controller.hide(android.view.WindowInsets.Type.systemBars());
         }
     }
-    @Override public void onInputDeviceAdded(int id) { updateTouchPad(); publishPhoneFeedback(); }
-    @Override public void onInputDeviceChanged(int id) { clearInput(); updateTouchPad(); publishPhoneFeedback(); }
+    @Override public void onInputDeviceAdded(int id) {
+        if (padOrder.active()) syncAssignedPads();
+        updateTouchPad(); publishPhoneFeedback();
+    }
+    @Override public void onInputDeviceChanged(int id) {
+        clearInput();
+        if (padOrder.active()) syncAssignedPads();
+        updateTouchPad(); publishPhoneFeedback();
+    }
     @Override public void onInputDeviceRemoved(int id) {
         int slot = padSlots.find(id);
         padSlots.remove(id);
         if (slot > 0) { morePads[slot] = null; publishPadSlots(); }
-        clearInput(); updateTouchPad(); publishPhoneFeedback();
+        clearInput();
+        if (padOrder.active()) syncAssignedPads();
+        updateTouchPad(); publishPhoneFeedback();
     }
     private void publishPhoneFeedback() {
         if (phoneFeedback != null && resumed) phoneFeedback.publish();
@@ -1559,19 +1669,141 @@ public class MainActivity extends Activity
         for (int id : InputDevice.getDeviceIds()) if (PadFeedback.isGamepad(InputDevice.getDevice(id))) return true;
         return false;
     }
+    private static java.util.List<InputDevice> connectedGamepads() {
+        java.util.List<InputDevice> out = new java.util.ArrayList<>();
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice device = InputDevice.getDevice(id);
+            if (PadFeedback.isGamepad(device)) out.add(device);
+        }
+        return out;
+    }
     /** Nobody but the touch pad can drive player 1: no controller is connected, or only other players' are. */
     private boolean playerOneHasPad() {
+        if (padOrder.active()) {
+            for (InputDevice device : connectedGamepads())
+                if (padOrder.slotOf(PlayerAssignDialog.keyOf(device)) == 0) return true;
+            return false;
+        }
         for (int id : InputDevice.getDeviceIds())
             if (padSlots.find(id) <= 0 && PadFeedback.isGamepad(InputDevice.getDevice(id))) return true;
         return false;
     }
     private void publishPadSlots() { if (host != 0) NativeBridge.inputPads(padSlots.occupied() & ~1); }
+    private void configurePadState(GamepadState pad, InputDevice device) {
+        pad.setFaceMap(false, gamepad.faceMap(false));
+        pad.setFaceMap(true, gamepad.faceMap(true));
+        pad.setNintendo(GamepadState.nintendo(device.getVendorId(), device.getName()));
+    }
+    /** Manual assignment: bind every connected controller listed in padOrder to its fixed slot right away. */
+    private void syncAssignedPads() {
+        if (!padOrder.active()) return;
+        boolean changed = false;
+        java.util.List<InputDevice> devices = connectedGamepads();
+        for (int i = 0; i < PadSlots.MAX; i++) {
+            int id = padSlots.at(i);
+            if (id == PadSlots.NONE) continue;
+            InputDevice device = InputDevice.getDevice(id);
+            boolean keep = i < padOrder.count() && device != null && PadFeedback.isGamepad(device)
+                && padOrder.entry(i).key.equals(PlayerAssignDialog.keyOf(device));
+            if (!keep) {
+                padSlots.remove(id);
+                if (i > 0) morePads[i] = null;
+                changed = true;
+            }
+        }
+        for (int i = 0; i < padOrder.count(); i++) {
+            String key = padOrder.entry(i).key;
+            InputDevice match = null;
+            for (InputDevice device : devices) if (key.equals(PlayerAssignDialog.keyOf(device))) { match = device; break; }
+            if (match == null) continue;
+            if (padSlots.at(i) == match.getId()) continue;
+            int old = padSlots.find(match.getId());
+            if (old != PadSlots.NONE && old != i) {
+                padSlots.remove(match.getId());
+                if (old > 0) morePads[old] = null;
+            }
+            if (padSlots.at(i) != PadSlots.NONE && i > 0) morePads[i] = null;
+            padSlots.bind(i, match.getId());
+            if (i > 0) {
+                GamepadState pad = new GamepadState();
+                configurePadState(pad, match);
+                morePads[i] = pad;
+            } else {
+                noteController(match);
+            }
+            changed = true;
+        }
+        if (changed) {
+            publishPadSlots();
+            publishInput();
+            updateTouchPad();
+            publishPhoneFeedback();
+        }
+    }
+    /** Apply a saved manual assignment (or return to automatic when it has no entries). */
+    private void applyPadOrder(PadOrder order) {
+        padOrder = order;
+        clearInput();
+        padSlots.clear();
+        for (int i = 1; i < morePads.length; i++) morePads[i] = null;
+        publishPadSlots();
+        if (padOrder.active()) syncAssignedPads();
+        publishInput();
+        updateTouchPad();
+        publishPhoneFeedback();
+    }
+    private boolean savePadOrder(PadOrder order) {
+        android.content.SharedPreferences.Editor editor = getSharedPreferences(PREFS, MODE_PRIVATE).edit();
+        if (order.active()) editor.putString(PREF_PAD_ORDER, order.serialize()); else editor.remove(PREF_PAD_ORDER);
+        if (!editor.commit()) {
+            Log.e("S2Arm", "Player assignment not saved");
+            return false;
+        }
+        applyPadOrder(order);
+        Log.i("S2Arm", "Player assignment: " + (order.active() ? order.count() + " controllers" : "automatic"));
+        return true;
+    }
+    private void showPlayerAssign() {
+        if (playerAssign != null) return;
+        PlayerAssignDialog dialog = new PlayerAssignDialog(this, new PlayerAssignDialog.Host() {
+            @Override public java.util.List<InputDevice> gamepads() { return connectedGamepads(); }
+            @Override public boolean save(PadOrder order) { return savePadOrder(order); }
+        });
+        playerAssign = dialog;
+        dialog.setOnClosed(() -> { if (playerAssign == dialog) playerAssign = null; });
+        dialog.show();
+    }
     /**
      * The state a controller event goes to. Devices that are not a whole gamepad (shoulder triggers, a left Joy-Con,
      * injected events) belong to player 1, as before; so does a controller beyond the last slot. A controller without
      * a slot takes one only on a deliberate input (a button, a stick pushed past half): null otherwise, nothing to do.
+     * With a manual assignment (#3180), listed controllers keep their fixed slots and unlisted controllers get nothing.
      */
     private GamepadState padFor(InputDevice device, boolean deliberate) {
+        if (PadFeedback.isGamepad(device) && padOrder.active()) {
+            String key = PlayerAssignDialog.keyOf(device);
+            int want = padOrder.slotOf(key);
+            if (want < 0) return null;
+            int slot = padSlots.find(device.getId());
+            if (slot != want) {
+                syncAssignedPads();
+                slot = padSlots.find(device.getId());
+                if (slot != want) return null;
+            }
+            if (slot == 0) {
+                noteController(device);
+                return gamepad;
+            }
+            GamepadState pad = morePads[slot];
+            if (pad == null) {
+                pad = new GamepadState();
+                configurePadState(pad, device);
+                morePads[slot] = pad;
+                publishPadSlots();
+                updateTouchPad();
+            }
+            return pad;
+        }
         int slot = PadFeedback.isGamepad(device) ? padSlots.find(device.getId()) : 0;
         if (slot == PadSlots.NONE) {
             if (!deliberate) return null;
@@ -1579,9 +1811,7 @@ public class MainActivity extends Activity
             Log.i("S2Arm", "Controller for player " + (slot + 1) + ": " + device.getName());
             if (slot > 0) {
                 GamepadState pad = new GamepadState();
-                pad.setFaceMap(false, gamepad.faceMap(false));
-                pad.setFaceMap(true, gamepad.faceMap(true));
-                pad.setNintendo(GamepadState.nintendo(device.getVendorId(), device.getName()));
+                configurePadState(pad, device);
                 morePads[slot] = pad;
                 publishPadSlots();
                 updateTouchPad();
@@ -1623,10 +1853,13 @@ public class MainActivity extends Activity
             TouchLayout saved = touchLayouts.load();
             touchPad.setLayout(saved);
             if (saved != null) Log.i("S2Arm", "Touch layout: " + (touchLayouts.file().isFile()
-                ? touchLayouts.file().getName() : "preset " + saved.identifier));
+                ? touchLayouts.file().getName()
+                : touchLayouts.usesGlobalDefault() ? "default for all games " + saved.identifier
+                : "preset " + saved.identifier));
         } catch (java.io.IOException | IllegalArgumentException error) {
             // A damaged file must not take the pad away: built-in layout, and say so once.
-            Log.e("S2Arm", "Touch layout ignored (" + touchLayouts.file().getName() + "): " + error.getMessage());
+            Log.e("S2Arm", "Touch layout ignored (" + (touchLayouts.usesGlobalDefault()
+                ? touchLayouts.globalFile().getName() : touchLayouts.file().getName()) + "): " + error.getMessage());
             android.widget.Toast.makeText(this, R.string.touch_layout_load_failed,
                 android.widget.Toast.LENGTH_LONG).show();
             touchPad.setLayout(null);
@@ -1740,6 +1973,11 @@ public class MainActivity extends Activity
         actions.add(() -> { touchMode = padShown ? "off" : "on"; updateTouchPad(); });
         labels.add(getString(R.string.touch_menu_import)); actions.add(() -> pickTouchLayout(true));
         labels.add(getString(R.string.touch_menu_export)); actions.add(() -> pickTouchLayout(false));
+        if (touchLayouts.canFollowGlobal()) {
+            boolean follows = touchLayouts.followsGlobal();
+            labels.add(getString(follows ? R.string.touch_global_following : R.string.touch_global_own)); actions.add(null);
+            if (!follows) { labels.add(getString(R.string.touch_global_make)); actions.add(this::makeGlobalTouchDefault); }
+        }
         if (touchLayouts.file().isFile()) {
             labels.add(getString(R.string.touch_menu_restore_default)); actions.add(this::resetTouchLayout);
         }
@@ -1791,6 +2029,10 @@ public class MainActivity extends Activity
                 labels.add(GameRumbleSettings.item(this, titleId));
                 actions.add(canRumble ? () -> GameRumbleSettings.showInGame(this, titleId) : null);
             }
+        }
+        if (connectedGamepads().size() >= 2 || padOrder.active()) {   // 分配玩家（#3180，同 iOS ios/player_assign.m）
+            labels.add(getString(R.string.assign_menu));
+            actions.add(this::showPlayerAssign);
         }
         if (gamepadConnected()) {   // 手柄按键布局（同 iOS / Mac 设置 padFace，所有游戏共用；#528 第 10 项起按组、可自定义，同 Mac）
             int[] faceNames = {R.string.pad_face_auto, R.string.pad_face_switch, R.string.pad_face_xbox, R.string.pad_face_custom};
@@ -2080,6 +2322,7 @@ public class MainActivity extends Activity
         if (result.exists() && !result.delete()) Log.e("S2Arm", "Snapshot restore result not deleted: " + result);
         android.content.Intent i = new android.content.Intent(getIntent()).setClass(this, SnapRelaunchActivity.class);   // 半透明转发页：游戏窗口不被盖死，收局时 Surface 还在
         i.removeExtra(GameResume.EXTRA); i.removeExtra(GameActivity.SWITCH_EXTRA); i.removeExtra(DebugSnapRestore.EXTRA);
+        i.removeExtra(ProgramRelaunch.RELAUNCHED_EXTRA);   // 恢复不是游戏要求的换程序：不留通道交接文件；程序序号（PROGRAM_EXTRA）照本局的带过去
         i.putExtra(SnapEntry.EXTRA, nonce);
         i.setFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);   // setFlags：不沿用本局 intent 的 CLEAR_TASK 等，免得清掉主进程的任务栈
         try { startActivity(i); }
@@ -2481,7 +2724,19 @@ public class MainActivity extends Activity
         } catch (java.io.IOException error) {
             Log.e("S2Arm", "Touch layout reset failed: " + error.getMessage());
         }
-        loadTouchLayout();   // the game's preset if it has one, else the built-in layout
+        loadTouchLayout();   // the shared default for all games, else the game's preset, else the built-in layout
+    }
+
+    /** 本款这份设为全部游戏的默认（#3252，同 iOS makeGlobalDefault）：本款随即改为跟随新的默认。 */
+    private void makeGlobalTouchDefault() {
+        try {
+            touchLayouts.makeGlobalDefault();
+            Log.i("S2Arm", "Touch layout made default for all games");
+            loadTouchLayout();
+        } catch (java.io.IOException | IllegalArgumentException error) {
+            Log.e("S2Arm", "Touch default not saved: " + error.getMessage());
+            android.widget.Toast.makeText(this, R.string.touch_global_not_saved, android.widget.Toast.LENGTH_LONG).show();
+        }
     }
 
     private void updateTouchPad() {
@@ -2605,6 +2860,7 @@ public class MainActivity extends Activity
         if (event.getKeyCode() == KeyEvent.KEYCODE_BUTTON_START) watchStartHold(event);
         if (event.getAction() != KeyEvent.ACTION_MULTIPLE) {
             boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+            if (down && event.getRepeatCount() == 0 && playerAssign != null) playerAssign.onPadInput(event.getDevice());
             GamepadState pad = padFor(event.getDevice(), down);
             if (pad != null) { pad.button(bit, down); publishPad(pad); }
         }
@@ -2627,6 +2883,7 @@ public class MainActivity extends Activity
             event.getAxisValue(MotionEvent.AXIS_Z), event.getAxisValue(MotionEvent.AXIS_RZ),
             event.getAxisValue(MotionEvent.AXIS_HAT_X), event.getAxisValue(MotionEvent.AXIS_HAT_Y),
             event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_RTRIGGER), 0.15f);
+        if (playerAssign != null && padMotion.deliberate()) playerAssign.onPadInput(event.getDevice());
         GamepadState pad = padFor(event.getDevice(), padMotion.deliberate());
         if (pad != null) { pad.copyMotion(padMotion); publishPad(pad); }
         return true;

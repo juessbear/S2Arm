@@ -75,7 +75,8 @@ src=("$repo/android/tests/vk/t_replay_libpack_vsdepth.c" "$repo/graphics/nvn/rep
      "$repo/android/native/direct/source_store.c" "$repo/android/native/direct/control.c" "$repo/android/native/direct/input_identity.c" "$repo/android/native/direct/texture_facts.c"
      "$repo/runtime/src/s2a_sha256.c" "$repo/android/native/direct/json.c" "$repo/android/native/direct/jv.c" "$repo/android/native/direct/compile_request.c" "$repo/android/native/direct/compile_worker.c"
      "$repo/android/native/direct/offline_library.c" "$repo/android/native/direct/program_cache.c" "$repo/runtime/src/direct_host.c"
-     "$repo/graphics/nvn/gfx/nvn/nvn_tex.c" "$repo/graphics/nvn/gfx/tex/nvn_deswizzle.c" "$repo/android/native/nvn/nvn_vk_pipe_warm.c")
+     "$repo/graphics/nvn/gfx/nvn/nvn_tex.c" "$repo/graphics/nvn/gfx/tex/nvn_deswizzle.c" "$repo/android/native/nvn/nvn_vk_pipe_warm.c"
+     "$repo/android/tests/vk/crash_trace.c")   # 崩溃时打栈；放最后，负对照按下标换源文件不受影响
 binary="$out/test"; log="$out/run.log"
 args=()
 if [[ "$mode" == --negative-* ]]; then
@@ -110,7 +111,7 @@ elif mode == '--negative-zremap-off':
     after = 'if (0 && !compute && nvn == 0 && gfx && gfx->zremap) {'
 elif mode == '--negative-zremap-raw':
     path, name = repo / 'android/native/gfx_plat/nvk_shader.c', 'nvk_shader_mutant.c'
-    before = '            le->prog.z_raw = (lib_state != LIBPACK_ZREMAP); le->prog.lib_sourced = 1;'
+    before = '            le->prog.z_raw = !lp_state_zremap(lib_state); le->prog.lib_sourced = 1;'
     after = '            le->prog.z_raw = 1; le->prog.lib_sourced = 1;'
 elif mode == '--negative-zremap-memo':
     path, name = repo / 'android/native/gfx_plat/nvk_shader.c', 'nvk_shader_mutant.c'

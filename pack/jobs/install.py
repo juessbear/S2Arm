@@ -630,6 +630,7 @@ SIGN_ERRORS = (
     (r"provisioning profile[^\n]{0,100}(?:has expired|is expired|expired on)|expired provisioning profile", "provisioning_expired"),
     (r"No Account for Team|No accounts|not logged in|Your session has expired", "xcode_account_missing"),
     (r"No signing certificate|No certificate for team|Signing certificate is invalid|doesn't include signing certificate", "signing_certificate_missing"),
+    (r"Failed to find image for variant:\s*DeveloperDiskImage", "xcode_device_image_missing"),   # #3365：Xcode 比手机系统旧，缺开发者组件
 )
 
 
@@ -750,7 +751,7 @@ def push_pack(c, ident, bid, pack, udid=None, docs=None, ctx=None, pack_root=Non
         if m:
             c.diagnostic(m.group(0), code="manual_unpack_required", severity="warning")
             return got.get("files", 0), got.get("mb", 0) << 20
-        m = re.search(r"^S2A_PUSH_CODE (device_space_low|ios_install_no_space|ios_install_dir_unwritable)\t([^\n]+)", text, re.M)   # tools/push_pack.py：估算空间不够（玩家可确认继续）/ 真写满了 / 机上目录 App 写不进（删除重装）
+        m = re.search(r"^S2A_PUSH_CODE (device_space_low|ios_install_no_space|ios_install_dir_unwritable|xcode_device_image_missing)\t([^\n]+)", text, re.M)   # tools/push_pack.py：估算空间不够（玩家可确认继续）/ 真写满了 / 机上目录 App 写不进（删除重装）/ Xcode 比手机系统旧
         if m:
             raise Failure(m.group(2), code=m.group(1)) from e
         m = re.search(r"iPhone 写不进资源包：[^\n]*", text)   # tools/push_pack.py probe：推之前写探针失败、手机确实锁着（#333）  # 非玩家句
@@ -1527,6 +1528,7 @@ def write_s2arm(out, gid, cat, files, *, source_sha, pack_id, signer):
     head = dict(format=S2ARM_FORMAT, schema=1, title_id=gid, name=cat["name"], display_version=cat["display_version"],
                 host_abi=cat["host_abi"], chain=cat["chain"], rewriter_id=cat["rewriter_id"], image=cat["image"],
                 image_sha256=cat["image_sha256"], source_sha256=source_sha, pack=pack_id, bytes=nbytes, signer=signer,
+                **({"rewrite_gen": cat["rewrite_gen"]} if cat.get("rewrite_gen") else {}),   # 安卓：改写语义代数（导入核不比 App 新）
                 **{k: cat[k] for k in program_pack.PACKED_BY if cat.get(k)})   # 出包版本（同程序包清单）
     tmp = out.with_name(f".{out.name}.{os.getpid()}.partial")
     try:
@@ -2109,9 +2111,9 @@ def win_udid(c, W):
         try:
             links = W.mux_devices()
         except OSError as e:
-            hint = ("随包 usbmuxd 没起来：重启 S2Arm 再试；仍不行把日志 logs/usbmuxd.log 发给我们"
-                    if sys.platform.startswith("linux") else "从 Microsoft Store 装「Apple 设备」后重试")
-            raise Failure(f"连不上本机苹果设备服务（{e}）：{hint}。", code="device_pairing_required") from e
+            if not sys.platform.startswith("linux"):
+                raise Failure(APPLE_DEVICES_MISSING, code="win_apple_devices_missing", internal=f"连不上本机苹果设备服务：{e}") from e  # 非玩家句
+            raise Failure(f"连不上本机苹果设备服务（{e}）：随包 usbmuxd 没起来：重启 S2Arm 再试；仍不行把日志 logs/usbmuxd.log 发给我们。", code="device_pairing_required") from e
         udids = list(dict.fromkeys(u for u, _, _ in links if u))
         if (want and match(udids)) or (not want and udids):
             break
@@ -2424,7 +2426,7 @@ def win_install_failure(e, c=None):
     from errors import RECOVERY
     if code in RECOVERY and code not in ("device_install_failed", "job_failed"):
         # 连不上签名服务器：plumesign 那句是系统的本地化原话（如「不知道这样的主机。 (os error 11001)」），一并上屏，玩家 / 帮他的人能照着查网络
-        said = f"（Impactor 原话：{str(e).split('：', 1)[-1].strip()}）" if code == "signing_server_unreachable" else ""
+        said = f"（Impactor 原话：{str(e).split('：', 1)[-1].strip()}）" if code in ("signing_server_unreachable", "signing_server_down") else ""
         return Failure("签名装机没成：" + on_device(RECOVERY[code], kind) + said, code=code, internal=str(e))  # 非玩家句
     return Failure(str(e), code=code)
 
@@ -2985,9 +2987,8 @@ def phone_game_name(c, ph, gid, names):
             dst = Path(w) / "control.nacp"
             cl = devpush_client(c, ph.udid, phone_bid(ph), w)
             if any(cl.get(f"{root}/ctl/control.nacp", dst) for root in (game_pack(gid, PACK_GAMES_ALT), game_pack(gid), game_pack_old(gid))):
-                dump = library.engine_tool(c, "ns2_dump")
-                n = dst.read_bytes()
-                return dump.nacp_title(n, 14) or dump.nacp_title(n, 0) or gid
+                dn = library.engine_tool(c, "display_name")
+                return library.pick_title(dn.title_names(dst.read_bytes()), c.r.get("uiLanguage")) or gid
     except Exception:   # noqa: BLE001 —— 名字读不到就用游戏号
         pass
     return gid
@@ -3035,6 +3036,7 @@ def push_program(cl, gid, pkg, inbox, custom=None, cat=None):
              if p.is_file() and p.name not in (program_pack.META, program_pack.KEY, program_pack.CATALOGUE)]
     if custom and custom.get("name"):
         shown["name"] = custom["name"]
+        shown.pop("names", None)   # 玩家改的名字不随界面语言换（手机按 names 选名，没有才用 name）
     if custom and custom.get("cover") and Path(custom["cover"]).is_file():
         icon = f"program/Games/{gid}/icon.jpg"
         files = [x for x in files if x[0] != icon] + [(icon, Path(custom["cover"]))]
@@ -3216,7 +3218,11 @@ UPDATE_NEEDS_REPACK_SOURCE_ELSEWHERE = "这款的着色器库这次没能重编�
 UPDATE_NEEDS_SOURCE_ELSEWHERE = "这款的着色器库这次没能重编：游戏库里重编要用的游戏文件和这款的原件都不在了。到游戏页点「更新这款」，按那里的提示先找回这款的原件，再从原件重新出整个包。"
 UPDATE_NEEDS_REPACK_ELSEWHERE = "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够）：原件还在，到游戏页点「更新这款」，按那里的提示从原件重新出整个包（时间较长）。"
 UPDATE_NEEDS_REPACK_NO_SOURCE_ELSEWHERE = "这款要整款重新出包才能更新完（运行环境的约定变了，只换着色器库不够），但这款的原件不在了。到游戏页点「更新这款」，按那里的提示先找回这款的原件，再从原件重新出整个包。"
-SHELL_INSTALL_FIRST = "手机上还没装 S2Arm：先点「安装 S2Arm」，装好后再把这款推到 iPhone。"
+# 手机上列不出 S2Arm（#3267 / D-KF98：装在 LiveContainer 里的 S2Arm 系统只看得到 LiveContainer 本身，电脑认不出、推不进）：玩家判断不了是哪种，直接说
+SHELL_INSTALL_FIRST = "手机上找不到单独安装的 S2Arm：S2Arm 若装在 LiveContainer 里，电脑认不出也推不进；请把 S2Arm 单独装（SideStore / 签名工具直装，或点「安装 S2Arm」），装好后再把这款推到 iPhone。"
+# Windows 连不上本机苹果设备服务（#3267 / D-2E39：WinError 10061 = 没装 Apple Devices / iTunes）：直接说缺什么、去哪装；码 win_apple_devices_missing 与「准备这台电脑」那一项同码，
+#   界面行上给「去准备这台电脑」一键跳过去（launchers/windows/launcher/App/ExportFlow.cs）。原先报 device_pairing_required，下一步写成「重新连线、点信任」，玩家照做没用
+APPLE_DEVICES_MISSING = "这台电脑缺 Apple 设备支持，认不出 iPhone / iPad：请从微软商店装 Apple Devices（或 iTunes）后重试。"
 SHELL_UPDATE_FIRST = "手机上的 S2Arm 不是这一版：先点「更新 S2Arm」，再把这款推到 iPhone。"
 
 
@@ -3804,7 +3810,7 @@ def update_mac_lib(c, gid):
         return False
     runtime = layout.image_mac(c, gid, create=False)
     import sgrade, sgrade_bf
-    if not (runtime / "manifest.json").is_file() or not sgrade_bf.mac_due(c, gid, read(runtime / "manifest.json", {})):
+    if not (runtime / "manifest.json").is_file() or not sgrade_bf.mac_due(c, gid, read(runtime / "manifest.json", {}), runtime):
         return False
     with c.idle(sgrade.game_lock(gid)) as free:
         if not free:
@@ -3994,15 +4000,27 @@ def bundle_replace_check(c, ph, gid, bid, *, shell=False):
     玩家点继续（请求带 acceptBundleReplace）才装；设备记录里没有同包名的别的东西不问"""
     if c.r.get("acceptBundleReplace") is True:
         return
-    rec = layout.load_device(c, ph.key)
-    same = lambda b: str(b or "").lower() == bid.lower()
-    names = [app_meta(c, g)[1] for g, v in (rec.get("apps") or {}).items() if g != gid and same((v or {}).get("bundleId"))]
-    if not shell and rec.get("shellId") and same(rec.get("bundleId")):
-        names.append(SHELL_NAME)
-    if names and bid.lower() not in (bids_on_phone(c, ph.key) or {bid.lower()}):
-        return   # 记录里有、手机上这个包名已经没了（玩家在手机上删了）：什么也顶不掉，不问（#2715）；列不出照问
+    names = occupant_names(c, bundle_occupants(c, ph, gid, bid, shell=shell))
     if names:
         raise Failure(APP_BUNDLE_REPLACE_ASK.format("、".join(f"「{n}」" for n in names), bid), code="app_bundle_replace_confirm")
+
+
+def bundle_occupants(c, ph, gid, bid, *, shell=False):
+    """这台手机上包名 bid 正占着的别的东西：设备记录里同包名的别款独立 App（游戏号），shell 假时加通用 S2Arm（""）。
+    记录里有、手机上这个包名已经没了（玩家在手机上删了）→ 空（#2715）；手机上的包名列不出 → 按记录算"""
+    rec = layout.load_device(c, ph.key)
+    same = lambda b: str(b or "").lower() == bid.lower()
+    who = [g for g, v in (rec.get("apps") or {}).items() if g != gid and same((v or {}).get("bundleId"))]
+    if not shell and rec.get("shellId") and same(rec.get("bundleId")):
+        who.append("")
+    if who and bid.lower() not in (bids_on_phone(c, ph.key) or {bid.lower()}):
+        return []
+    return who
+
+
+def occupant_names(c, who):
+    """bundle_occupants 的结果 → 玩家看到的名字（"" = 通用 S2Arm）"""
+    return [app_meta(c, g)[1] if g else SHELL_NAME for g in who]
 SHELL_DISTRIBUTION = "现在用的证书缺「调试权限（get-task-allow）」（分发证书），通用 S2Arm 里的游戏打不开：在设置里把出法改成「独立 App」就能玩。"
 APP_STALE = "「{0}」的独立 App 要按新版重新出包：先给它「打 iPhone 包」，再推到 iPhone。"
 APP_UPDATE_FAILED = "「{0}」的独立 App 这次没更新：{1}"
@@ -4015,16 +4033,21 @@ def app_phone(ph, bid, standalone=True):
     return ap
 
 
-def keep_app_bundle(c, ph, gid, many):
+def keep_app_bundle(c, ph, gid, many, fixed_bid=""):
     """#2714 显式描述文件的独立 App 要不要保留原包名（io.s2arm.games.app.<程序号小写>，devcert.bundle_id keep）：同一次推多款（push_selected）时保留——
-    共用描述文件那一个包名只会让后一款顶掉前一款，本来就一定坏；只出一款维持现状。这款上次已按原包名装在这台手机上（设备记录 apps[号].bundleId）
-    也保留：续签、补 NRO、单款再推都对同一个 App，不换回描述文件的包名把它顶成另一个 App"""
+    共用描述文件那一个包名只会让后一款顶掉前一款，本来就一定坏。这款上次已按原包名装在这台手机上（设备记录 apps[号].bundleId）
+    也保留：续签、补 NRO、单款再推都对同一个 App，不换回描述文件的包名把它顶成另一个 App。
+    单款推送时描述文件那个包名（fixed_bid）在这台手机上正被别款独立 App / 通用 S2Arm 占着也保留（12-18 #2714 D-7TBV：玩家已有一款占着，
+    单推第二款必顶；同一张证书和描述文件按原包名分开装，玩家自己用别的签名工具实测两款能同时装、同时玩）——玩家点了「仍然继续」
+    （acceptBundleReplace，设备不认原包名签法时退回来问的）就不保留。手机上没有别的占着、只出一款维持现状（描述文件的包名，设备一定认）"""
     if many:
         return True
     import ipa as packer
     rec = layout.load_device(c, ph.key) if ph is not None and getattr(ph, "key", None) else {}
     v = (rec.get("apps") or {}).get(gid.upper()) or {}
-    return isinstance(v, dict) and str(v.get("bundleId") or "").lower() == packer.standalone_bundle(gid)
+    if isinstance(v, dict) and str(v.get("bundleId") or "").lower() == packer.standalone_bundle(gid):
+        return True
+    return bool(fixed_bid) and c.r.get("acceptBundleReplace") is not True and bool(getattr(ph, "key", None)) and bool(bundle_occupants(c, ph, gid, fixed_bid))
 
 
 KEPT_BUNDLE_CHECKS = (   # 保留原包名装机被拒时，系统是哪一项校验拒的（devicectl / 设备服务原文）→ 报给玩家的校验名
@@ -4042,7 +4065,11 @@ def kept_bundle_rejected(e, name, bid):
     check = next((label for pat, label in KEPT_BUNDLE_CHECKS if re.search(pat, text, re.I)), None)
     if check is None:
         return None
-    return Failure(APP_KEPT_BUNDLE_REJECTED.format(name, check, bid), code="app_kept_bundle_rejected", internal=str(e))
+    f = Failure(APP_KEPT_BUNDLE_REJECTED.format(name, check, bid), code="app_kept_bundle_rejected", internal=str(e))
+    f.internal_check = check
+    return f
+APP_KEPT_REJECTED_ASK = ("这台设备不认按原包名单独装「{0}」（系统安装服务拒了，校验项：{1}），只能用描述文件的包名 {3} 装，会顶掉手机上的{2}："
+                         "点「仍然继续」照装；不想顶掉就换一份通配描述文件（App ID 以 .* 结尾）。")
 
 
 def app_bundle(c, ph, gid, many=False):
@@ -4053,7 +4080,7 @@ def app_bundle(c, ph, gid, many=False):
         _, prof, _ = devcert.stored(c)
         prof = devcert.parse_profile(prof)
         bid, own = devcert.bundle_id(prof, gid)
-        if not own and keep_app_bundle(c, ph, gid, many):
+        if not own and keep_app_bundle(c, ph, gid, many, bid):
             bid, own = devcert.bundle_id(prof, gid, keep=True)
         return bid, devcert.team(c)["id"], not own
     W = getattr(ph, "W", None)
@@ -4069,7 +4096,7 @@ def app_meta(c, gid):
     from space_rule import selected_packages
     gid = gid.upper()
     g = next((x for x in c.catalog()["games"] if str(x.get("id", "")).upper() == gid), {}) or {}
-    name = (library.game_custom(c, gid) or {}).get("name") or g.get("name") or gid
+    name = library.ui_title(c, dict(g, id=gid))   # 同游戏库显示名：改过名用改的，否则按界面语言选（#2560）
     try:
         picks = [p for p in selected_packages(g) if p.get("type") in ("base", "update")] if g.get("packages") else []
     except (KeyError, TypeError):
@@ -4187,6 +4214,12 @@ def put_app(c, gid, ph, steps=True, many=False):
             why = kept_bundle_rejected(e, app_meta(c, gid)[1], bid) if kept else None
             if why is None:
                 raise
+            if not many:   # 单款按「描述文件的包名被占着」保留原包名、设备不认这种签法：退回装前那一问（顶掉谁、点继续按描述文件的包名装）
+                fixed, _ = devcert.bundle_id(devcert.parse_profile(devcert.stored(c)[1]), gid)
+                names = occupant_names(c, bundle_occupants(c, ph, gid, fixed))
+                if names:
+                    raise Failure(APP_KEPT_REJECTED_ASK.format(app_meta(c, gid)[1], why.internal_check, "、".join(f"「{n}」" for n in names), fixed),
+                                  code="app_bundle_replace_confirm", internal=str(e)) from e
             raise why from e
         # 装上的这份留进这款的游戏文件夹（app_folder.py）：证书签的用签好的那份，Apple ID 的留未签名容器（AltStore / SideStore 可直接用）
         signed_ipa = devcert.signed_app_ipa(c, got)
@@ -4273,7 +4306,7 @@ PUSH_SELECTED = "push_selected.json"   # 「更新所选」这一轮的进度（
 # 换哪一款都一样做不下去的：手机上没装 / 壳不是本版、手机断开或没准备好——整轮停下报这个原因；别的失败只记这一款、接着推下一款
 PUSH_OFFLINE = ("device_not_connected", "device_not_ready", "device_pairing_required")   # 设备没连上 / 没就绪：「更新所选」改成只在电脑上更新（#2875）
 PUSH_OFFLINE_LOCAL = "设备没连上：所选 {0} 款已在电脑上更新好。连上设备后再点「更新所选」把它们推过去（只推变了的）。"
-PUSH_SELECTED_STOP = ("shell_install_required", "shell_update_required", "device_not_connected", "device_not_ready", "device_required")
+PUSH_SELECTED_STOP = ("shell_install_required", "shell_update_required", "win_apple_devices_missing", "device_not_connected", "device_not_ready", "device_required")
 
 
 def ensure_ios_pack(c, gid):

@@ -19,7 +19,7 @@
 extern "C" {
 #endif
 #define S2A_SOURCE_MAX_ENTRIES 4096      // 未 pin 条目的容量；淘汰只在这部分里选最旧
-// 活 program pin 的额外槽位。P5R 真机（2026-12-09）：16,384 个 pin 槽 + 4,096 个可淘汰槽在启动约 13 秒后全部占满
+// 活 program pin 的额外槽位。一款 CRI 中间件游戏真机（2026-12-09）：16,384 个 pin 槽 + 4,096 个可淘汰槽在启动约 13 秒后全部占满
 //   （entries=20480 bytes=93204480 slots=20480/20480），之后注册的每个程序 keep 失败；绘制时算不出输入身份、整笔跳过
 //   （shader source_snapshot_missing → program_unresolved）。晚绑定的动态文字着色器全落在这之后，排版文字整屏不画
 //   （预烘焙的精灵字照常）。提到 65,536：槽位不再是瓶颈；内存仍由 S2A_SOURCE_HARD_BYTES 兜底（实测每条约 4.5 KB）。
@@ -74,6 +74,9 @@ int s2a_source_get(const uint8_t key[8], uint32_t array_index, struct s2a_source
 int s2a_source_get_key(const uint8_t key[8], struct s2a_source_entry_view *out);
 // 是否已有一份完整快照（Bind 时用它避免重读可能已失效的 guest control）。
 int s2a_source_has(const uint8_t key[8]);
+// 按 key 查不到时说清是哪种（拒收原因具名用，只读）：0 = 能查到；1 = 没有这个 key 的活条目（没登记 / 已淘汰）；
+//   2 = 这个 key 被判歧义（同一短 key 出现过不同内容，按它的查找一律失败）；3 = 源存储还没建索引
+int s2a_source_miss_kind(const uint8_t key[8]);
 // 生命周期引用：acquire 命中时 pinned，out->ref 是引用令牌；必须用同一令牌 release。
 int s2a_source_acquire(const uint8_t key[8], struct s2a_source_entry_view *out);
 void s2a_source_release(uint64_t ref);

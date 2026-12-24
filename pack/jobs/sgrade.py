@@ -55,7 +55,7 @@ def find_program(c, game, extract=True):
     if d:
         return "saved", d
     try:
-        if extract_valid(c, game):
+        if extract_valid(c, game, parked=True):   # 只取 exefs：RomFS 腾进 IMG 也行
             return "cache", shared_dir(c, game) / "extract/exefs"
     except (OSError, Failure, ValueError):
         pass
@@ -112,11 +112,12 @@ def scan(c):
         pats = local_patches(c, gid, bid, oth) if bid else {}
         import patches as _p   # 维护者 11-15「两者合成一套」：没社区满屏补丁、这一版在宽屏已验证名单 → 满屏算我方通用满屏
         own = not pats.get("widescreen") and _p.own_widen(c, gid, bid)
-        import sgrade_bf   # 直连库缺可读瓦片版着色器（_bf）：iPhone 看 game.json ios.bfGen，Mac 看运行版本清单 bfGen
+        import sgrade_bf   # 直连库要不要补：iPhone 用 sgrade_bf.due，Mac 与 upgrade_mac 同一处判据（sgrade_bf.mac_due：bfGen / libGen / shaderMiss）
         from core import read
+        mac_dir = layout.image_mac(c, gid, create=False)
         bf = dict(iphone=iphone and sgrade_bf.due(c, gid),
-                  mac=mac and sgrade_bf.stale(read(layout.image_mac(c, gid, create=False) / "manifest.json", {}).get("bfGen"))
-                      and (layout.image_mac(c, gid, create=False) / "shaders/direct/keys.tsv").is_file())
+                  mac=mac and (mac_dir / "shaders/direct/keys.tsv").is_file()
+                      and sgrade_bf.mac_due(c, gid, read(mac_dir / "manifest.json", {}), mac_dir))
         games.append(dict(id=gid, name=g.get("name") or gid, bfPending=bf, program=where, build=bid, patches=pats, total=sum(pats.values()) + (1 if own else 0),
                           ownWiden=bool(own), iphone=iphone, mac=mac, off=info.get("sgradeOff") is True,
                           versions={"mine": _p.display_version(c, g) or "",
@@ -283,10 +284,10 @@ def _queue_lock(c):
 
 
 def _queue_live(q):
-    from core import pid_alive, pid_start
+    from core import pid_alive, same_process
     if not isinstance(q, dict) or not q.get("pid") or q.get("finished"):
         return False
-    return pid_alive(q["pid"]) and (not q.get("pidStart") or pid_start(q["pid"]) == q["pidStart"])
+    return pid_alive(q["pid"]) and same_process(q["pid"], q.get("pidStart"), q.get("pidBirth", ""))
 
 
 def _queue_write(c, q):
@@ -319,7 +320,7 @@ def upgrade_batch(c):
     """作业 sgradeUpgradeBatch {gameIds}（也收单个 gameId）：见上方队列说明。跑队列时每款发 type=batch 事件 phase start / end（index / count，
     end 带 status），每款内部的事件带 gameId 与整款进度 sgradeProgress（界面只认它；done / total 是段内计数，不当整款进度）"""
     import os, time
-    from core import Cancelled, pid_start, read, trace
+    from core import Cancelled, pid_birth, pid_start, read, trace
     ids = []
     for g in list(c.r.get("gameIds") or []) + ([c.r["gameId"]] if c.r.get("gameId") else []):
         g = str(g or "").upper()
@@ -336,7 +337,7 @@ def upgrade_batch(c):
             _queue_write(c, q)
             trace(c, f"S 级升级队列在跑（{q['task']}）：追加 {len(add)} 款 {' '.join(add)}")  # 非玩家句
             return dict(joined=q["task"], added=add, status=queue_status(c))
-        q = dict(task=c.task, pid=os.getpid(), pidStart=pid_start(os.getpid()), started=time.time(), items=[dict(gameId=g, state="queued") for g in ids])
+        q = dict(task=c.task, pid=os.getpid(), pidStart=pid_start(os.getpid()), pidBirth=pid_birth(os.getpid()), started=time.time(), items=[dict(gameId=g, state="queued") for g in ids])
         _queue_write(c, q)
     keep, cur = c.r, None
 

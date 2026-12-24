@@ -2,7 +2,9 @@
 // Objects are stored in place in the NVN object memory allocated by the game, with size not exceeding the reserved size in nvn.h (FITS static assertion).
 // State objects (Blend / Color / ... 4–0x18 bytes) are small structs the game copies by value; their layout is packed in place with bit-fields.
 #pragma once
+#include <pthread.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include "nvn.h"
 #include "nvn_tex.h"
@@ -57,6 +59,17 @@ typedef struct {
     uint32_t magic; nvn_texdesc d; uint8_t has_layout, set_swz : 1, stencil : 1; uint16_t swz; nvn_texlayout L; uint8_t *mem; pool_t *pool; int64_t off; uint8_t layout[8];
     uint64_t serial;                     // Initialization serial: the replay layer uses it to find the MTLTexture in the host table (the game may copy the object by value, so object pointers cannot be stored)
 } tex_t;                                                                                     FITS(tex_t, NVNtexture);
+// 宿主能读的存储字节数（#819）：普通池里的贴图截到池尾。按稀疏规则排布的贴图（SPARSE 标志、整页对齐）放进比它小的普通池时，算出的存储（64 KB）越过池尾，
+//   越过的那段是补齐、游戏从不放数据，真机 GPU 也只读贴图真用到的地址；按全长读（逐页哈希 / 写保护 / GPU 去混排源）会读进池后没映射的内存，iPad 上 SIGBUS
+//   （贴图 64×64 ASTC 4×4 7 级、存储 +65536、池 8192）。稀疏池（按页表取）与不在池里的照旧
+//   统一入口：凡按存储长度读 / 写游戏内存里的贴图字节（哈希、拷贝、比较、上传、回读、写入随包数据）都用它，不用 t->L.size（诊断#dc0920 是 #819 之后漏的第二处）
+int nvn_sparse_pool(const void *pool);
+static inline uint64_t tex_rd_size(const tex_t *t) {
+    if (!t->pool || !t->pool->mem || nvn_sparse_pool(t->pool)) return t->L.size;
+    const uint8_t *end = t->pool->mem + t->pool->size;
+    if ((const uint8_t *)t->mem < t->pool->mem || (const uint8_t *)t->mem >= end) return t->L.size;
+    uint64_t room = (uint64_t)(end - (const uint8_t *)t->mem); return t->L.size < room ? t->L.size : room;
+}
 _Static_assert(sizeof(tex_t) <= 0x80, "tex_t exceeds the newer SDKs' NVNtexture (0x80)");
 // The newer SDK's (NVN 55, SMBW) NVNtextureView is only 16 bytes: the game keeps it in a 16-byte stack slot (main +0x5796c), and the former 28-byte record wrote out of bounds over the saved fp / lr,
 //   so the function returned to 0x100000000 and crashed. Packed into 16 bytes: levels / layers / format / target + swizzle and depth-stencil mode (the last two only recorded for now)
@@ -78,6 +91,7 @@ typedef struct { uint32_t magic, nstage; NVNshaderData sd[6]; uint64_t serial; }
 
 // ext_ev / ext_val：来自别的队列的栅栏（nvnSyncInitializeFromFencedGLSync：GL 层的共享事件与提交序号）；NULL = 普通 NVN 栅栏
 typedef struct { uint32_t magic, fenced; uint64_t fence; void *ext_ev; uint64_t ext_val; } sync_t;   FITS(sync_t, NVNsync);
+#define SYNC_MAGIC MAGIC('S', 'Y', 'N', 'C')
 // Publish fence then fenced. A plain store of fenced first lets another core observe "done" while fence is still 0;
 // nvn_be_wait(0) returns immediately because the completed counter starts at 0. Release on fenced pairs with the acquire in sync_published.
 static inline void sync_publish_ext(sync_t *s, uint64_t fence, void *ev, uint64_t v) {
@@ -86,6 +100,67 @@ static inline void sync_publish_ext(sync_t *s, uint64_t fence, void *ev, uint64_
     __atomic_store_n(&s->fenced, 1u, __ATOMIC_RELEASE);
 }
 static inline void sync_publish(sync_t *s, uint64_t fence) { sync_publish_ext(s, fence, NULL, 0); }   // 重新围栏：别的队列的栅栏作废
+// ---- 宿主侧同步对象活表（#3265 / D-7S5W）：地址 → 代号。宿主所有「迟到写」都先查它，不读客体内存判活。
+//   病：宿主延后发布（回放里录的 OP_FENCE_SYNC、跨队列欠着的栅栏）拿的是游戏的指针；游戏 nvnSyncFinalize 并释放之后再写，写的是别人的内存——
+//   0x40 字节堆块 +4 被写 u32 1（fenced），那块正在 SDK 堆 TlsHeapCache 空闲链里，加密链指针高 32 位成 1，下一次取块崩。
+//   判客体里的 magic 不行：块释放后 +0 是堆写的加密指针（读的就是已释放内存），块又被分配成新同步对象时 magic 重新对上，旧发布会写到新对象上。
+//   做法：nvnSyncInitialize 登记（每次发新代号，从 1 起），nvnSyncFinalize 摘掉；录发布时记下当时的代号，真写时在表锁里核
+//   「地址还在表里、代号相同」才写，否则不写、计数（sync_pub_note 由 hle_nvn.c 报红）。查与写同在表锁里，对 Finalize 是原子的：
+//   Finalize 返回之后宿主不会再写这块。表与计数是弱定义，所有编进这个头的目标文件共用一份（两端同一机制）
+enum { SYNC_SRC_QUEUE, SYNC_SRC_REPLAY, SYNC_SRC_MTL, SYNC_SRC_XQ, SYNC_SRC_N };
+typedef struct { const void *a; uint32_t gen; } sync_slot_t;
+typedef struct sync_tab_s { pthread_mutex_t mu; sync_slot_t *t; uint32_t cap, n, gen; } sync_tab_t;
+__attribute__((weak)) sync_tab_t g_synct = {PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0, 0};
+__attribute__((weak)) uint64_t g_sync_dropped[SYNC_SRC_N][2];   // [来源][0 地址不在表里（已 Finalize）/ 1 代号对不上（同一地址已重新 Initialize）]；只经 __atomic 读写
+static inline uint32_t sync_slot_of(const void *a, uint32_t cap) { return (uint32_t)(((uint64_t)(uintptr_t)a * 0x9E3779B97F4A7C15ull) >> 32) & (cap - 1); }
+static inline sync_slot_t *sync_find_locked(const void *a) {
+    if (!g_synct.cap) return NULL;
+    for (uint32_t i = sync_slot_of(a, g_synct.cap);; i = (i + 1) & (g_synct.cap - 1)) { if (g_synct.t[i].a == a) return &g_synct.t[i]; if (!g_synct.t[i].a) return NULL; }
+}
+static inline void sync_put_locked(const void *a, uint32_t gen) {
+    for (uint32_t i = sync_slot_of(a, g_synct.cap);; i = (i + 1) & (g_synct.cap - 1)) if (!g_synct.t[i].a) { g_synct.t[i].a = a; g_synct.t[i].gen = gen; g_synct.n++; return; }
+}
+// nvnSyncInitialize（及其它初始化入口）：登记，回新代号（同一地址再登记 = 新对象，旧代号作废）。表扩不了 0：不登记，此后对它的发布都拦下并报红
+static inline uint32_t sync_reg(const void *a) {
+    pthread_mutex_lock(&g_synct.mu);
+    sync_slot_t *e = sync_find_locked(a);
+    if (!e && (g_synct.n + 1) * 2 > g_synct.cap) {   // 半满就扩一倍、全部重插
+        const uint32_t oc = g_synct.cap, nc = oc ? oc * 2 : 256; sync_slot_t *ot = g_synct.t, *nt = (sync_slot_t *)calloc(nc, sizeof *nt);
+        if (!nt) { pthread_mutex_unlock(&g_synct.mu); return 0; }
+        g_synct.t = nt; g_synct.cap = nc; g_synct.n = 0;
+        for (uint32_t i = 0; i < oc; i++) if (ot[i].a) sync_put_locked(ot[i].a, ot[i].gen);
+        free(ot);
+    }
+    uint32_t g = ++g_synct.gen; if (!g) g = ++g_synct.gen;   // 0 留给「不在表里」
+    if (e) e->gen = g; else sync_put_locked(a, g);
+    pthread_mutex_unlock(&g_synct.mu);
+    return g;
+}
+// nvnSyncFinalize：摘掉（后移删除，保持探测链）
+static inline void sync_unreg(const void *a) {
+    pthread_mutex_lock(&g_synct.mu);
+    sync_slot_t *e = sync_find_locked(a);
+    if (e) {
+        uint32_t i = (uint32_t)(e - g_synct.t); g_synct.t[i].a = NULL; g_synct.n--;
+        for (uint32_t j = (i + 1) & (g_synct.cap - 1); g_synct.t[j].a; j = (j + 1) & (g_synct.cap - 1)) {
+            const sync_slot_t x = g_synct.t[j]; g_synct.t[j].a = NULL; g_synct.n--; sync_put_locked(x.a, x.gen);
+        }
+    }
+    pthread_mutex_unlock(&g_synct.mu);
+}
+// 录发布时取当前代号（0 = 不在表里）
+static inline uint32_t sync_gen(const void *a) { pthread_mutex_lock(&g_synct.mu); const sync_slot_t *e = sync_find_locked(a); const uint32_t g = e ? e->gen : 0; pthread_mutex_unlock(&g_synct.mu); return g; }
+// 迟到写：地址在表里且代号 = gen 才写（gen = SYNC_GEN_NOW：游戏线程当场发布，只要求还在表里）。1 = 写了
+#define SYNC_GEN_NOW UINT32_MAX
+static inline int sync_publish_gen(sync_t *s, uint32_t gen, uint64_t fence, void *ev, uint64_t v, int src) {
+    pthread_mutex_lock(&g_synct.mu);
+    const sync_slot_t *e = sync_find_locked(s);
+    const int ok = e && gen && (gen == SYNC_GEN_NOW || e->gen == gen);
+    if (ok) sync_publish_ext(s, fence, ev, v);
+    pthread_mutex_unlock(&g_synct.mu);
+    if (!ok) __atomic_fetch_add(&g_sync_dropped[src][e != NULL], 1, __ATOMIC_RELAXED);
+    return ok;
+}
 // 已发布且是别的队列的栅栏：*ev / *v 给出要等的共享事件与值
 static inline int sync_ext(const sync_t *s, void **ev, uint64_t *v) {
     if (!__atomic_load_n(&s->fenced, __ATOMIC_ACQUIRE)) return 0;
@@ -371,7 +446,7 @@ void nvn_be_use_stats(uint64_t *call, uint64_t *skip);
 uint64_t nvn_be_ds_omit(void);   // Cumulative number of passes with no depth attachment because the lookahead proved depth-stencil unused
 uint64_t nvn_be_drawable_ns_take(void);   // Take and zero: cumulative ns spent waiting for nextDrawable in present   // Cumulative useResource calls actually issued / skipped by same-encoder dedup   // Cumulative argument buffer new-encode / reuse counts
 void nvn_be_bw(uint64_t *load, uint64_t *store, uint64_t *full_rw_passes);   // Cumulative attachment load / store bytes, cumulative number of full load-store passes
-const char *nvn_diag_path(const char *p, char *buf, size_t n);   // Diagnostic output file path: on iOS a relative path goes under $HOME/Documents (the process cwd is not writable; the run executor pulls from Documents), directories created
+const char *nvn_diag_path(const char *p, char *buf, size_t n);   // Diagnostic output file path: a relative path goes under the documents root (S2A_DOCS, else $HOME/Documents) on iOS, and on the Mac when S2A_DOCS is set (the process cwd is not writable; the run executor pulls from Documents), directories created
 uint64_t nvn_be_udc_saved_bytes(void);                                      // Write-back bytes actually saved by DM_NVN_UNWRITTEN_DC
 int nvn_be_has_window(void);
 int nvn_be_fps_target(void);                                   // target frame rate 30 / 60 (power-saving mode, DM_FPS, the game itself asking for 30)
@@ -399,14 +474,16 @@ uint64_t rp_sync_pipelines_created(void);   // 新回放层后端：前台成功
 void nvn_be_create_stats(uint64_t *lib, uint64_t *pso);
 // CPU texture read: starting at level / layer0, written into dst with row / img byte strides
 void nvn_be_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img);
-// 本线程之后的 nvn_be_read_texels：线性存储、内容归 GPU 的贴图也走 GPU 拷出（on = 1）。只给诊断读回用（帧录读「只在 GPU 上的贴图」），
-//   游戏线程上的 ReadTexels 不开：照旧拒，正式游戏行为不变。同步自 S2Harmony（实现在 replay/rp_entry.c）
+// 兼容接口：线性存储的单级 2D 贴图现在游戏线程也走同一套读回（内容在游戏内存里按行拷，GPU 写过的走 rt_gpu 拷出）；
+//   开关不再改变准入，保留符号供帧录 / 诊断调用。同步自 S2Harmony（实现在 replay/rp_entry.c）
 void nvn_be_read_texels_linear_gpu(int on);
 // Descriptor pool registration (texture ID / sampler ID → object snapshot), program release
 void nvn_be_reg_tex(int id, const tex_t *t, const view_t *v);
 void nvn_be_unreg_tex_range(int base, int n);   // 贴图池销毁时清它那段编号的登记（hle_nvn.c dpool_finalize）
 // textures written by WriteTexels (recorded by serial): the replay layer treats them like packaged textures, uploaded from guest memory and re-uploaded on dirty pages
 void nvn_be_tex_cpu_written(const tex_t *t);
+// 宿主替游戏写贴图存储（WriteTexels）前后各调一次（done = 0 / 1）：写前 / 写后整段解保护、记脏不算游戏写别处，同页仍待落回的 GPU 内容照常落（nvn_mtl.m gpw_host_write_*；回放层不需要，空实现）
+void nvn_be_tex_host_write(const tex_t *t, int done);
 int nvn_be_tex_gpu_owned(uint64_t serial);                                  // its host texture is a render target or shader-writable: GPU content, never re-uploaded from guest memory
 // A program's per-stage shader key (hle_nvn.c): the first 8 bytes of sha256(first 0x880 bytes of the control section (its own length when shorter; two volatile spans zeroed, nvn_key.h) + code area);
 //   an old package keyed without the zeroing gets its old key (keys_hash). Computed at SetShaders (NVN lets the caller free the control section once it returns, and Unity does);

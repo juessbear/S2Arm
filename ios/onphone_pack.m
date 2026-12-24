@@ -28,6 +28,7 @@
 #include "s2a_docs.h"        // s2a_container_docs、s2a_pack_root
 #include "s2a_launch_ctx.h"  // s2a_program_games_root
 #include "nx_pack_gc.h"      // s2a_nx_pack_gc_init：出包库的 .NET 运行时单独选 GC 档（ios/nx_pack_gc.m）
+#include "onphone_install.h"  // s2a_opi_*：装库段的文件搬动、失败 / 放弃时退回装之前（ios/onphone_install.m）
 #include "cloud_seed.h"      // s2a_cloud_seed_fetch
 #include "onphone_pack_shader.h"  // s2a_onphone_pipelines_bg_run
 #include "onphone_verdict.h"  // s2a_opp_verdict / s2a_opp_degrade_note：段结论行与降级黄条（判断只在那一处）
@@ -87,6 +88,7 @@ static struct {
     char gid[20], name[256], version[64], src_name[256], why[1024], note[512];
     char more[2048];                // 附加提示（见 onphone_pack.h）；续跑标记里存着
     int no_shaders;
+    int noseed;                       // 段 7 前云端管线种子没取到：1 取失败（没联网等）/ 2 等 60 秒还没取完；续跑标记里存着，出好时并进完成页提示（没网时基础管线静默少出，玩家首局更卡却不知道原因）
     char degrade[512];                // 段 7 走空库的具名原因（phone_pack.py shaderbuild 交回的 degrade，取自报错原文首行）；续跑标记里存着
     char work[1024], job[1100], keys[1024];
     char run_id[40];                  // 本单号：开始出包时新给、续跑沿用（存进 job.json），写进终态文件 pack.state
@@ -178,7 +180,7 @@ static void save_job_locked(void) {
     double el = G.elapsed_acc + (G.run_t0 ? now_s() - G.run_t0 : 0);
     NSDictionary *d = @{@"v": @1, @"srcs": G.srcs ?: @[], @"status": st,
                         @"gid": @(G.gid), @"name": @(G.name), @"version": @(G.version), @"src_name": @(G.src_name), @"elapsed": @(el),
-                        @"failed": @(G.state == S2A_OPP_FAILED), @"why": @(G.why), @"note": @(G.note), @"more": @(G.more), @"no_shaders": @(G.no_shaders), @"degrade": @(G.degrade), @"stage": @(G.stage), @"run_id": @(G.run_id)};
+                        @"failed": @(G.state == S2A_OPP_FAILED), @"why": @(G.why), @"note": @(G.note), @"more": @(G.more), @"no_shaders": @(G.no_shaders), @"degrade": @(G.degrade), @"noseed": @(G.noseed), @"stage": @(G.stage), @"run_id": @(G.run_id)};
     NSData *j = [NSJSONSerialization dataWithJSONObject:d options:NSJSONWritingPrettyPrinted error:nil];
     if (![j writeToFile:job_path() atomically:YES]) plog("【黄】续跑标记写不进 %s（App 被杀后要从头来）", job_path().UTF8String);
 }
@@ -195,6 +197,7 @@ static void apply_job_locked(NSDictionary *d) {
     snprintf(G.why, sizeof G.why, "%s", str_of(d[@"why"]).UTF8String); snprintf(G.note, sizeof G.note, "%s", str_of(d[@"note"]).UTF8String);
     snprintf(G.degrade, sizeof G.degrade, "%s", str_of(d[@"degrade"]).UTF8String); snprintf(G.more, sizeof G.more, "%s", str_of(d[@"more"]).UTF8String); G.no_shaders = [d[@"no_shaders"] boolValue];
     snprintf(G.run_id, sizeof G.run_id, "%s", str_of(d[@"run_id"]).UTF8String);
+    G.noseed = [d[@"noseed"] isKindOfClass:NSNumber.class] ? [d[@"noseed"] intValue] : 0;
     NSArray *st = [d[@"status"] isKindOfClass:NSArray.class] ? d[@"status"] : @[];
     for (int i = 0; i < S2A_OPP_COUNT; i++) { int v = (int)st.count == S2A_OPP_COUNT ? [st[i] intValue] : 0; G.status[i] = v == S2A_OPP_ST_DONE || v == S2A_OPP_ST_SKIPPED ? v : S2A_OPP_ST_TODO; }   // 段数与存档不同（段表改过）：存的段号对不上，全部从头跑
     G.stage = [d[@"stage"] intValue]; G.elapsed_acc = [d[@"elapsed"] doubleValue];
@@ -576,49 +579,39 @@ static void save_backup(const char *game_docs) {
     }
     pthread_mutex_lock(&g_mu); more_locked(t); pthread_mutex_unlock(&g_mu);
 }
+// 装库段与放弃共用的路径（G.job / G.gid 定了才有）：→ 0 拿到；-1 没有（没认出程序号 / 游戏库根取不到）。gameDocs = <容器 Documents>/games/<号>
+static int install_paths(s2a_opi_paths *p, NSString **gameDocs) {
+    if (!G.job[0] || strlen(G.gid) != 16) return -1;
+    const char *home = getenv("HOME"); char groot[1500], docs[1024], gd[1300], data[2200];
+    s2a_container_docs(docs, sizeof docs); snprintf(gd, sizeof gd, "%s/games/%s", docs, G.gid);
+    if (s2a_program_games_root(groot, sizeof groot, home) || s2a_pack_root(data, sizeof data, gd) <= 0) return -1;
+    p->srcRoot = [@(G.job) stringByAppendingPathComponent:@"out/root"]; p->staged = [lib_dir() stringByAppendingPathComponent:@"资源包"];
+    p->srcProg = [lib_dir() stringByAppendingPathComponent:@"program"]; p->trash = [@(G.job) stringByAppendingPathComponent:@"trash"];
+    p->dstData = @(data); p->dstProg = [[@(groot) stringByAppendingPathComponent:@(G.gid)] stringByAppendingPathComponent:@"program"];
+    if (gameDocs) *gameDocs = @(gd);
+    return 0;
+}
 static int stage_install(char *why, size_t wn) {
     long parts = 0;   // 装进游戏库的包（资源包 / 程序包）
-    NSFileManager *fm = NSFileManager.defaultManager; const char *home = getenv("HOME");
-    char groot[1500], docs[1024], gd[1300], data[2200];
-    s2a_container_docs(docs, sizeof docs); snprintf(gd, sizeof gd, "%s/games/%s", docs, G.gid);
-    if (s2a_program_games_root(groot, sizeof groot, home) || s2a_pack_root(data, sizeof data, gd) <= 0) { snprintf(why, wn, S2AL(@"onphonePack.fail.detail").UTF8String, "games root"); return 1; }
-    NSString *dstData = @(data), *dstProg = [[@(groot) stringByAppendingPathComponent:@(G.gid)] stringByAppendingPathComponent:@"program"];
-    NSString *srcRoot = [@(G.job) stringByAppendingPathComponent:@"out/root"], *srcProg = [lib_dir() stringByAppendingPathComponent:@"program"];
-    NSString *staged = [lib_dir() stringByAppendingPathComponent:@"资源包"], *trash = [@(G.job) stringByAppendingPathComponent:@"trash"];
-    [fm createDirectoryAtPath:trash withIntermediateDirectories:YES attributes:nil error:nil];
-    if (installed_version().length) save_backup(gd);
-    NSError *e = nil;
-    // ① 资源包：产物根 → lib/<号>/资源包（写清单与 .applied）→ 换下游戏库里的旧资源包（旧的进 trash，最后删）
-    if ([fm fileExistsAtPath:srcRoot]) { [fm removeItemAtPath:staged error:nil]; if (![fm moveItemAtPath:srcRoot toPath:staged error:&e]) goto fail; }
-    if ([fm fileExistsAtPath:staged]) {
-        if (write_manifest(staged, why, wn)) return 1;
-        native_progress(0.4);
-        [fm createDirectoryAtPath:dstData.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
-        if ([fm fileExistsAtPath:dstData] && ![fm moveItemAtPath:dstData toPath:[trash stringByAppendingPathComponent:@"data"] error:&e]) goto fail;
-        if (![fm moveItemAtPath:staged toPath:dstData error:&e]) goto fail;
-        plog("装库：资源包 → %s", data); parts++;
-    }
-    native_progress(0.6);
-    // ② 程序包：各版本目录挪进游戏库的 program/，最后换上 catalogue.json（游戏库按它认这一款，放最后 = 前面任何一步失败都还是装之前的样子）
-    if ([fm fileExistsAtPath:srcProg]) {
-        [fm createDirectoryAtPath:dstProg withIntermediateDirectories:YES attributes:nil error:nil];
-        for (NSString *n in [fm contentsOfDirectoryAtPath:srcProg error:nil]) {
-            if ([n isEqualToString:@"catalogue.json"]) continue;
-            NSString *d = [dstProg stringByAppendingPathComponent:n];
-            if ([fm fileExistsAtPath:d]) [fm moveItemAtPath:d toPath:[trash stringByAppendingPathComponent:[@"prog-" stringByAppendingString:n]] error:nil];
-            if (![fm moveItemAtPath:[srcProg stringByAppendingPathComponent:n] toPath:d error:&e]) goto fail;
-        }
-        NSString *cs = [srcProg stringByAppendingPathComponent:@"catalogue.json"], *cd = [dstProg stringByAppendingPathComponent:@"catalogue.json"];
-        if ([fm fileExistsAtPath:cs] && rename(cs.fileSystemRepresentation, cd.fileSystemRepresentation)) { snprintf(why, wn, "%s", strerror(errno)); return 1; }
-        plog("装库：程序包 → %s", dstProg.UTF8String); parts++;
-    }
-    native_progress(0.9);
-    [fm removeItemAtPath:trash error:nil];
+    s2a_opi_paths p; NSString *gd = nil;
+    if (install_paths(&p, &gd)) { snprintf(why, wn, S2AL(@"onphonePack.fail.detail").UTF8String, "games root"); return 1; }
+    if (installed_version().length) save_backup(gd.fileSystemRepresentation);
+    int rc = s2a_opi_install(&p, ^int(char *w, size_t n) { return write_manifest(p.staged, w, n); }, ^(double f) { native_progress(f); }, 0, &parts, why, wn);
+    if (rc) { plog("【红】装库失败（游戏库已退回装之前）：%s", why); return 1; }
+    plog("装库：资源包 → %s；程序包 → %s（%ld 个包）", p.dstData.UTF8String, p.dstProg.UTF8String, parts);
     dispatch_async(dispatch_get_main_queue(), ^{ if (s2a_shell_refresh) s2a_shell_refresh(); });
     cverdict("装进游戏库的包", parts, "产物里既没有资源包也没有程序包", NULL);
     return 0;
-fail:
-    snprintf(why, wn, "%s", e.localizedDescription.UTF8String ?: "?"); plog("【红】装库失败：%s", e.description.UTF8String); return 1;
+}
+// 放弃 / 取消、删工作目录前：装库做到一半的退回装之前（旧资源包、旧程序目录放回游戏库），这一款没装成时回收出包提前建的种子与空目录。不持 g_mu
+static void undo_before_drop(void) {
+    s2a_opi_paths p; NSString *gd = nil; char why[512];
+    if (G.job[0] && strlen(G.gid) != 16) snprintf(G.gid, sizeof G.gid, "%s", str_of(load_job(@(G.job))[@"gid"]).UTF8String);   // 冷启动直接放弃：本进程没读过续跑标记
+    if (install_paths(&p, &gd)) return;
+    int r = s2a_opi_rollback(&p, why, sizeof why);
+    if (r < 0) plog("【红】放弃前退回游戏库没做成：%s（工作目录照删，游戏库里这一款可能缺件，重新出包可补）", why);
+    else if (r > 0) plog("放弃前：装库做到一半，已把旧资源包 / 程序目录放回游戏库");
+    int n = s2a_opi_drop_uninstalled(&p, gd, @(G.gid)); if (n) plog("放弃前：这一款没装进游戏库，回收出包提前建的空目录 %d 个", n);
 }
 
 // ---- 云端管线种子提前取（12-12） ----
@@ -634,9 +627,12 @@ static void cloud_seed_early(int s) {
     // 段 2：总是按 ETag 比对取一次（已有表且下载站没变 = 304）；段 7：表还没有才再取（续跑跳过了段 2，或段 2 那次没取到）
     if (s == S2A_OPP_SAVEID || ![NSFileManager.defaultManager fileExistsAtPath:t]) s2a_cloud_seed_fetch(docs, G.gid, 0);
     if (s != S2A_OPP_SHADER_BUILD) return;
-    double t0 = now_s(); int r = s2a_cloud_seed_wait(G.gid, 60);
+    double t0 = now_s(); int r = s2a_cloud_seed_wait(G.gid, 60), have = [NSFileManager.defaultManager fileExistsAtPath:t];
     plog("云端管线种子：段 7 前等了 %.1f 秒%s，%s", now_s() - t0, r ? "（到 60 秒还在取，不再等）" : "",
-         [NSFileManager.defaultManager fileExistsAtPath:t] ? "本机有 pso_cloud.tsv，进种子表" : "本机没有 pso_cloud.tsv（没取到），种子表只用本机记录");
+         have ? "本机有 pso_cloud.tsv，进种子表" : "本机没有 pso_cloud.tsv（没取到），种子表只用本机记录");
+    // 下载站没有这款时取件会记一张空表（文件在）；文件不在 = 真没取到（没联网 / 取失败 / 太慢）：不拦出包，完成页与日志说清后果
+    pthread_mutex_lock(&g_mu); G.noseed = have ? 0 : r ? 2 : 1; pthread_mutex_unlock(&g_mu);
+    if (!have) plog("【黄】%s没取到云端管线种子：这款的基础管线只按本机记录出，首次进游戏可能较卡；联网后重新出包可改善", r ? "网络太慢、60 秒内" : "没联网（或取件失败）、");
 }
 
 // ---- 预建开局管线（段 12，12-10） ----
@@ -691,6 +687,7 @@ static void keep_job_logs(NSString *job) {
 
 static void *runner(void *a) {
     (void)a;
+    { int s2a_snap_guard_release_for_pack(void); s2a_snap_guard_release_for_pack(); }   // 先放快照落点护栏（vawin.c）：两份 C# 运行时都要从低区整块保留
     s2a_nx_pack_gc_init();   // 出包库的 .NET 运行时按出包余量选 GC 档：放在任何一段之前（解包段的 Python 经 ctypes 先用到同一个库，放到抽取段就晚了；只第一次生效）
     @autoreleasepool {
         NSMutableArray<NSURL *> *scoped = [NSMutableArray array]; NSMutableArray *srcs = [NSMutableArray array];
@@ -758,6 +755,10 @@ static void *runner(void *a) {
             G.stage_frac = 1; save_job_locked(); notify_locked(1);
         }
         G.state = S2A_OPP_DONE; clock_run_locked(0);
+        if (G.noseed) {   // 签名段会改写 G.note，种子提示在出好时并进去（完成页读 note）
+            size_t n = strlen(G.note);
+            snprintf(G.note + n, sizeof G.note - n, "%s%s", n ? "\n" : "", (G.noseed == 2 ? S2AL(@"onphonePack.note.seedSlow") : S2AL(@"onphonePack.note.noSeed")).UTF8String);
+        }
         plog("🟢 出好了：%s（%s），用时 %.0f 秒，全单 phys_footprint 峰值 %.1f MB%s%s", G.name, G.gid, G.elapsed_acc, G.peak / 1048576.0, G.note[0] ? "；" : "", G.note);
         { NSString *j = @(G.job); pthread_mutex_unlock(&g_mu); keep_job_logs(j); [NSFileManager.defaultManager removeItemAtPath:j error:nil]; pthread_mutex_lock(&g_mu); }
         char done_gid[sizeof G.gid]; snprintf(done_gid, sizeof done_gid, "%s", G.gid);
@@ -768,7 +769,7 @@ static void *runner(void *a) {
         return NULL;
     cancelled:
         G.state = S2A_OPP_CANCELLING; notify_locked(1);
-        { NSString *j = @(G.job); pthread_mutex_unlock(&g_mu); keep_job_logs(j); [NSFileManager.defaultManager removeItemAtPath:j error:nil]; pthread_mutex_lock(&g_mu); }
+        { NSString *j = @(G.job); pthread_mutex_unlock(&g_mu); keep_job_logs(j); undo_before_drop(); [NSFileManager.defaultManager removeItemAtPath:j error:nil]; pthread_mutex_lock(&g_mu); }
         G.state = S2A_OPP_CANCELLED; clock_run_locked(0); plog("已取消：工作目录已删（段「%s」）", ST[G.stage].key); write_state_locked("cancelled");
         for (int i = 0; i < S2A_OPP_COUNT; i++) if (G.status[i] == S2A_OPP_ST_RUNNING) G.status[i] = S2A_OPP_ST_TODO;   // 没做完的段不再显示进行中
         notify_locked(1); G.active = 0; G.cb = NULL; pthread_mutex_unlock(&g_mu);
@@ -822,7 +823,7 @@ int s2a_onphone_pack_start(NSArray<NSDictionary *> *srcs, const char *work, cons
         NSString *job = [@(work) stringByAppendingPathComponent:@"job"];
         if (G.active || load_job(job)) { pthread_mutex_unlock(&g_mu); return -1; }
         [NSFileManager.defaultManager removeItemAtPath:job error:nil];   // 没有续跑标记的残留（上一单写了一半）
-        memset(G.status, 0, sizeof G.status); G.stage = 0; G.elapsed_acc = 0; G.s7_keys = 0; G.total_shown = 0; G.gid[0] = G.name[0] = G.version[0] = G.note[0] = G.more[0] = G.degrade[0] = 0; G.no_shaders = 0;
+        memset(G.status, 0, sizeof G.status); G.stage = 0; G.elapsed_acc = 0; G.s7_keys = 0; G.total_shown = 0; G.gid[0] = G.name[0] = G.version[0] = G.note[0] = G.more[0] = G.degrade[0] = 0; G.no_shaders = 0; G.noseed = 0;
         snprintf(G.run_id, sizeof G.run_id, "%08x%08x", (unsigned)time(NULL), arc4random());   // 新单新号（续跑沿用 job.json 里的）
         G.srcs = srcs; NSString *first = str_of(srcs[0][@"src"]).lastPathComponent;   // 认出游戏名之前界面上先显示文件名
         snprintf(G.src_name, sizeof G.src_name, "%s", (srcs.count > 1 ? [NSString stringWithFormat:S2AL(@"onphonePack.src.many"), first, (int)srcs.count] : first).UTF8String);
@@ -837,6 +838,8 @@ int s2a_onphone_pack_saved(const char *work, s2a_opp_snapshot *out) {
     @autoreleasepool {
         pthread_mutex_lock(&g_mu);
         if (G.active) { snap_locked(out); pthread_mutex_unlock(&g_mu); return 1; }
+        // 没在跑：上一单中途被杀留下的缓存仓留底（pack/onphone/phone_pack.py S2A_DIRECT_PIN，只是硬链接）清掉，续跑时着色器段会重建
+        [NSFileManager.defaultManager removeItemAtPath:[@(work) stringByAppendingPathComponent:@"job/cache_pin"] error:nil];
         NSDictionary *d = load_job([@(work) stringByAppendingPathComponent:@"job"]);
         if (d) { snprintf(G.work, sizeof G.work, "%s", work); snprintf(G.job, sizeof G.job, "%s/job", work); apply_job_locked(d); snap_locked(out); }
         pthread_mutex_unlock(&g_mu);
@@ -867,5 +870,5 @@ void s2a_onphone_pack_cancel(void) {
     if (!g_log && G.work[0]) open_log(G.work, 0);   // 冷启动后放弃上次的活：本次进程还没开过本单日志，接着写 pack.log
     if (G.run_id[0]) write_state_locked("cancelled");   // 放弃的是有单号的那单：终态落 cancelled
     pthread_mutex_unlock(&g_mu);
-    if (job) { [NSFileManager.defaultManager removeItemAtPath:job error:nil]; plog("放弃上次的活：工作目录已删"); }
+    if (job) { undo_before_drop(); [NSFileManager.defaultManager removeItemAtPath:job error:nil]; plog("放弃上次的活：工作目录已删"); }
 }

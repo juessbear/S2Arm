@@ -5,6 +5,8 @@
 //   S2A_SNAP_AT=<秒>     起局后到点存一次快照并退出进程；S2A_SNAP_DIR=<目录> 快照写到这里（必须是空目录或不存在）
 //   S2A_SNAP_RESTORE=<目录>  从快照恢复：先核清单（构建号 / 宿主二进制 / 程序号 / 窗口 / 布局 / 存档目录），任何一项不符打红拒绝、不碰存档直接退出
 #include "native.h"
+// 独立确定性 / 快照工具不链接直连宿主。
+extern void s2a_guest_read_prep(uint64_t addr, uint64_t len) __attribute__((weak));
 #include "imgpack.h"
 #include "s2a_docs.h"
 #include "snapfmt.h"
@@ -246,7 +248,7 @@ void s2a_snap_handout_blob(const void *p, uint32_t n) {
 #define BL_MAGIC 0x31304C42u   // "BL01"：块数；每块 [长度 u32][内容]
 static int blob_save(FILE *f) {
     pthread_mutex_lock(&g_ho_mu); uint32_t mg = BL_MAGIC; uint64_t n = g_nblob, bytes = 0; int e = fwrite(&mg, 4, 1, f) != 1 || fwrite(&n, 8, 1, f) != 1;
-    for (size_t i = 0; i < g_nblob && !e; i++) { e |= fwrite(&g_blob[i].n, 4, 1, f) != 1 || fwrite((const void *)(uintptr_t)g_blob[i].p, 1, g_blob[i].n, f) != g_blob[i].n; bytes += g_blob[i].n; }
+    for (size_t i = 0; i < g_nblob && !e; i++) { if (s2a_guest_read_prep) s2a_guest_read_prep(g_blob[i].p, g_blob[i].n); e |= fwrite(&g_blob[i].n, 4, 1, f) != 1 || fwrite((const void *)(uintptr_t)g_blob[i].p, 1, g_blob[i].n, f) != g_blob[i].n; bytes += g_blob[i].n; }
     pthread_mutex_unlock(&g_ho_mu);
     if (n) LOG("即时存档：交给游戏的宿主内存块 %llu 块 %.1f KB（按内容身份，恢复时重建）", (unsigned long long)n, bytes / 1024.0);
     return e ? -1 : 0;
@@ -322,14 +324,15 @@ static uint64_t page_hash(const uint8_t *p) {   // 四路乘法异或，只求�
 }
 int s2a_snap_page_released(uint64_t hp) __attribute__((weak));   // svc_mem.c：游戏已释放、待清零的页（文件后备的懒清零）；不链 svc_mem 的单测没有
 #if !defined(__APPLE__)
-// 弱链接[android]：s2a_snap_mod_range（android/native/runtime/platform/vawin_android.inc 提供：模块区 [g_mod_base, 已切字节)；没有模块区回 0；鸿蒙 / 不链安卓平台层的单测没有，没有就只扫窗口）
+// 弱引用 s2a_snap_mod_range（android/native/runtime/platform/vawin_android.inc 提供：模块区 [g_mod_base, 已切字节)；没有模块区回 0；鸿蒙 / 不链安卓平台层的单测没有，没有就只扫窗口）
 int s2a_snap_mod_range(uint64_t *lo, uint64_t *n) __attribute__((weak));
-// 弱链接[android]：s2a_snap_backing_fds（android/native/runtime/vm/backing.c：客体内存背板的描述符；不链背板的单测 / 鸿蒙没有，没有时进程里的 s2a-guest memfd 段打红）
+// 弱引用 s2a_snap_backing_fds（android/native/runtime/vm/backing.c：客体内存背板的描述符；不链背板的单测 / 鸿蒙没有，没有时进程里的 s2a-guest memfd 段打红）
 int s2a_snap_backing_fds(int *fds, int max) __attribute__((weak));
 #endif
 static _Atomic int g_snap_abandoned;   // 看门狗放弃了这次存档（定义在看门狗一节）：游戏已解冻、内存权限已还原，存档线程不能再读游戏内存
 #include "snapalias.h"   // 读游戏内存走只读别名（D-KNAN：原页权限不动，宿主线程冻结期间改原页权限也不影响读）
 #include "snapfile.h"   // 后备文件里「已写回、不在内存里」的页按实际分配的块找（snap_file_mark），单测与宿主自检同一份
+#include "snapregions.h"   // 映射对账（D-CC27）：存档时记地址窗口的可访问块，恢复收尾逐块对账、恢复局崩溃时说出快照时那里是什么；单测 runtime/tests/t_snap_regions.c
 #include "snap_dw.h"   // 写 mem2.bin 直写（snap_dw_*）、扫描前多核先取回（snap_pretouch_seg / snap_win_want），单测 runtime/tests/t_snap_dw.c
 #include "snap_wq.h"   // 写 mem2.bin 的写盘队列：压好的段交写盘线程按序写，压缩不等写盘，单测 runtime/tests/t_snap_wq.c
 // 读完就放开游戏：g_dm_read_done 非空时，dump_mem 在游戏内存全部读出、压好那一刻调它（snap_take_ 设成 snap_read_done：核对阻塞请求、放开游戏），
@@ -357,6 +360,47 @@ static void dm_comp_one(void *ctx, size_t k) {
     // 压好的段把缓冲缩到实际长度：要在写盘队列里排着，按段长占着的话队列里 1 GB 数据要占近 2 GB 地址空间
     if (ol[k] && ol[k] < s.n) { uint8_t *sh = realloc(out[k], ol[k]); if (sh) out[k] = sh; }
     snap_alias_unmap(&al);
+}
+// 映射对账（snapregions.h，D-CC27）：regions.bin = "SRG1" + 块数 u32 + 块表（snap_region 原样）。写不成只报黄、不拦存档（恢复时这份快照就不对账、不重开）
+enum { SNAP_REGIONS_MAGIC = 0x31475253u };   // "SRG1"
+static int close_sync(FILE *f);   // 下文（写完刷盘再关）
+static snap_region *g_snap_rg; static int g_snap_nrg = -1;   // 恢复局读进来的快照时块表（崩溃现场查）；-1 = 没有（不是恢复局 / 旧快照没这个文件）
+static void snap_regions_save(const char *dir) {
+    double t0 = now_s(); uint64_t b, s; s2a_window_get(&b, &s); snap_region *rg = NULL; int n = snap_regions_scan(b, s, &rg); double t1 = now_s();   // 计时：冻结中这一步占多少（存档停顿里能单独看出来）
+    char p[2048]; snprintf(p, sizeof p, "%s/regions.bin", dir); FILE *f = n >= 0 ? fopen(p, "wb") : NULL; uint32_t mg = SNAP_REGIONS_MAGIC, nn = (uint32_t)(n > 0 ? n : 0);
+    int bad = !f || fwrite(&mg, 4, 1, f) != 1 || fwrite(&nn, 4, 1, f) != 1 || (nn && fwrite(rg, sizeof *rg, nn, f) != nn);
+    if (f) bad |= close_sync(f);
+    double t2 = now_s(); uint64_t rd = 0; for (int i = 0; i < n; i++) if (rg[i].prot & SNAP_PROT_R) rd += rg[i].hi - rg[i].lo;
+    if (bad) LOG("【黄】即时存档：窗口可访问块表没写成（映射对账诊断缺这份，不影响存档）");
+    else LOG("即时存档：窗口可访问块 %d 段（可读合计 %llu MB），记进 regions.bin 供恢复对账（冻结中用时：查映射 %.1f ms、写盘 %.1f ms）", n, (unsigned long long)(rd >> 20), (t1 - t0) * 1e3, (t2 - t1) * 1e3);
+    free(rg);
+}
+// 恢复收尾：读快照时的块表（留着给崩溃现场查），逐块对账，报「快照时可读、现在不可读」的段，并按表重开（D-CC27 根修：快照只存非零页，
+//   快照时可读、全零、又不在内存账（堆 / 物理映射 / 映射表 / TLR / 确定性 arena）里的块恢复后一直是保留的 ---，游戏一读就 SIGBUS）。
+//   写跟踪管着的页单独一类、照原样不动（graphics/track/track.c 状态非 0 的页；直连局本模块不保护任何页）
+uint64_t s2a_track_page_info(uint64_t addr) __attribute__((weak));   // graphics/track/track.c
+static int snap_tracked_page(uint64_t p) { uint64_t i = s2a_track_page_info ? s2a_track_page_info(p) : UINT64_MAX; return i != UINT64_MAX && (i & 0xff) != 0; }
+static void snap_regions_check(const char *dir) {
+    char p[2048]; snprintf(p, sizeof p, "%s/regions.bin", dir); FILE *f = fopen(p, "rb"); uint32_t mg = 0, nn = 0;
+    if (!f) { LOG("即时存档恢复：这份快照没有窗口可访问块表（旧版存的），不对账"); return; }
+    snap_region *rg = NULL;
+    if (fread(&mg, 4, 1, f) != 1 || mg != SNAP_REGIONS_MAGIC || fread(&nn, 4, 1, f) != 1 || nn > (1u << 24) || !(rg = malloc(sizeof *rg * (nn ? nn : 1))) || (nn && fread(rg, sizeof *rg, nn, f) != nn)) {
+        fclose(f); free(rg); LOG("【黄】即时存档恢复：窗口可访问块表读不了，不对账"); return; }
+    fclose(f); free(g_snap_rg); g_snap_rg = rg; g_snap_nrg = (int)nn;
+    snap_region m[8]; uint64_t bytes = 0; int k = snap_regions_diff(rg, (int)nn, m, 8, &bytes);
+    if (k < 0) { LOG("【黄】即时存档恢复：读不了当前映射表，不对账"); return; }
+    if (!k) { LOG("即时存档恢复：映射对账 快照时可读的 %u 段现在都可读", nn); return; }
+    LOG("即时存档恢复：映射对账 快照时可读、现在不可读 %d 段 %llu KB（前 %d 段如下），按快照时的权限重开", k, (unsigned long long)(bytes >> 10), k < 8 ? k : 8);
+    for (int i = 0; i < k && i < 8; i++) { char a[4], c[4]; snap_prot_str(m[i].prot, a); snap_prot_str(m[i].maxprot, c);
+        LOG("  [%#llx, %#llx) %llu KB：快照时 %s，现在 %s", (unsigned long long)m[i].lo, (unsigned long long)m[i].hi, (unsigned long long)((m[i].hi - m[i].lo) >> 10), a, c); }
+    uint64_t sk = 0, fl = 0, n = snap_regions_reopen(rg, (int)nn, (uint64_t)getpagesize(), snap_tracked_page, &sk, &fl);
+    LOG("%s即时存档恢复：映射对账 重开 %llu 页（零页），写跟踪管着的 %llu 页照原样，打不开 %llu 页", fl ? "【红】" : "", (unsigned long long)n, (unsigned long long)sk, (unsigned long long)fl);
+}
+// 崩溃现场查（crash.c fault_region_note，弱引用）：-1 = 本局没有快照时块表；0 = 不在快照时可访问的块里；1 = 在，回块起止与快照时权限。不分配、不加锁
+int s2a_snap_region_at(uint64_t a, uint64_t *lo, uint64_t *hi, uint32_t *prot) {
+    if (g_snap_nrg < 0 || !g_snap_rg) return -1;
+    const snap_region *r = snap_regions_find(g_snap_rg, g_snap_nrg, a); if (!r) return 0;
+    *lo = r->lo; *hi = r->hi; *prot = r->prot; return 1;
 }
 static int dump_mem(FILE *f, uint64_t *raw_out, uint64_t *comp_out, int *nreg) {
     uint64_t base, size; s2a_window_get(&base, &size); const uint64_t pg = 0x4000, CH = 8ull << 20;
@@ -824,6 +868,7 @@ static void snap_take_(const char *final_dir, int exit_after) {
     // 游戏内存写 mem2.bin（记录格式同旧 mem.bin），按内容去重的页另记 memdup.bin。换文件名：旧版宿主不认 memdup.bin，读到 mem.bin 会把重复页留成零；
     //   换名后旧版找不到 mem.bin、恢复直接失败照常开局。读（load_mem）先找 mem2.bin、没有再读 mem.bin（之前的快照照常能恢复）
     g_early_done = 0; { const char *tl = getenv("S2A_SNAP_THAW_LATE"); g_dm_read_done = exit_after || (tl && *tl == '1') ? NULL : snap_read_done; }   // 读完就放开（见 snap_read_done）
+    snap_regions_save(dir);   // 冻结中、读游戏内存之前（读完就放开时游戏线程会接着改映射）
     s2a_snap_progress("游戏内存"); f = open_in(dir, "mem2.bin", "wb"); e |= !f || dump_mem(f, &raw, &comp, &nreg) || close_sync(f);
     g_dm_read_done = NULL;
     if (!e) { FILE *fd = open_in(dir, "memdup.bin", "wb"); uint32_t mg = 0x50554431u; uint64_t nd = g_ndup;   // "1DUP"
@@ -1413,6 +1458,7 @@ static int restore_body(const char *dir) {
     s2a_snap_svcmem_perms();
     double t4b = now_s();
     if (!nvn_snap_restore || nvn_snap_restore(dir)) { LOG("【红】即时存档恢复：图形状态没恢复"); return -1; }
+    snap_regions_check(dir);   // 内存、权限、图形都恢复完：逐块对比快照时的可访问块，快照时可读、现在不可读的按表重开（D-CC27）
     double t4c = now_s();
     for (int i = 0; i < g_nconv; i++) if (!g_conv[i].magic || g_conv[i].nobj)   // 布局转换收账：每个要转的结构实际转了几个（0 = 这版恢复路径没碰到它）
         LOG("%s即时存档恢复：宿主结构「%s」按新布局转了 %llu 个（整数放不下 %llu 处、丢掉的旧字段有值 %llu 处）", g_conv[i].nobj ? (g_conv[i].nlossy || g_conv[i].ndrop ? "【黄】" : "") : "【黄】",

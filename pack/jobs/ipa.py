@@ -163,6 +163,24 @@ def bundled_shell(c):
     return d
 
 
+# 一键出包退 5 = 包已出好、但直连库工具出错（pack/oneclick/oneclick.sh、pack/orch/oneclick_win.py TOOL_EXIT）：出包道 / 门禁 / 普查按失败计；
+#   作业层当出成——玩家完成卡只给降级表那条普通提示（不用红、不叫失败），作业结果另带 directToolError（12-21）
+ONECLICK_OK = (0, 5)
+
+
+def direct_tool_error(c, res, result):
+    """一键出包结果事件里的 direct_tool_error（「直连库工具出错：原因」）→ 任务日志记一行（诊断包收）+ 作业结果 directToolError；没有不动。
+    iPhone 的玩家提示已随降级表进 notes（collect_degrade）；安卓不读降级表，提示句取事件里的 direct_tool_hint 补进 notes（去重）"""
+    te = (res or {}).get("direct_tool_error")
+    if te:
+        c.emit("message", f"{te}（内部按失败计：直连库没离线编出、运行时首遇现编；包照出，完成卡只给普通提示）")  # 非玩家句
+        result["directToolError"] = te
+        hint = res.get("direct_tool_hint")
+        if hint and hint not in result.get("notes", []):
+            result["notes"] = result.get("notes", []) + [hint]
+    return result
+
+
 def win_oneclick(c, oneclick, extraction, fonts, out, events, log, env, line, sources=(), gid=None):
     """Windows：同一个共用解包目录交给 oneclick_win（--from-extract），产物照 Mac 一键出包交付成 <款>.ipa + <款>资源包（收尾 deliver 搬进这款的 image/ios），
     结果事件里的 ipa / pack 改指交付件。sources / gid：游戏库里这款选中的原件与游戏号，一并交下去——
@@ -173,7 +191,7 @@ def win_oneclick(c, oneclick, extraction, fonts, out, events, log, env, line, so
     env = dict(env, S2A_FONTS=str(fonts), S2A_KEYS=str(c.keys))
     c.run([os.sys.executable, "-X", "utf8", "-m", "pack.orch.oneclick_win", "--from-extract", extraction, "--out", work, "--target", "ios",
            "--shell", bundled_shell(c), "--events", events, *(["--title-id", gid] if gid else []), *map(str, sources)],
-          log, env, cwd=c.engine, on_line=line)   # 按包起（模块里 from pack… 导入），从引擎根起
+          log, env, cwd=c.engine, on_line=line, ok_codes=ONECLICK_OK)   # 按包起（模块里 from pack… 导入），从引擎根起
     res = oneclick_result(events) or {}
     if not res.get("ok"):
         return
@@ -236,6 +254,15 @@ def _build(c):
     oneclick = c.engine / ("pack/orch/oneclick_win.py" if (os.name == "nt" or LINUX) else "pack/oneclick/oneclick.sh")
     if not oneclick.is_file():
         raise Failure("应用内置引擎太旧，没有打 iPhone 包的工具，请安装最新版 S2Arm。")
+    if os.name == "nt" or LINUX:   # 出 iPhone / iPad 包要的 Metal 工具：开工前（解包之前）就核，缺了当场停、告诉玩家去装（12-15 维护者 #3235：只这一种方案）
+        chk_env = c.env()
+        if LINUX:
+            carry_darling(chk_env)   # Context.env() 清掉了 S2A_*：Darling / Metal 工具链配置要带回来，否则装好了也判成没装
+        chk = subprocess.run([os.sys.executable, "-X", "utf8", str(oneclick), "--metal-check", "--target", "ios"], cwd=c.engine, env=chk_env,
+                             capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if chk.returncode:
+            raise Failure((chk.stdout or "").strip() or "需要先安装 Metal 开发工具：出 iPhone / iPad 包要用它编着色器。", code="metal_unavailable",
+                          internal="开工前 Metal 核查没过（oneclick --metal-check rc=%s）：%s" % (chk.returncode, (chk.stderr or "")[-600:]))  # 非玩家句
     drop_half_consumed(c, gid)   # 上次写 IMG 边写边删到一半被打断：产物根 RomFS 残缺，先清掉整个出包工作目录再出
     out = contained(layout.root_of(c, gid), layout.ios_work(c, gid))
     make_dirs(out)
@@ -321,7 +348,7 @@ def _build(c):
                 stage_sources(c, selected_packages(game), source_stage)
                 env["S2A_SUBPROGRAM_SOURCES"] = str(source_stage)
                 c.run(["bash", oneclick, "--from-extract", extraction, "--fonts", fonts, "--out", out, "--events", events],
-                      ipa_log, env, on_line=lines)
+                      ipa_log, env, on_line=lines, ok_codes=ONECLICK_OK)
         except Failure as error:
             if error.code != "tool_exit":
                 raise
@@ -394,6 +421,7 @@ def _build(c):
     image = layout.image_ios(c, gid)
     result = dict(compilerCache=cache_result, outputPath=str(image), ipa="", ipaBytes=0, packBytes=_part_bytes([image / layout.IOS_PACK]), buildId=res.get("build_id") or "", target=tgt, graphicsMode=res.get("graphics_mode") or "unknown",
                   boost=patches.boost(c, game, image, layout.game_info(c, gid).get("sgradeResult", {}).get("ios")), **({"notes": notes} if notes else {}))
+    direct_tool_error(c, res, result)
     if tv_out:
         result.update(ipa=tv_out["ipa"], ipaBytes=tv_out["ipaBytes"], tvExport=tv_out)
     if early:   # 打完放进容器装到这台：早装推过的不再推，push_pack 按机上已解开的清单只补差量（着色器库 + 变了的小文件）
@@ -421,7 +449,7 @@ def prune_unless_follow_up(c, gid):
         return False
     except (Failure, OSError) as error:   # #793 / #796：包已经出好，清中间产物只是收尾——游戏库在删不了文件的地方（Xbox App 管的文件夹）时
         #   原先 PermissionError 一路抛上去，出好的包被判失败；同失败收尾 clean_after_stop：记一条警告，下次空闲再清
-        c.diagnostic("清理中间产物没有完成，下次空闲时会再清：" + c.redact(str(error)), code="job_failed", severity="warning")  # 非玩家句
+        c.diagnostic("清理中间产物没有完成，下次空闲时会再清：" + c.redact(str(error)), code="cleanup_deferred", severity="warning")  # 非玩家句
         return False
     return True
 
@@ -1138,7 +1166,7 @@ def base_pipelines_note(c, root, tgts, unknown, src="", win=None):
         miss = sorted({int(t.get("os") or 0) for t in tgts} - {int(n[len("pipelines.ios"):]) for n in have if n[len("pipelines.ios"):].isdigit()} - {0}, reverse=True)
         if miss and (win or any(n.startswith("pipelines.ios") for n in have)):
             by_tool, failed = (", ".join(f"iOS {v}" for v in miss if (f"pipelines.ios{v}" in tool) == t) for t in (True, False))
-            whys = [f"这次没带上 {by_tool} 的随包管线：这台电脑的 Metal 开发工具版本不支持"] if by_tool else []
+            whys = [f"这次没带上 {by_tool} 的随包管线：这台电脑的 Metal 开发工具还不支持这个系统版本，这些设备首次进游戏时会现编画面、卡一会儿；要完整的随包管线，请用 Mac 或 Linux 出包"] if by_tool else []
             whys += [f"这次没带上 {failed} 的随包管线：出包时没编成"] if failed else []
             for why in whys:   # 原因只认出包阶段记下的：12-13 Windows 上路径带空格、支支没编成，原先一律说成工具版本不支持
                 c.diagnostic(why, code="base_pipelines_missing", severity="warning"); out.append(why)

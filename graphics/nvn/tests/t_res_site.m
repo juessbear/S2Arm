@@ -5,10 +5,13 @@
 //   负对照：旧实现这一行没有「resident by adding line」与按来源的移出
 //   按个数（大池长局 64 KB 小共享缓冲涨了看不出来源）：再由来源 9003 加 6 个 4 KB、来源 9004 加 1 个 8 MB → 按字节的前四 9004 排第一；
 //     按个数的前四 9003（6 个）排第一（初始化时别处也加了几个对象，其余名次不断言）。负对照：旧实现没有「most objects by adding line」
+//   只记自己有存储的字节（D-MN9Q 12-18：拆账分项合计是 Metal 合计的 3–4 倍）：来源 9005 加 64 KB 缓冲 + 它上面的 2D 行贴图 + 那张贴图的格式视图 + 一个 64 KB 零拷贝缓冲，
+//     期望来源 9005 当前驻留 4 个、字节 = 那个 64 KB 缓冲自己的 allocatedSize；全移出后归零。负对照：旧实现按每个对象的 allocatedSize 记，四个都算（≥ 4 × 64 KB）
 #ifndef RES_SITE_SOURCE
 #define RES_SITE_SOURCE "../gfx/nvn/nvn_mtl.m"
 #endif
 #include RES_SITE_SOURCE
+#include "s2a_t_result.h"
 
 static unsigned checks, failures;
 #define CHECK(c, ...) do { checks++; int ok=!!(c); failures+=!ok; printf("%s ",ok?"PASS":"FAIL"); printf(__VA_ARGS__); putchar('\n'); fflush(stdout); } while(0)
@@ -44,6 +47,61 @@ int main(void) { @autoreleasepool {
         CHECK(k1 >= 0 && g_rs_live[k1].fn && !strcmp(g_rs_live[k1].fn, "pkg_upload_") && g_rs_live[k1].n == 1,
               "来源 9001 记下函数名 pkg_upload_，移出 2 个后剩 1 个、名字还在（得 %s，%lld 个）", k1 >= 0 && g_rs_live[k1].fn ? g_rs_live[k1].fn : "无", k1 >= 0 ? (long long)g_rs_live[k1].n : -1LL);
     }
-    printf("%s t_res_site：%u 项，失败 %u\n", failures ? "✗" : "✓", checks, failures);
-    return failures ? 1 : 0;
+    {   // 只记自己有存储的字节
+        id<MTLBuffer> own = [g_dev newBufferWithLength:65536 options:MTLResourceStorageModeShared];
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Uint width:64 height:64 mipmapped:NO];
+        d.resourceOptions = own.resourceOptions; d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        id<MTLTexture> rows = [own newTextureWithDescriptor:d offset:0 bytesPerRow:1024];
+        id<MTLTexture> view = [rows newTextureViewWithPixelFormat:MTLPixelFormatRGBA32Float];
+        void *mem = NULL; posix_memalign(&mem, 16384, 65536);
+        id<MTLBuffer> nc = nocopy_buf(mem, 65536, ^(void *q, NSUInteger l) { (void)l; free(q); });
+        res_add_at(own, 9005, "t_other"); res_add_at(rows, 9005, "t_other"); res_add_at(view, 9005, "t_other"); res_add_at(nc, 9005, "t_other");
+        int k5 = -1; for (int k = 0; k < RS_SITES; k++) if (g_rs_live[k].line == 9005) k5 = k;
+        CHECK(rows && view && nc && k5 >= 0 && g_rs_live[k5].n == 4 && g_rs_live[k5].bytes == (int64_t)own.allocatedSize,
+              "缓冲 + 缓冲上的贴图 + 贴图视图 + 零拷贝缓冲：4 个、只记缓冲自己的 %llu 字节（得 %lld 个 %lld 字节）",
+              (unsigned long long)own.allocatedSize, k5 >= 0 ? (long long)g_rs_live[k5].n : -1LL, k5 >= 0 ? (long long)g_rs_live[k5].bytes : -1LL);
+        res_remove(view); res_remove(rows); res_remove(nc); res_remove(own);
+        CHECK(k5 >= 0 && g_rs_live[k5].n == 0 && g_rs_live[k5].bytes == 0, "全移出后来源 9005 归零（加减两头算出同一个数）");
+    }
+    {   // 驻留集里可能出现的全部资源类型各放一个（12-18：以后加任何按对象记账都过这一遍；当天 rs_own_bytes 对 MTLHeap 取 heap 属性，一加放置堆就崩）。
+        //   期望按「有没有自己的存储」手写：缓冲 / 贴图 / 自动堆 / 放置堆记全长，贴图视图 / 缓冲上的贴图 / 堆里分出的贴图记 0；每种进出各一次不崩、移出后归零
+        MTLHeapDescriptor *ah = [MTLHeapDescriptor new]; ah.size = 1 << 20; ah.storageMode = MTLStorageModePrivate;
+        MTLHeapDescriptor *ph = [MTLHeapDescriptor new]; ph.size = 1 << 20; ph.storageMode = MTLStorageModePrivate; ph.type = MTLHeapTypePlacement;
+        id<MTLHeap> hauto = [g_dev newHeapWithDescriptor:ah], hplace = [g_dev newHeapWithDescriptor:ph];
+        id<MTLBuffer> buf = [g_dev newBufferWithLength:65536 options:MTLResourceStorageModeShared];
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView; td.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> tex = [g_dev newTextureWithDescriptor:td], view = [tex newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+        MTLTextureDescriptor *bd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
+        bd.resourceOptions = buf.resourceOptions; bd.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> btex = [buf newTextureWithDescriptor:bd offset:0 bytesPerRow:256];
+        MTLTextureDescriptor *hd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO]; hd.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> htex = [hauto newTextureWithDescriptor:hd];
+        struct { const char *name; id obj; int64_t want; } kinds[] = {
+            {"缓冲", buf, (int64_t)buf.allocatedSize}, {"贴图", tex, (int64_t)tex.allocatedSize}, {"贴图视图", view, 0}, {"缓冲上的贴图", btex, 0},
+            {"堆里分出的贴图", htex, 0}, {"自动堆", hauto, (int64_t)hauto.size}, {"放置堆", hplace, (int64_t)hplace.size} };
+        for (int i = 0; i < (int)(sizeof kinds / sizeof *kinds); i++) {
+            int line = 9100 + i; res_add_at((id<MTLResource>)kinds[i].obj, line, "t_other");
+            int k = -1; for (int q = 0; q < RS_SITES; q++) if (g_rs_live[q].line == line) k = q;
+            CHECK(kinds[i].obj && k >= 0 && g_rs_live[k].n == 1 && g_rs_live[k].bytes == kinds[i].want,
+                  "驻留集类型覆盖：%s 进驻留集不崩、记 %lld 字节（得 %lld）", kinds[i].name, (long long)kinds[i].want, k >= 0 ? (long long)g_rs_live[k].bytes : -1LL);
+            res_remove((id<MTLResource>)kinds[i].obj);
+            CHECK(k >= 0 && g_rs_live[k].n == 0 && g_rs_live[k].bytes == 0, "驻留集类型覆盖：%s 移出后归零", kinds[i].name);
+        }
+    }
+    {   // 稀疏放置堆退役（stex_retire，D-MN9Q 12-18）：有提交还在用它时绝不移出驻留集——用过它的提交（退役时的下一个栅栏）做完前 defer_drain 不动它，做完后才移出。
+        //   负对照（行为变异）：stex_retire 当场 res_remove → 红在第一条
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new]; hd.size = 1 << 20; hd.storageMode = MTLStorageModePrivate;
+        id<MTLHeap> heap = [g_dev newHeapWithDescriptor:hd]; res_add_at((id<MTLResource>)heap, 9006, "stex_resident");
+        uint64_t keep_done = g_done; g_done = g_fence;   // 退役时提交 g_fence + 1 还没做完
+        stex_retire(NULL, (id<MTLAllocation>)heap); defer_drain();
+        pthread_mutex_lock(&g_res_mu); int still = [g_res_objects containsObject:heap]; pthread_mutex_unlock(&g_res_mu);
+        CHECK(still, "退役的堆：用过它的提交（栅栏 %llu）还没做完（已完成 %llu）时仍在驻留集", (unsigned long long)(g_fence + 1), (unsigned long long)g_done);
+        g_done = g_fence + 1; defer_drain();
+        pthread_mutex_lock(&g_res_mu); int gone = ![g_res_objects containsObject:heap]; pthread_mutex_unlock(&g_res_mu);
+        CHECK(gone, "那个提交做完后（已完成 %llu）移出驻留集", (unsigned long long)g_done);
+        g_done = keep_done > g_done ? keep_done : g_done; heap = nil;
+    }
+    printf("t_res_site：%u 项，失败 %u\n", checks, failures);
+    return S2A_T_RESULT("t_res_site", failures);
 } }

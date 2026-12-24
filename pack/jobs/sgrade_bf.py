@@ -12,6 +12,7 @@
     （宿主 graphics/nvn/lib_pack.inc lp_pick 同键同种类先取覆盖层），加进资源包清单；「更新 iPhone」按机上清单只推变了的文件（010074F013262000 约 160 MB），主容器不动不推。"""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -47,9 +48,18 @@ def _scratch(c, gid):
 
 
 def _clone(c, src, dst):
-    r = subprocess.run([sys.executable, "-X", "utf8", str(Path(c.engine) / "tools/clonedir.py"), str(src), str(dst)], capture_output=True, text=True)
+    """产物根形态目录克隆进临时产物根。RomFS 镜像 romfs.std 不交给 clonedir（它跟随软链、克隆不了就整份拷，exFAT 上每次 16 GB）：
+    跳过它，再按 pack/share_std.py share 放进去——能克隆就克隆，不能就软链到真实文件并写身份记录（后面各阶段 root_begin 照这条软链走，同 roots.sh）"""
+    std = Path(src) / "romfs.std"
+    has = std.is_file()
+    if std.is_symlink() and not has:
+        raise Failure(f"产物根的 romfs.std 是断了的软链（指向 {os.readlink(std)}）：共用解包已被删掉，要重新出包")  # 非玩家句
+    r = subprocess.run([sys.executable, "-X", "utf8", str(Path(c.engine) / "tools/clonedir.py"), str(src), str(dst), *(["romfs.std"] if has else [])],
+                       capture_output=True, text=True)
     if r.returncode:
         raise Failure("克隆产物根失败：" + (r.stderr.strip().splitlines() or ["无输出"])[-1][:200])  # 非玩家句
+    if has:
+        layout.share_std(c).share(str(std), str(Path(dst) / "romfs.std"))
 
 
 def rebuild(c, gid, src_root, plat, work):
@@ -241,12 +251,14 @@ def _rebuild_win(c, gid, src_root, work):
 
 # ---- Mac ----
 
-def mac_due(c, gid, manifest):
-    """Mac 运行版本的直连库要不要重出（「建议更新」里 Mac 那份的原因都要能被它消掉，同 rechain_ios 对 iPhone 那份）：
-    _bf 代数旧 / 库内容代数（host_update.LIB_GEN）旧 / 现场翻译过库里没有的着色器且库是旧版启动器出的（shaderMiss）"""
+def mac_due(c, gid, manifest, runtime):
+    """Mac 运行版本（runtime 目录、清单 manifest）的直连库要不要重出（「建议更新」里 Mac 那份的原因都要能被它消掉，同 rechain_ios 对 iPhone 那份）：
+    _bf 代数旧 / 库内容代数（host_update.LIB_GEN）旧 / 现场翻译过库里没有的着色器且库是旧版启动器出的（shaderMiss）/
+    有之后的翻译器修复要补（xlateFix，清单 mac 那一档）"""
     import host_update
     return stale(manifest.get("bfGen")) or host_update.lib_stale(manifest.get("libGen")) \
-        or (host_update.built_older(c, manifest.get("builtBy")) and host_update.shader_misses(c, gid)["mac"] > 0)
+        or (host_update.built_older(c, manifest.get("builtBy")) and host_update.shader_misses(c, gid)["mac"] > 0) \
+        or host_update.mac_xlate_fix(c, gid, manifest, runtime)
 
 
 def gfx_api(c, root):
@@ -269,7 +281,7 @@ def upgrade_mac(c, gid, runtime, hold=None):
     from core import read
     runtime = Path(runtime)
     manifest = read(runtime / "manifest.json", {})
-    if not isinstance(manifest.get("files"), dict) or not mac_due(c, gid, manifest):
+    if not isinstance(manifest.get("files"), dict) or not mac_due(c, gid, manifest, runtime):
         return False
     if not (runtime / "shaders/direct/keys.tsv").is_file() or not _has_romfs(runtime):
         return False   # 不是直连包 / 没有 RomFS：没有可补的
@@ -322,7 +334,9 @@ def _upgrade_mac(c, gid, runtime, hold, tmp):
         for rel, size in _lib_files(runtime):
             files[rel] = [size, ""]   # 同 build.snapshot：只记大小
         import host_update
-        atomic(runtime / "manifest.json", dict(manifest, files=files, bfGen=BF_GEN, libGen=host_update.LIB_GEN, builtBy=host_update.built_by(c)))
+        manifest = {k: v for k, v in manifest.items() if k != "xlateFp"}   # 出这份新库的翻译器指纹：读得到才记，旧值不留（同 iPhone 那份）
+        atomic(runtime / "manifest.json", dict(manifest, files=files, bfGen=BF_GEN, libGen=host_update.LIB_GEN, builtBy=host_update.built_by(c),
+                                               **host_update.xfp_mark(runtime / "shaders/direct")))
     shutil.rmtree(old, ignore_errors=True)
     return True
 
@@ -360,9 +374,9 @@ def ios_inputs(c, gid, work):
         src, _ = img.romfs_source(str(gimg))
         with img.open_img(str(gimg)) as f:
             # 标准 RomFS 段原样拷成产物根的镜像 romfs.std（段内偏移相对段首，拷出来就是独立的标准 RomFS），不再展开成几十万个散文件；
-            #   虚拟 IMG 的 RomFS 段本来就是一个独立的 romfs.std：同卷克隆过来，不拷
+            #   虚拟 IMG 的 RomFS 段本来就是一个独立的 romfs.std：同卷克隆过来，不拷；克隆不了（exFAT）就软链并写身份记录（pack/share_std.py），同样不拷
             if h["romfs"][1] and src != str(gimg):
-                _clone_file(src, root / "romfs.std")
+                _clone_file(src, root / "romfs.std") if WIN else layout.share_std(c).share(src, str(root / "romfs.std"))   # Windows 建软链要权限：照旧
             elif h["romfs"][1]:
                 _copy_range(f, h["romfs"][0], h["romfs"][1], root / "romfs.std")
             else:
@@ -416,16 +430,35 @@ def _link_dir(src, dst):
         _winapi.CreateJunction(str(src), str(dst))
 
 
+def _mount_of(path):
+    p = os.path.realpath(path)
+    while not os.path.ismount(p) and os.path.dirname(p) != p:
+        p = os.path.dirname(p)
+    return p
+
+
 def _copy_range(f, off, size, dst):
+    """game.img 里的一段拷成独立文件。不预检空间（不许堵门：物理上做得下就做）；写满了当场报缺多少、哪块盘、哪个文件，并删掉写了一半的文件。
+    12-15：一款 16 GB RomFS 的游戏在 exFAT 上「更新 iPhone 程序」这里写满，原先只有英文原句、半截文件留在盘上"""
     make_dirs(dst.parent)
     f.seek(off)
-    with open(dst, "wb") as g:
-        left = size
-        while left:
-            b = f.read(min(left, 1 << 22))
-            if not b:
-                raise Failure(f"game.img 截短：{dst.name} 少 {left} 字节")  # 非玩家句
-            g.write(b); left -= len(b)
+    left = size
+    try:
+        with open(dst, "wb") as g:
+            while left:
+                b = f.read(min(left, 1 << 22))
+                if not b:
+                    raise Failure(f"game.img 截短：{dst.name} 少 {left} 字节")  # 非玩家句
+                g.write(b); left -= len(b)
+    except BaseException as e:
+        Path(dst).unlink(missing_ok=True)   # 写了一半的文件一律删掉：盘满、截短、被取消都不留半截
+        if isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT):
+            disk = _mount_of(dst.parent)
+            free = shutil.disk_usage(dst.parent).free
+            raise Failure(f"磁盘空间不足：把游戏资源拷成 {dst.name}（共 {size / 1e9:.1f} GB）时写满了，还差约 {left / 1e9:.1f} GB。"
+                          f"所在的盘是 {disk}，现在剩 {free / 1e9:.1f} GB（写了一半的文件已删掉）。腾出空间后重试即可。",
+                          code="disk_full", internal=f"_copy_range ENOSPC {dst} size={size} left={left} free={free}") from e
+        raise
 
 
 def _img(c):
@@ -442,7 +475,11 @@ def _std_or_dir(root):
 
 
 def _has_romfs(root):
-    """目录有 RomFS：产物根形态（_std_or_dir），或 Mac 运行版本的 game.img（0.6.0 一款一份资源，用时拷出 RomFS 段）"""
+    """目录有 RomFS：产物根形态（_std_or_dir），或 Mac 运行版本的 game.img（0.6.0 一款一份资源，用时拷出 RomFS 段）。
+    romfs.std 是断了的软链（共用解包被删）→ 报红点名，不当「没有 RomFS」悄悄跳过"""
+    std = Path(root) / "romfs.std"
+    if std.is_symlink() and not std.is_file():
+        raise Failure(f"{std} 是断了的软链（指向 {os.readlink(std)}）：共用解包已被删掉，要重新出包")  # 非玩家句
     return _std_or_dir(root) or (Path(root) / "game.img").is_file()
 
 
@@ -654,9 +691,7 @@ def _install_lib(c, gid, side, want, new):
     pid = add_to_pack(pack, "shaders/direct/", rels)
     rec = {**side, "dmshChain": want["dmshChain"], "bfGen": BF_GEN, "libGen": host_update.LIB_GEN, "pack": pid, "builtBy": host_update.built_by(c)}
     rec.pop("xlateFp", None)   # 出这份新库的翻译器指纹（翻译器修复清单按它定位置）：读得到才记，旧值不留
-    fp = __import__("xlate_affected").lib_xfp(direct)
-    if fp:
-        rec["xlateFp"] = fp
+    rec.update(host_update.xfp_mark(direct))
     layout.update_info(c, gid, ios=rec)
 
 
@@ -672,7 +707,7 @@ def rechain_ios(c, gid, mode="now"):
           bg = 后台进程：重编时不拿程序锁（推送、别的作业照常），换库那一下才拿。
     → 'skip'（链号已是本引擎的 / 读不到本引擎链号 / 不是直连包）| 'no_source'（游戏库里没有重编的原料，也没有 Mac 版可借）|
       'no_tools'（这台电脑没装 Metal 开发工具）| 'kept'（重编出空库、旧库对当前链仍有效：不换，D-P744）| 'cached'（缓存里的换上了）|
-      'background'（交给后台进程了）| 'updated'。做不了的两种调用方分开说（#1961：前者要重新出包 / 重新添加原件，后者要装工具），都不挡推送"""
+      'background'（交给后台进程了）| 'testChain'（内部真机测试链：本该起后台重编的情形不起，照推包里的库）| 'updated'。做不了的两种调用方分开说（#1961：前者要重新出包 / 重新添加原件，后者要装工具），都不挡推送"""
     import host_update
     import tempfile
     want = host_update.engine_compat(c)
@@ -693,6 +728,11 @@ def rechain_ios(c, gid, mode="now"):
         _install_lib(c, gid, side, want, hit)
         return "cached"
     if mode == "push" and set(why) <= BG_REASONS:
+        if os.environ.get("S2A_TEST_CHAIN") == "1":
+            # 内部真机测试链（12-16 维护者）：每局重导原包、库换不进下一局，后台重编的产物测试链用不上；原先照起，
+            #   每条线每次部署都在重活锁外脱离会话跑一支整款重编（抽取、glslc 离线、资源输入键）。测试链这里不起，照推包里的库；玩家路径不变
+            c.emit("message", f"{gid}：内部真机测试链，照推包里现有的着色器库，不起后台重编（{'、'.join(why)}）")  # 非玩家句
+            return "testChain"
         rebuild_background(c, gid)
         c.emit("message", f"{gid}：先推包里现有的着色器库开局（{'、'.join(why)}），新库在后台重编，编好再推一次变了的文件")  # 非玩家句
         return "background"

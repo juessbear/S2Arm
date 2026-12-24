@@ -36,6 +36,10 @@ void s2a_ios_sgrade_counts(NSString *gid, NSInteger *cheatOn, NSInteger *cheatAl
 // 弱链接[lab,touchtest]：s2a_ios_ext_connected（extdisplay.m 提供外屏连接查询，输入工作台 / 触屏单测不链接）
 // 弱链接[lab]：s2a_hud_brief_show（ios/hud.m 简版性能浮层；输入工作台不链 hud.m / 原生核，取不到就不显示）
 void s2a_hud_brief_show(UIView *root, BOOL on) __attribute__((weak_import));
+// 弱链接[lab]：s2a_hud_panel_shown（同上，开发浮层大面板（设置里「诊断浮层」）挂着没有；输入工作台取不到 = 没挂）
+// 弱链接[lab]：s2a_hud_panel_close（同上，当场收起大面板）
+BOOL s2a_hud_panel_shown(void) __attribute__((weak_import));
+void s2a_hud_panel_close(void) __attribute__((weak_import));
 BOOL s2a_ios_ext_connected(void) __attribute__((weak_import));
 // 弱链接[lab]：s2a_fi_set_live（graphics/nvn/gfx/nvn/nvn_present_fi.inc 补帧当场开 / 关；输入工作台不链图形层，取不到就不切）
 void s2a_fi_set_live(int on) __attribute__((weak_import));
@@ -447,6 +451,13 @@ void s2a_pad_motor_set(int shakes);
 - (void)afterMenu:(void (^)(void))run {   // 菜单收起动画还没走完时同一帧开别的界面会被吞掉：等它收完
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), run);
 }
+// #3252：make = 本款这份设为全部游戏的默认；否则本款恢复跟随默认。两者都改了盘上的跟随状态，按新目录重建存储
+- (void)menuGlobal:(BOOL)make {
+    NSError *e; BOOL ok = make ? [_layoutStore makeGlobalDefault:&e] : [_layoutStore followGlobal:&e];
+    if (!ok) { [self menuError:S2AL(@"vpad.error.globalNotSaved") error:e]; return; }
+    LOG("触屏布局：%s", make ? "本款这份设为全部游戏的默认，本款改为跟随" : "本款恢复跟随全部游戏的默认（自己那份留在 .own_backup）");
+    [self reloadLayout];
+}
 - (BOOL)menuChoseLayout:(NSString *)identifier {   // 同设置页选方案（vpad_settings.m chooseLayout + openLayouts 的 changed）
     NSError *error;
     if (![_layoutStore selectIdentifier:identifier error:&error]) { [self menuError:S2AL(@"vpad.error.layoutNotSwitched") error:error]; return NO; }
@@ -661,6 +672,19 @@ static NSString *vp_running_gid(void) { const char *g = getenv("S2A_LAUNCH_GAME_
     addLayout(S2AVPadLayoutTouchIdentifier, S2AL(@"vpad.layout.touch"), S2AL(@"vpad.layout.touch.note"));
     for (S2AVPadLayout *l in st.layouts) if (![S2AVPadLayout isBuiltinIdentifier:l.identifier]) addLayout(l.identifier, l.displayName, nil);
     [lay addObject:vp_inline(@[vp_act(S2AL(@"vpad.menu.manageLayouts"), @"folder", NO, ^{ [ws afterMenu:^{ [ws openLayouts]; }]; })])];
+    // 全部游戏共用的默认布局（#3252，多款容器壳才有）：本款跟随 / 单独一行状态；单独改过的才列「设为全部游戏的默认」「恢复默认」
+    if (st.canFollowGlobal) {
+        BOOL follows = st.followsGlobal;
+        UIAction *state = vp_act(follows ? S2AL(@"vpad.global.following") : S2AL(@"vpad.global.own"), follows ? @"link" : @"slider.horizontal.3", NO, ^{});
+        state.attributes = UIMenuElementAttributesDisabled; if (follows) state.subtitle = S2AL(@"vpad.global.following.note");
+        NSMutableArray<UIMenuElement *> *g = [NSMutableArray arrayWithObject:state];
+        if (!follows) {
+            UIAction *make = vp_act(S2AL(@"vpad.global.make"), @"square.on.square", NO, ^{ [ws menuGlobal:YES]; }); make.subtitle = S2AL(@"vpad.global.make.note");
+            UIAction *back = vp_act(S2AL(@"vpad.global.follow"), @"arrow.uturn.backward", NO, ^{ [ws menuGlobal:NO]; }); back.subtitle = S2AL(@"vpad.global.follow.note");
+            [g addObjectsFromArray:@[make, back]];
+        }
+        [lay addObject:vp_inline(g)];
+    }
     [items addObject:vp_sub(S2AL(@"vpad.layout.buttons"), @"square.grid.2x2", lay)];
     // 摇杆
     UIAction *fixed = [self live:@"vp.stick.fixed" title:S2AL(@"vpad.stick.fixed") note:S2AL(@"vpad.menu.stickFixed.note") on:^BOOL{ return st.stickFixed; } disabled:nil run:^{ NSError *e;
@@ -727,9 +751,12 @@ static NSString *vp_running_gid(void) { const char *g = getenv("S2A_LAUNCH_GAME_
                      [self live:@"vp.pad.face.xbox" title:S2AL(@"vpad.menu.face.xbox") note:S2AL(@"vpad.menu.face.xbox.note")
                             on:^BOOL{ return s2a_pad_layout_parse([d stringForKey:@"padFace"].UTF8String) == S2A_PAD_LAYOUT_XBOX; }
                       disabled:nil run:^{ [d setObject:@"xbox" forKey:@"padFace"]; }]])])];
-    // 性能浮层（hud.m 简版：右上角「帧率 · 内存」），改完立即显示 / 收起
-    [items addObject:[self live:@"vp.hud.brief" title:S2AL(@"vpad.menu.hud") note:S2AL(@"vpad.menu.hud.note") on:^BOOL{ return [d boolForKey:@"S2APerfHUD"]; } disabled:nil
-                            run:^{ BOOL on = ![d boolForKey:@"S2APerfHUD"]; [d setBool:on forKey:@"S2APerfHUD"]; if (s2a_hud_brief_show) s2a_hud_brief_show(ws.superview, on); }]];
+    // 性能浮层（hud.m 简版：右上角「帧率 · 内存」），改完立即显示 / 收起。设置里的诊断大面板开着也算「开」：这里关 = 两块一起收（D-RFS8）
+    [items addObject:[self live:@"vp.hud.brief" title:S2AL(@"vpad.menu.hud") note:S2AL(@"vpad.menu.hud.note")
+                            on:^BOOL{ return [d boolForKey:@"S2APerfHUD"] || (s2a_hud_panel_shown && s2a_hud_panel_shown()); } disabled:nil
+                            run:^{ BOOL panel = s2a_hud_panel_shown && s2a_hud_panel_shown(), on = !([d boolForKey:@"S2APerfHUD"] || panel);
+                                   [d setBool:on forKey:@"S2APerfHUD"]; if (s2a_hud_brief_show) s2a_hud_brief_show(ws.superview, on);
+                                   if (!on && panel) s2a_hud_panel_close(); }]];
     // 补帧：11-15 并入一级「帧率解锁」（sgradeSection），这里不再单列
     // 只在外接显示器场景存在时提供，避免没有用途的菜单项占位。
     if (s2a_ios_ext_connected && s2a_ios_ext_connected()) {

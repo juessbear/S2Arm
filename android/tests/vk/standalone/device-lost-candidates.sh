@@ -45,7 +45,7 @@ shaders=("$out/identity.comp.spv" "$out/fullscreen.vert.spv" "$out/solid_green.f
 validation_error='Validation Error|VUID-|SYNC-HAZARD-'
 failed=0
 for dq in 0 1; do
-    for mode in fence submit concurrent truncate; do
+    for mode in fence submit concurrent truncate nocount; do
         log="$out/dq$dq-$mode.log"
         if ! timeout 20 "$out/test" "${shaders[@]}" "$mode" "$dq" > "$log" 2>&1 ||
            grep -qE "$validation_error" "$log"; then
@@ -60,7 +60,7 @@ done
 [ "$failed" = 0 ] || exit "$failed"
 
 # 负控只改构建输出内的源副本。必须走到行为断言，段错误和超时都不算。
-for mutant in writeback omit-uncertain; do
+for mutant in writeback omit-uncertain lib-only no-retired no-direct; do
     copy="$out/$mutant"
     mkdir -p "$copy"
     cp "$backend/backend_vulkan.c" "$backend/backend_vulkan_device_lost.inc" "$copy/"
@@ -77,10 +77,22 @@ if mutant == "writeback":
                 s2a_capprobe_runtime_lost();
                 device_loss_report(vk, s, LOSS_OBSERVED);
             }"""
-else:
+elif mutant == "omit-uncertain":
     source = root / "backend_vulkan_device_lost.inc"
     old = "    if (submitting && submitting != trigger) loss_capture(&snap, submitting, LOSS_SUBMIT_UNCERTAIN);"
     new = "    (void)submitting;"
+elif mutant == "no-direct":   # 改前口径：只取计数失败就放弃，驱动回 -2 时故障地址永远拿不到（#3323）
+    source = root / "backend_vulkan_device_lost.inc"
+    old = "    const int direct = r != VK_SUCCESS;\n    if (direct) {"
+    new = "    const int direct = r != VK_SUCCESS;\n    if (direct) return;\n    if (direct) {"
+elif mutant == "no-retired":   # 改前口径：只列在途段，前一段出错、后一段报时点不到前一段
+    source = root / "backend_vulkan_device_lost.inc"
+    old = "    if (!c || !c->loss_nprograms) return;\n    struct loss_recent"
+    new = "    if (c || !c) return;\n    struct loss_recent"
+else:   # 改前口径：只记出包预编库程序，整局现编时报告点不出名
+    source = root / "backend_vulkan_device_lost.inc"
+    old = "    if (p == c->loss_last_pipe || c->loss_programs_truncated) return;"
+    new = "    if (!p->lib_stages || p == c->loss_last_pipe || c->loss_programs_truncated) return;"
 text = source.read_text()
 assert text.count(old) == 1, (mutant, old)
 source.write_text(text.replace(old, new))
@@ -89,6 +101,9 @@ PYM
     case "$mutant" in
         writeback) mode=fence; assertion='FAIL: DEVICE_LOST must not change the GS verdict, writebacks=1' ;;
         omit-uncertain) mode=concurrent; assertion='FAIL: concurrent candidates expected first/site/observed/inflight/uncertain=1/1/1/0/1, got 1/0/1/0/0' ;;
+        no-direct) mode=nocount; assertion='FAIL: driver fault queries/address/vendor/direct expected 2/1/1/1 got 1/0/0/0' ;;
+        no-retired) mode=fence; assertion='FAIL: expected the retired segment 1 program named once and retired_segments=1, got 0/0' ;;
+        lib-only) mode=fence; assertion='FAIL: expected one recorded library VS, one live FS, one live CS, no non-candidates and correct module digests, got 1/1/0/0/0' ;;
     esac
     log="$out/$mutant.log"
     rc=0
@@ -101,4 +116,4 @@ PYM
     fi
     echo '【负对照开始】'; printf '负对照·预期：device-lost %s 红在「%s」\n' "$mutant" "${assertion#FAIL: }"; echo '【负对照结束】'
 done
-echo 'RESULT: PASS（device-lost：8 个正向场景，2 个行为负控）'
+echo 'RESULT: PASS（device-lost：10 个正向场景，5 个行为负控）'

@@ -117,8 +117,15 @@ static int fact_cache_hash(const struct s2a_input_identity *id, const uint32_t m
     /* rt_count is native bookkeeping; the compiler receives all eight output
      * types, which remain in the identity regardless of attachment count. */
     graphics.rt_count = 0; selected.gfx = &graphics;
-    // Active-stage UBO masks remain strict even when no query is recorded.
-    // fill_facts already omits stages not submitted to the compiler.
+    // UBO bound byte lengths are only read by QueryTextureArrayLengthFromBuffer; that dependency source
+    // ("texture-buffer-lengths:*") is rejected by fact_cache_mask, so programs in this cache never use them.
+    // Clearing them here keeps a shader from splitting into one program per object buffer size
+    // (RDR: hundreds of identical programs differing only in ubo_bytes).
+    memset(selected.ubo_bytes, 0, sizeof selected.ubo_bytes);
+    // QueryConstantBufferUse records mask[3] bits per stage. Unqueried stages' constant-buffer use masks do not
+    // affect the compiler output; keep them zero so object-level UBO binding changes reuse the program.
+    // mask == NULL is the base key: all stages zeroed, matching variants whose mask[3] has no bits set.
+    for (int st = 0; st < 6; st++) if (!mask || !(mask[3] & (1u << st))) selected.ubo_use[st] = 0;
     selected.texture_count = 0; selected.textures = tex;
     /* Only the complete combined table (stages * 32 <= 96 entries) is selectable: trailing high-slot facts never reach
      * a key, and indexing mask[i / 32] past the table would alias mask[3] (the constant-buffer use bits). */
@@ -132,13 +139,16 @@ static int fact_cache_hash(const struct s2a_input_identity *id, const uint32_t m
 }
 
 /* 探查键：基键的同一份编码，贴图事实只放「探查过的位置上本身份的那条事实」（按探查记录的顺序；同位置多条取第一条，同 FindTexture）。 */
-static int fact_cache_hash_probe(const struct s2a_input_identity *id, const struct fact_probes *pr, uint8_t out[32]) {
+static int fact_cache_hash_probe(const struct s2a_input_identity *id, const uint32_t mask[4],
+                                const struct fact_probes *pr, uint8_t out[32]) {
     if (!pr || !pr->on || pr->n > FACT_PROBE_HARD) return 0;
     struct s2a_input_identity selected = *id;
     if (!fact_grow((void **)&t_fp_tex, &t_fp_tex_cap, pr->n ? pr->n : 1, sizeof *t_fp_tex)) return 0;
     struct s2a_compile_texture_src *tex = t_fp_tex;
     struct s2a_compile_graphics_src graphics = *id->gfx;
     graphics.rt_count = 0; selected.gfx = &graphics;
+    memset(selected.ubo_bytes, 0, sizeof selected.ubo_bytes);   // 同 fact_cache_hash：接受进本表的程序不依赖 UBO 绑定字节数
+    for (int st = 0; st < 6; st++) if (!mask || !(mask[3] & (1u << st))) selected.ubo_use[st] = 0;
     selected.texture_count = 0; selected.textures = tex;
     for (unsigned k = 0; k < pr->n; k++) {
         const char *sn = fact_stage_name(pr->p[k].st);
@@ -178,7 +188,7 @@ static int fact_cache_mask(const uint8_t *bytes, size_t len, const struct rp_pro
         if (e->src_kind == NVN_RB_TEX) {
             if (e->count != 1 || e->src_reg >= 32 || e->src_reg2 != UINT16_MAX) pos_ok = 0;
             else mask[st] |= 1u << e->src_reg;
-        } else if (e->src_kind == NVN_RB_TBUF || e->cls == NVN_GPU_RES_IMAGE || e->cls == NVN_GPU_RES_IMAGE_TBUF) pos_ok = 0;
+        } else if (e->src_kind == NVN_RB_TBUF || e->src_kind == NVN_RB_TBUFU || e->cls == NVN_GPU_RES_IMAGE || e->cls == NVN_GPU_RES_IMAGE_TBUF) pos_ok = 0;
     }
     unsigned npb = 0, ntf = 0; int pb_over = 0;   /* 探查 / 点名事实：线程内可增长缓冲（t_fp_pb / t_fp_tf），没有固定容量 */   /* texture-fact 来源点名的 (阶段, 句柄, cbuf)：探查键要求它们都在探查集合里 */
     /* Walk once: arr_item for every query would repeatedly scan long code-read
@@ -269,6 +279,28 @@ static int fact_cache_mask(const uint8_t *bytes, size_t len, const struct rp_pro
     return pos_ok;
 }
 
+/* 出包预编库程序（lib_sourced）没有编译依赖记录，掩码取它的反射绑定：库件命中的两道核对——
+ * lib_sampled_numeric（按反射出的贴图绑定读该槽格式）与 lib_outputs_ok（读 gfx 输出类型，在基键里；写掩码不在基键里，
+ * resolve_slow 对每次返回的库件按本次事实重核，事实复用命中也过这一道）——读的贴图事实只在反射出的组合表槽上。
+ * 所以掩码 = 反射出的组合表槽，规则与 fact_cache_mask 的反射段一致；核对会读到组合表之外的绑定（贴图缓冲、用户常量缓冲句柄、
+ * 整池、数组、图像）一律不收。调用方只在两道核对都过之后登记，同掩码键的下一个身份反射槽事实逐字节相同，取样核对结论必然相同
+ * （numeric_checked 记在程序上，复用时不重核）。走位置掩码键：探查记录为空，要求事实表形状合格（fact_cache_keep_mask）。
+ * 调试开关 nvk_fact_lib=0 关。 */
+static int fact_cache_mask_lib(const struct rp_prog *pg, uint32_t mask[4]) {
+    memset(mask, 0, 4 * sizeof *mask);
+    if (!pg->lib_sourced || pg->is_compute) return 0;
+    for (unsigned st = 0; st < 3; st++) for (unsigned i = 0; i < pg->nent[st]; i++) {
+        const nvn_gpu_layout_ent *e = &rp_prog_ent(pg, st)[i];
+        if (e->src_kind == NVN_RB_TEX) {
+            if (e->count != 1 || e->src_reg >= 32 || e->src_reg2 != UINT16_MAX) return 0;
+            mask[st] |= 1u << e->src_reg;
+        } else if (e->src_kind == NVN_RB_TBUF || e->src_kind == NVN_RB_TEXU || e->src_kind == NVN_RB_TBUFU ||
+                   e->src_kind == NVN_RB_TEXP || e->src_kind == NVN_RB_SAMPP ||
+                   e->cls == NVN_GPU_RES_IMAGE || e->cls == NVN_GPU_RES_IMAGE_TBUF) return 0;
+    }
+    return 1;
+}
+
 struct fact_variant {
     struct fact_variant *next;
     const struct rp_prog *prog;
@@ -277,7 +309,7 @@ struct fact_variant {
     uint8_t key[32];
 };
 static int fact_cache_key(const struct s2a_input_identity *id, const uint32_t mask[4], const struct fact_probes *pr, uint8_t out[32]) {
-    return pr && pr->on ? fact_cache_hash_probe(id, pr, out) : fact_cache_hash(id, mask, out);
+    return pr && pr->on ? fact_cache_hash_probe(id, mask, pr, out) : fact_cache_hash(id, mask, out);
 }
 static nvn_hmap g_fact_variants = {.klen = 32};
 /* Exact aliases are non-owning; only g_progs releases backend programs. */

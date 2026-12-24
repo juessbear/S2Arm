@@ -40,7 +40,7 @@ PAYLOAD = image_payload()
 tests = sorted(p for p in files if (TEST.search(p) or (TESTDIR.search(p) and is_entry(p))) and not re.fullmatch(r'tests/[^/]+_test\.sh', p) and p not in PAYLOAD)   # 顶层 tests/*_test.sh 由 tools/gate.sh 自动收（入口），子目录里的 *_test.sh 要有人调（11-01 审计 P1-64：tests/visual/widen_lib_key_test.sh 没人调、扫描看不见）
 # C# 单测工程（10-29 基础设施线：#867 改 graphics/vulkan/core/**，那里的 C# 单测从来没有门禁跑，本扫描也看不见）：tests/ 或 *-tests/ 目录下、或名字带 Test 的 .csproj；
 #   已接线脚本的命令里解析出的路径是这个工程文件或它所在目录（cd 进去再 dotnet build、dotnet build <工程>、dotnet run --project <工程>）就算接上
-CSTEST = re.compile(r'(^|/)([^/]*-)?tests?/[^/]+\.csproj$|Tests?\.csproj$', re.I)
+CSTEST = re.compile(r'(^|/)([^/]*[-_])?tests?/(.+/)?[^/]+\.csproj$|Tests?\.csproj$', re.I)   # 12-15 门禁洞：tests/ 下任意深度（原先只认直接子文件，tests/x/X.csproj 这类 70 个工程扫不到）
 def cs_is_lib(p):   # 库工程（<OutputType>Library 且不是 IsTestProject）是被单测引用的夹具，不是单测本身
     try: t = open(os.path.join(root, p), encoding='utf-8', errors='replace').read()
     except OSError: return False
@@ -308,6 +308,7 @@ def discover_files(argv, variables, here):
 def references(p):
     """只读静态登记，不执行被扫文件；不推断条件、函数调用或动态 shell。"""
     if p.startswith('make:'): return make_references(p)
+    if p.endswith('.csproj'): return set()   # C# 工程是叶子：编跑它的是脚本，工程文件本身不调别的单测（12-15：放宽到 tests/ 任意深度后 5 个 XML 被当 shell 解析报「引号未闭合」）
     try: text = open(os.path.join(root, p), encoding='utf-8', errors='replace').read()
     except OSError: return set()
     found = set()
@@ -532,6 +533,78 @@ while todo or changed:
             wired.add(f); changed = True
             if f not in seen: seen.add(f); todo.append(f)
 
+# C / ObjC 单测源（12-18：tests 目录下的 .c / .m 没被任何构建目标编进去就永远不跑，原先分母只有 .py / .sh / .csproj，这类看不见）：
+#   tests 目录（任意层，含 *-tests / *_tests）下的 .c / .m / .mm / .cc / .cpp；fixtures/ 下的是数据夹具（由脚本按目录读），不算。
+#   算接上（任一条）：① 门禁走得到的 Makefile（含 include 进来的 *.mk，整份）或走得到的脚本里写了它——仓库根相对路径、相对那份 Makefile / 脚本目录的路径，
+#   或通配写法匹配到它（$(…) / ${…} / $* / % 当 *：runtime/build.mk 的 $(wildcard runtime/tests/t_*.c)、graphics/metal/Makefile 的 tests/t_%.*），
+#   通配须带 test 字样、文件名部分至少两个实字（不让 %.c 一类泛规则把整仓算接上）；② 被已接上的 C 源 #include / #import；
+#   ③ 文件头「门禁手动：<原因>」或「门禁间接：<调用方> <说明>」（调用方要在门禁闭包里）。只在门禁走不到的 Makefile 里写了不算。
+#   没接上 → 红（12-18 首扫 20 支：死代码删了，其余接进 android/test.sh、ohos/gate.sh、run_shutdown_thread.sh，不留存量表）
+CSRC = re.compile(r'(^|/)([^/]*[-_])?tests(/[^/]+)*/[^/]+\.(c|m|mm|cc|cpp)$')
+csrcs = sorted(p for p in files if CSRC.search(p) and '/fixtures/' not in '/' + p)
+csrc_set = set(csrcs)
+_reach_txt = []   # (解析相对路径用的目录, 文本)：门禁走得到的 Makefile 整份（含 include 的分片，相对路径按主 Makefile 与分片自己的目录都试）、脚本、CMake 工程
+for mf in sorted({n[5:].split('\0', 1)[0] for n in seen if n.startswith('make:')}):
+    for f in make_files(mf):
+        try: _reach_txt.append(({os.path.dirname(mf), os.path.dirname(f)}, open(os.path.join(root, f), encoding='utf-8', errors='replace').read()))
+        except OSError: pass
+for f in (p for p in files if os.path.basename(p) == 'CMakeLists.txt' or p.endswith('.cmake')):   # CMake 的 add_executable / add_library 登记即「被目标引用」（安卓 Linux CTest：android/CMakeLists.txt 与它 include 的 *.cmake）
+    try: _reach_txt.append(({os.path.dirname(f)}, open(os.path.join(root, f), encoding='utf-8', errors='replace').read()))
+    except OSError: pass
+_manual_scripts = {r[0] for r in decl('manual') if r and r[0].endswith(('.sh', '.py'))}   # 文件头声明手动跑的脚本：它编的 C 源同属手动
+for n in sorted(seen | _manual_scripts):
+    if n.startswith('make:') or not n.endswith(('.sh', '.py')): continue
+    try: _reach_txt.append(({os.path.dirname(n)}, open(os.path.join(root, n), encoding='utf-8', errors='replace').read()))
+    except OSError: pass
+_SRCTOK = re.compile(r"(?:\$\([^)\s]*\)|\$\{[^}\s]*\}|[^\s'\"`,;:=()<>|&\\])+\.(?:c|m|mm|cc|cpp|\*|%)(?![\w])")
+csrc_wired = set()
+for here, txt in _reach_txt:
+    for m in _SRCTOK.finditer(txt):
+        tok = m.group(0).lstrip('@-+')
+        pat = re.sub(r'\$\((?:[^()]|\([^()]*\))*\)|\$\{[^}]*\}|\$[*@<A-Za-z_0-9]+|%', '*', tok)
+        if pat.startswith('./'): pat = pat[2:]
+        lead = pat
+        while lead.startswith('*/'): lead = lead[2:]   # "$repo/android/tests/x.c"、"$D/x.c"：打头的变量是目录前缀（仓库根 / 脚本目录），去掉后按仓库根与本目录解析
+        if not lead: continue
+        varpre = lead != pat
+        pat = lead
+        cands = {os.path.normpath(os.path.join(h, pat)) for h in here} | {os.path.normpath(pat)}
+        if '*' not in pat and '?' not in pat:
+            csrc_wired |= cands & csrc_set
+            if varpre and '/' in pat:   # 前缀变量指别的目录（android/tools/generic_frame_trace_test.sh 的 "$android/tests/frame-trace-managed/stub.c"）：按「目录/文件名」尾段认
+                tail = '/' + os.path.normpath(pat).lstrip('./')
+                csrc_wired |= {x for x in csrcs if ('/' + x).endswith(tail)}
+            continue
+        base = pat.rsplit('/', 1)[-1]
+        if 'test' not in pat.lower() or len(re.sub(r'[*?]|\.[^.]*$', '', base)) < 2: continue
+        for c in cands:   # * 不跨目录（shell 通配同此）：tools/ 里的 *_test.* 不能把别的目录的源全算接上
+            rx = re.compile(''.join('[^/]*' if ch == '*' else '[^/]' if ch == '?' else re.escape(ch) for ch in c) + r'\Z')
+            csrc_wired |= {x for x in csrcs if rx.match(x)}
+#   脚本按名字拼源文件（android/tests/vk/run.sh：core_test=t_replay_indirect，再编 "$core_test.c"）：文件名去扩展名后在走得到的文本的非注释行里整词出现，也算
+_stem_of = {}
+for x in csrcs: _stem_of.setdefault(os.path.splitext(os.path.basename(x))[0], []).append(x)
+_words = set()
+for _, txt in _reach_txt:
+    for line in txt.splitlines():
+        if line.lstrip().startswith(('#', '//')): continue
+        _words.update(re.findall(r'[A-Za-z_][\w-]*', line))
+csrc_wired |= {x for st, xs in _stem_of.items() if len(st) >= 6 and st in _words for x in xs}
+_INC = re.compile(r'#\s*(?:include|import)\s*["<]([^">]+\.(?:c|m|mm|cc|cpp))[">]')
+_inc_of = {}
+for x in csrcs:
+    try: t = open(os.path.join(root, x), encoding='utf-8', errors='replace').read()
+    except OSError: continue
+    _inc_of[x] = {c for i in _INC.findall(t) for c in (os.path.normpath(os.path.join(os.path.dirname(x), i)), os.path.normpath(i)) if c in csrc_set}
+_todo = sorted(csrc_wired)
+while _todo:
+    for c in _inc_of.get(_todo.pop(), ()):
+        if c not in csrc_wired: csrc_wired.add(c); _todo.append(c)
+csrc_decl = {r[0] for r in decl('manual') if r and r[0] in csrc_set} | {r[0] for r in indirect if len(r) > 2 and r[2].strip() and r[1] in seen and r[0] in csrc_set}
+csrc_miss = [x for x in csrcs if x not in csrc_wired and x not in csrc_decl]
+if os.environ.get('S2A_CSRC_LIST'):   # 只打没接上的 C 单测源、不出结论（排查用）
+    print('\n'.join(csrc_miss)); sys.exit(0)
+csrc_bad = [f'{x} 是 tests 目录下的 C / ObjC 单测源，门禁走得到的构建目标都没编它（Makefile / *.mk 登记一条规则；手动跑的在文件头写「门禁手动：<原因>」）' for x in csrc_miss]
+
 def verdict(okl, okp):
     """按一份白名单出结论：(文本行, 退出码)。同一次扫描可按多份白名单出结论（S2A_WIRED_EMPTY_OUT），不必整仓重扫"""
     ok, bad = {}, [f'{p}：解析失败（{why}）' for p, why in sorted(parse_errors.items())] + indirect_bad
@@ -545,9 +618,10 @@ def verdict(okl, okp):
         elif p in wired: stale.append(f'{lab} {p} 已经有门禁脚本调它了，可以删掉这一行')   # 只提示不算红（10-29 列车线：白名单 merge=union 后两支并行删相邻行会把删掉的行合回来，过期行不掩盖任何没接线的单测）
         else: ok[p] = why   # 不合格的行不豁免
     miss = [t for t in tests if t not in wired and t not in ok]
-    bad += negctl_bad; stale += negctl_stale
+    bad += negctl_bad + csrc_bad; stale += negctl_stale
     for t in miss: bad.append(f'{t} 没有门禁脚本调它（graphics/gate.sh 等登记一行；跑不了的在它文件头写「门禁手动：<原因>」）')
     out = ['  ✗ ' + b for b in bad] + ['  · 提示：' + b for b in stale]
+    out.append(f'  C / ObjC 单测源：扫 {len(csrcs)} 支，门禁走得到的构建编到 {len(csrc_wired)}、文件头声明 {len(csrc_decl - csrc_wired)}、没接上 {len(csrc_bad)}')
     out.append(f'期望 0 处没接线 / 白名单不对 → 真结果 {len(bad)} 处（扫 {len(tests)} 支单测：门禁调到 {len(wired)}、白名单 {len(ok)}、没接线 {len(miss)}）')
     return out, (1 if bad else 0)
 
@@ -559,6 +633,22 @@ def verdict(okl, okp):
 #   只有真失败（负对照没红在预期处 / 正控红）才打【红】，且打在段外。夹具二进制自己 CHECK 打的 FAIL / RED 行不逐个改，靠段标记剔除
 #   （android/tests/vk/run.sh neg_relabel 把段内这类行改写成同一前缀）。守望签名、门禁红摘要都不读段内行
 NEGCTL = re.compile(r'负对照|negative control|mutant', re.I)
+# 12-19：只认会执行的文字，注释 / Python 文档串里提到的不算（android/tests/vk/standalone/buf-pre.sh 只在注释里写了「负对照」、
+#   真负对照在外层 buf_pre_mutation_test.py 且已包标记，main 上「单测接线」误红）。注释 / 文档串不产生输出，按设计红出的行只可能来自代码；
+#   近 150 个命中里 63 个只在注释 / 文档串里提（多为说明「改前红」的手工核对或对照用例），不是测试运行时打的反证
+def negctl_code(path, txt):
+    if path.endswith('.py'):
+        import io, tokenize
+        try:
+            toks = list(tokenize.generate_tokens(io.StringIO(txt).readline))
+            docs = {n.body[0].lineno for n in ast.walk(ast.parse(txt))
+                    if isinstance(n, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.body
+                    and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant) and isinstance(n.body[0].value.value, str)}
+        except (SyntaxError, tokenize.TokenError, ValueError):
+            return txt   # 解析不了就按全文判（宁可多报，不漏）
+        return ' '.join(tk.string for tk in toks if tk.type != tokenize.COMMENT and not (tk.type == tokenize.STRING and tk.start[0] in docs))
+    # shell：整行注释去掉；行尾注释只在 # 前是空白、# 后没有引号时去掉（不伤字符串里的 #，宁可多留）
+    return '\n'.join(re.sub(r'(^|\s)#[^\'"]*$', '', l) for l in txt.splitlines() if not l.lstrip().startswith('#'))
 negctl_base = {l.split('\t', 1)[0] for l in open(os.path.join(root, 'tools/negctl_unmarked.tsv'), encoding='utf-8') if l.strip() and not l.startswith('#')} \
     if os.path.exists(os.path.join(root, 'tools/negctl_unmarked.tsv')) else set()
 negctl_bad, negctl_stale, negctl_unmarked = [], [], []
@@ -566,7 +656,7 @@ NEGCTL_FILE = re.compile(r'(^|/)(t_[^/]+|[^/]+_test)\.(sh|py)$')   # 所有单�
 for t in sorted(set(t for t in tests if t.endswith(('.sh', '.py'))) | {p for p in files if NEGCTL_FILE.search(p) and p not in PAYLOAD}):
     try: txt = open(os.path.join(root, t), encoding='utf-8', errors='replace').read()
     except OSError: continue
-    if NEGCTL.search(txt) and '【负对照开始】' not in txt:
+    if NEGCTL.search(negctl_code(t, txt)) and '【负对照开始】' not in txt:
         negctl_unmarked.append(t)
         if t not in negctl_base: negctl_bad.append(f'{t} 做了负对照但反证输出没包进「【负对照开始】」「【负对照结束】」（门禁红步摘要靠它剔除按设计红出的行）')
 negctl_stale = [f'tools/negctl_unmarked.tsv 里的 {t} 已加标记 / 已不在，可以删掉这一行' for t in sorted(negctl_base - set(negctl_unmarked))]

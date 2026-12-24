@@ -56,6 +56,7 @@ static class DshBatch
             string why = Metal.ProbeOnly(!argv.Contains("--no-mac"), !argv.Contains("--no-ios"));
             Console.WriteLine(why ?? "metal probe ok"); return why == null ? 0 : 1;
         }
+        if (argv.Length == 2 && argv[0] == "--sweep-stale-work") { Console.WriteLine($"swept {Metal.SweepStaleWork(argv[1])}"); return 0; }   // 单测：清被结束的出库留下的 dshb_* 工作目录（t_dshb_sweep.py）
         if (argv.Length >= 1 && argv[0] == "build") return Build.Entry(argv[1..]);
         if (argv.Length >= 1 && argv[0] == "--c1cb") return C1Cb.Cli(argv[1..]);
         if (argv.Length >= 4 && argv[0] == "--admit-sim") return AdmitSim.Cli(argv[1..]);   // 翻译内存准入的单测入口（Admit.cs）
@@ -69,6 +70,7 @@ static class DshBatch
         }
         if (argv.Length >= 3 && argv[0] == "--metal-compile") return Metal.CompileCli(argv[1..]);   // 单测：盘写满整次停、普通编不过只记这一支（graphics/tools/direct/tests/t_metal_nospace.py）
         if (argv.Length == 1 && argv[0] == "--compiler-why") { Console.Out.Write(Metal.CompilerWhy(Console.In.ReadToEnd()) ?? ""); return 0; }   // 单测：编译器 stderr → 出库清单记的那一句（Metal.CompilerWhy）
+        if (argv.Length == 5 && argv[0] == "--store-pin") return Store.PinCli(argv[1..]);   // 单测：缓存仓被整棵清后从本单留底读回（graphics/tools/direct/tests/t_store_pin.py）
         if (argv.Length == 4 && argv[0] == "--metal-lanes") return Metal.LanesCli(argv[1..]);   // 单测：单键超封顶按源码大小记 metal 内存（graphics/tools/direct/tests/t_metal_key_lanes.py）
         if (argv.Length >= 1 && argv[0] == "--unity") return Unity.Cli(argv[1..]);
         Console.Error.WriteLine("用法：dsh_batch build … | --xfp | --unity … | --libpack … | --c1cb …（见 Program.cs 文件头）"); return 2;
@@ -88,6 +90,9 @@ sealed unsafe class InprocSpvCross : ISpvCross
     }
     public string Msl(byte[] spv, out string err) => Run(spv, true, out err);
     public string Glsl450(byte[] spv, out string err) => Run(spv, false, out err);
+    // 12-02：库由 translator/spvc_inproc.py 从仓库源码编（_build 用 graphics/third_party/spirv_cross 原文，含 S2A-FADD 段；只有 Windows 命令行 exe 走 upstream_msl 去掉），
+    //   所以出包翻译也给 fadd_native。原先只认 NxgalSpvCross，出包（dsh_batch 走这里）一直是 CAS 循环，「重出包生效」并不成立
+    public bool FAddBits => true;
     // 单测入口（tests/spvc_deep_stack_test.sh）：在线程池线程上翻一支，同出库 Translate 的 Parallel.ForEach；翻成功返回 0。
     //   嵌套深的着色器不栈溢出靠的是 dsh_batch.csproj 的 System.Threading.DefaultStackSize = 64 MB（#57，对线程池线程同样生效；Windows NativeAOT 发版件另靠同文件的 IlcDefaultStackSize）
     public static int FileCli(string lib, string spvPath)

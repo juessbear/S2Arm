@@ -1,6 +1,7 @@
 // C3：native Vulkan 设备 owner（Android 直连首版）。
 // 只按设备实际 advertise/feature 准入；所需能力缺失时明确失败，不猜别家驱动或静默降级。
 #pragma once
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <vulkan/vulkan.h>
@@ -9,6 +10,13 @@
 //   有效版本 = 两者较低者；不够就只认对应扩展（Khronos：VkApplicationInfo 描述、初始化一章的 physical-device 扩展段）。
 #define S2A_VK_APP_API_VERSION VK_API_VERSION_1_1
 static inline uint32_t s2a_vk_effective_api(uint32_t device_api) { return device_api < S2A_VK_APP_API_VERSION ? device_api : S2A_VK_APP_API_VERSION; }
+
+// 与阶段独立描述符集一样只在 Turnip 上默认开。较新的高通原生驱动（SM8850，
+// 0x8034a01b / 0x8034a035）也启用了 GPL，但没有验证过动态渲染和 EDS。
+// 显式 0/1 覆盖默认值，扩展、特性位和入口仍由建设备路径核验。
+static inline int s2a_vk_gpl_dynamic_wanted(int driver_id, int fast_link, int prop) {
+    return prop == INT_MIN ? driver_id == VK_DRIVER_ID_MESA_TURNIP && fast_link : prop == 1;
+}
 
 // 设备 / 实例函数按「申请的版本」取名（#2952，ahearnlam 的 core / KHR / EXT 分档）：
 //   有效版本已含这条命令并入核心的版本（core_since）→ 取 core 名；否则只取已启用扩展的名字；扩展没启用 → NULL（没这个能力）。
@@ -72,9 +80,36 @@ struct s2a_vk_device {
     // VK_EXT_host_query_reset：主机侧重置查询池，省去命令缓冲内 vkCmdResetQueryPool 与 report_ts 的 init_cb 全管线屏障。
     // 入口仅由 vkGetDeviceProcAddr("vkResetQueryPoolEXT") 取，不引入静态 Vulkan 1.2 符号。
     int host_query_reset_enabled;
+    // 图像越界访问：0 未开，1 robustImageAccess（越界写丢弃），2 robustImageAccess2（另有越界读回 0，与 Switch GPU 一致）。
+    int robust_image_access;
     PFN_vkResetQueryPoolEXT reset_query_pool;
     int pipeline_creation_feedback_enabled; // 逻辑设备已启用 EXT，或有效 Vulkan 版本已达 1.3
     int graphics_pipeline_library_enabled;
+    // VK_KHR_dynamic_rendering：仅 Turnip 且 GPL 快速链接可用时默认开启（debug.s2a.nvk_gpl_dynrender=0 可关）；
+    // 未满足探针或 Mali/!use_gpl 零扩展变更。
+    int dynamic_rendering_enabled;
+    PFN_vkCmdBeginRenderingKHR cmd_begin_rendering;
+    PFN_vkCmdEndRenderingKHR cmd_end_rendering;
+    // GPL EDS (EDS1/2/3 + rasterizationSamples + DS 6 态)：仅 Turnip 且 GPL 快速链接可用时默认开启（debug.s2a.nvk_gpl_eds=0 可关）。
+    int gpl_eds_enabled;
+    int depth_clamp_enabled;   // 核心特性 depthClamp 已启用（不是必需项：没有时要夹深度的绘制按不夹照画，后端 rs.depthClampEnable 只在这里为真时开）
+    int gpl_eds_clip_neg1; // 1 = 同时启用了 extendedDynamicState3DepthClipNegativeOneToOne（需 depth_clip_control_enabled）
+    PFN_vkCmdSetCullModeEXT cmd_set_cull_mode;
+    PFN_vkCmdSetFrontFaceEXT cmd_set_front_face;
+    PFN_vkCmdSetDepthBiasEnableEXT cmd_set_depth_bias_enable;
+    PFN_vkCmdSetPrimitiveRestartEnableEXT cmd_set_primitive_restart_enable;
+    PFN_vkCmdSetPatchControlPointsEXT cmd_set_patch_control_points;
+    PFN_vkCmdSetPolygonModeEXT cmd_set_polygon_mode;
+    PFN_vkCmdSetRasterizationSamplesEXT cmd_set_rasterization_samples;
+    PFN_vkCmdSetDepthClampEnableEXT cmd_set_depth_clamp_enable;
+    PFN_vkCmdSetDepthClipNegativeOneToOneEXT cmd_set_depth_clip_neg1;
+    // GPL EDS (EDS1 深度/模板 6 条动态态)：与上面 EDS1 共用同一 extendedDynamicState 特性，彻底将 DS 剥离出 GPL_FS 键
+    PFN_vkCmdSetDepthTestEnableEXT cmd_set_depth_test_enable;
+    PFN_vkCmdSetDepthWriteEnableEXT cmd_set_depth_write_enable;
+    PFN_vkCmdSetDepthCompareOpEXT cmd_set_depth_compare_op;
+    PFN_vkCmdSetDepthBoundsTestEnableEXT cmd_set_depth_bounds_test_enable;
+    PFN_vkCmdSetStencilTestEnableEXT cmd_set_stencil_test_enable;
+    PFN_vkCmdSetStencilOpEXT cmd_set_stencil_op;
     int pipeline_creation_cache_control_enabled; // VK_EXT_pipeline_creation_cache_control + pipelineCreationCacheControl 已启用（非阻塞缓存命中探测）
     int imageless_framebuffer_enabled;   // 逻辑设备实际开启 KHR 扩展及 imagelessFramebuffer 特性。
     int image_format_list_enabled;   // 启用了 VK_KHR_image_format_list（应用 apiVersion 1.1，1.2 核心的格式列表结构要靠这条扩展；保 Adreno UBWC 用）
@@ -96,6 +131,7 @@ struct s2a_vk_device {
     //   不安全时后端在带几何阶段的绘制前结束遮挡查询、该查询按可见处理（backend_vulkan.c OCC_FORCED_VISIBLE），不再整个关掉几何着色器
     VkBool32 gs_occlusion_ok;
     uint32_t device_extension_count;
+    int pipe_exec_props_enabled;   // VK_KHR_pipeline_executable_properties 已启用（pipelineExecutableInfo）：建管线可带 CAPTURE_STATISTICS 读驱动自报的寄存器 / 私有内存（诊断）
     int memory_budget_enabled;   // VK_EXT_memory_budget 已启用（只读 heap usage/budget 监控；不参与淘汰）
     // descriptor indexing 仅建可选设备能力；编译器的 non-uniform profile 仍独立关闭。
     // ext_state: -1 枚举失败（未知），0 未列出，1 列出。后续位为物理设备支持，不等于启用。
@@ -104,6 +140,9 @@ struct s2a_vk_device {
     int device_fault_ext_state;  // 仅诊断：1 已列出，0 未列出，-1 枚举失败
     int descriptor_indexing_runtime, descriptor_indexing_partial, descriptor_indexing_sampled_nonuniform;
     int descriptor_indexing_storage_nonuniform, descriptor_indexing_variable_count, descriptor_indexing_sampled_update_after_bind;
+    // 纹素缓冲数组按变量 / 非一致索引（整池纹素缓冲 NVN_GPU_POOL_IMAGE_TBUF 要）：tbuf_nonuniform = 设备两位都支持；
+    //   tbuf_array_indexing_enabled = 描述符索引整组启用且这两位一起开了（池表与 SPIR-V 合规核对只认它）
+    int descriptor_indexing_tbuf_nonuniform, tbuf_array_indexing_enabled;
     // #1199：逐格式 BC 能力位（bit i 对应 NVN 格式 0x41+i）。
     // native=optimal-tiling 有 SAMPLED_IMAGE；decode=要走 compute 解码（native 补集，force 时全 1）。
     uint32_t bc_native_mask;
@@ -133,6 +172,13 @@ struct s2a_vk_device {
     int has_ahb_import;
     int has_queue_family_foreign;   // 导入外部内存时当前队列族要能用，按规范与 AHB 成对启用
     int ahb_import_enabled;
+    // B′ GL 直通（GL 款把每帧画到平台原生缓冲，上屏器导入成贴图合成上屏）：安卓 = AHB 导入（同上 ahb_import_enabled），
+    //   鸿蒙 = VK_OHOS_external_memory 导入 OH_NativeBuffer；两边都要 VK_EXT_queue_family_foreign。native_image_import_enabled = 本平台那条齐了。
+    int has_ohos_native_import;
+    int native_image_import_enabled;
+    // VK_KHR_external_semaphore_fd：GL 侧交来的同步 fd（EGL_ANDROID_native_fence_sync）导入成上屏合成要等的信号量，
+    //   合成完再导出一个给 GL 侧等（不交同步不许交图：没有这条扩展时 GL 侧交图前 glFinish 兜底）。
+    int external_semaphore_fd_enabled;
     // B2：VK_GOOGLE_display_timing——present 带 presentID、回读每帧实际上屏时刻。
     int has_display_timing;
 };

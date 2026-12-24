@@ -11,7 +11,10 @@
 #   ④ 再跑同参数：缓存命中 2、现编 0，文件逐字节相同
 #   ⑤ metal-tt 失败（S2A_METAL_TT 换成退 1 的假工具、空缓存）：退出 3、0 个文件、读数「失败 2 支」
 #   ⑦ 工具级失败（假 metal-tt 吐「Architectures not supported for deployment target」、单线程）：只调 1 次就停、退出 3、读数一句「这一步停了」；
-#      对照 ⑤ 普通失败（假工具只说 broken）两支都试（调 2 次）
+#      对照 ⑤ 普通失败（假工具只说 broken）两支都试（调 2 次）；假工具改吐「invalid architecture 'applegpu_g19p'」（工具不认目标里的架构）同样只调 1 次就停
+#   ⑧ 超时记账（12-18：一款大型 3D 游戏十几对大片元每次编满 600 秒被杀，下次出包又白等）：上限改 1 秒，假 metal-tt 编 A 时睡 5 秒、编 B 写 1000 字节，-j 1、带缓存：
+#      头一次：退出 3、出 B 不出 A、A 调 1 次、缓存里恰 1 个超时标记 .t、内容是当时的上限 1；
+#      同上限再跑：A 不再调（仍 1 次）、退出 3、读数「上次超时跳过 1 支」、打一行黄；上限放宽到 2 再跑：A 重新调（2 次）、标记改记 2
 #   ⑥ 阶段 pack/stage_direct_cpso.sh（假产物根、S2A_PACK_PLAT=macos、S2A_PSO_ARCHS=本机架构）：现行根出 pipelines/ 两个文件、记键；再跑跳过；目标架构变了重跑
 set -u; H=$(cd "$(dirname "$0")/../../../.." && pwd); T=$(mktemp -d "${TMPDIR:-/tmp}/t_cs_pipelines.XXXXXX"); trap 'rm -rf "$T"' EXIT
 n=0; fail=0
@@ -78,9 +81,29 @@ ck "⑤ metal-tt 失败：退出 3、0 个文件、读数失败 2 支（退出 $
 printf '#!/bin/sh\necho x >> "%s"\necho "metal-tt: Architectures not supported for deployment target '"'"'iOS 27.0'"'"': '"'"'applegpu_g18p'"'"'" >&2; exit 1\n' "$T/n7" > "$T/tooltt"; chmod +x "$T/tooltt"
 o=$(S2A_METAL_TT=$T/tooltt CS "$T/o7" --os "$MAJ" --arch "$ARCH" --cache "$T/cache7" -j 1 2>&1); r=$?
 ck "⑦ 工具级失败：调 1 次就停（$(wc -l < "$T/n7" | tr -d ' ') 次）、退出 ${r}（期望 3）、读数「这一步停了」" '[ "$(wc -l < "$T/n7" | tr -d " ")" = 1 ] && [ $r = 3 ] && [[ "$o" == *这一步停了* ]]'
+printf '#!/bin/sh\necho x >> "%s"\necho "metal-tt.exe: invalid architecture '"'"'applegpu_g19p'"'"'" >&2; exit 1\n' "$T/n7a" > "$T/archtt"; chmod +x "$T/archtt"
+o=$(S2A_METAL_TT=$T/archtt CS "$T/o7a" --os "$MAJ" --arch "$ARCH" --cache "$T/cache7a" -j 1 2>&1); r=$?
+ck "⑦ 工具不认架构：调 1 次就停（$(wc -l < "$T/n7a" | tr -d ' ') 次）、退出 ${r}（期望 3）、读数「这一步停了」" '[ "$(wc -l < "$T/n7a" | tr -d " ")" = 1 ] && [ $r = 3 ] && [[ "$o" == *这一步停了* ]]'
 printf '#!/bin/sh\necho x >> "%s"\necho "fake metal-tt: broken" >&2; exit 1\n' "$T/n5" > "$T/badtt2"; chmod +x "$T/badtt2"
 S2A_METAL_TT=$T/badtt2 CS "$T/o7b" --os "$MAJ" --arch "$ARCH" --cache "$T/cache7b" -j 1 > /dev/null 2>&1
 ck "⑦ 对照：普通失败两支都试（$(wc -l < "$T/n5" | tr -d ' ') 次，期望 2）" '[ "$(wc -l < "$T/n5" | tr -d " ")" = 2 ]'
+# ⑧ 超时记账
+printf '#!/bin/bash\nwhile [ $# -gt 1 ]; do case $1 in -o) o=$2;; *.mtlp-json) js=$1;; esac; shift; done\nif grep -q "s%s_main0" "$js"; then echo x >> "%s"; sleep 5; exit 0; fi\nhead -c 1000 /dev/zero > "$o"\n' $A "$T/n8" > "$T/slowtt"; chmod +x "$T/slowtt"
+# 先空跑一次：macOS 对新写出的可执行文件第一次 exec 要过系统策略评估，偶尔卡 2.5 秒（Mac 实机 300 次里 2 次 >1 秒，第二次 exec 最长 17 ms），
+#   不预先跑一次，1 秒上限会把正常那支也判超时、慢那支还没写下第一行就被杀
+"$T/slowtt" < /dev/null > /dev/null 2>&1   # 不带参数：不读配方、不记调用次数
+CT() { S2A_METAL_TT=$T/slowtt python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import cs_pipelines as cs; cs.TT_TIMEOUT = int(sys.argv[2]); sys.argv = sys.argv[2:]; sys.exit(cs.main())' \
+       "$H/graphics/tools/direct" "$1" "$F" "$2" --plat macos --os "$MAJ" --arch "$ARCH" --cache "$T/cache8" -j 1 2>&1; }
+marks() { find "$T/cache8" -name '*.t' | sort; }
+o=$(CT 1 "$T/o8a"); r=$?
+ck "⑧ 头一次超时：退出 ${r}（期望 3）、出 B 不出 A、A 调 $(wc -l < "$T/n8" | tr -d ' ') 次（期望 1）、超时标记 $(marks | wc -l | tr -d ' ') 个（期望 1）内容 $(cat $(marks) 2> /dev/null)（期望 1）" \
+   '[ $r = 3 ] && [ -s "$T/o8a/$FB" ] && [ ! -e "$T/o8a/$FA" ] && [ "$(wc -l < "$T/n8" | tr -d " ")" = 1 ] && [ "$(marks | wc -l | tr -d " ")" = 1 ] && [ "$(cat $(marks))" = 1 ]'
+o=$(CT 1 "$T/o8b"); r=$?
+ck "⑧ 同上限再跑：A 不再调（共 $(wc -l < "$T/n8" | tr -d ' ') 次，期望 1）、退出 ${r}（期望 3）、读数「上次超时跳过 1 支」、有黄（$(grep -a 上次 <<< "$o" | head -2 | cut -c1-120 | tr '\n' ' ')）" \
+   '[ "$(wc -l < "$T/n8" | tr -d " ")" = 1 ] && [ $r = 3 ] && [ ! -e "$T/o8b/$FA" ] && [[ "$(tail -1 <<< "$o")" == *"上次超时跳过 1 支"* ]] && grep -aq "^【黄】.*上次编满 1 秒" <<< "$o"'
+o=$(CT 2 "$T/o8c"); r=$?
+ck "⑧ 上限放宽到 2：A 重新调（共 $(wc -l < "$T/n8" | tr -d ' ') 次，期望 2）、标记改记 $(cat $(marks) 2> /dev/null)（期望 2）" \
+   '[ "$(wc -l < "$T/n8" | tr -d " ")" = 2 ] && [ "$(cat $(marks))" = 2 ] && [[ "$(tail -1 <<< "$o")" != *"上次超时跳过"* ]]'
 # ⑥ 阶段：假产物根（只有直连库目录与直连库阶段键），私有根
 RT=$T/roots; mkdir -p "$RT/fx@v1/shaders"; cp -R "$F" "$RT/fx@v1/shaders/"; echo k1 > "$RT/fx@v1/.stage_direct"; printf 'title_id\t0100aaaa00000000\n' > "$RT/fx@v1/unpack.tsv"; printf '%s\n' fx@v1 > "$RT/fx@现行"
 ST() { S2A_ROOTS=$RT S2A_ROOTS_SHARED=$T/shared S2A_RUN_ROOT=$T/run S2A_PACK_PLAT=macos S2A_MAC_OS=$MAJ S2A_PSO_ARCHS="$1" J=2 bash "$H/pack/stage_direct_cpso.sh" fx 2>&1; }

@@ -53,6 +53,7 @@ _NXFMT_SRC = 'graphics/tools/nxfmt.py'  # 字面路径给 pack/stage_inputs.py �
 if os.path.basename(nxfmt.__file__) != os.path.basename(_NXFMT_SRC):
     raise ImportError(_NXFMT_SRC)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../tools')); from progress import Ticker   # the pack progress protocol (tools/progress.py)
+import onepass   # 大文件只从盘上读一遍（与 graphics/tools/shbake/nxsh_extract.py 共用的一份）
 GAME = _game.load()   # the current game profile (DM_GAME, required): source group rules and the table header note
 GROUPS, NOTE = GAME.pairs('shader_groups'), GAME.get('shader_note')
 # The sources are what the game files hold, with no profile switch: GLSLC outputs in main (glslc_shaders), the outputs the game compiles at run time when a capture is there (DM_GLSLC_CAPTURE,
@@ -194,17 +195,83 @@ def ndsr_shaders(d, label, base=0):
     as an item word in the pack's first 64 KB. One control section may head several items with different code areas (agl_ndsr_vr_light.pck): each is a shader"""
     if d[base:base + 4] != b'NDSR' or len(d) - base < 0x20: return []
     out, top = [], min(len(d), base + 0x10000)
-    for m in re.compile(re.escape(ns2.CTL_MAGIC + ns2.CTL_VERSION)).finditer(d, base + 8):
-        c = m.start(); word = struct.pack('<I', c - base); o = d.find(word, base + 8, min(c, top))
-        while o >= 0:
-            if (o - base) % 4 == 0 and o + 16 <= len(d):
-                cl, k, kl = struct.unpack_from('<3I', d, o + 4)
-                ctl = d[c:c + max(cl >> 4, ns2.KEY_CTL)]
-                if cl >> 4 >= ns2.KEY_CTL and c + (cl >> 4) <= len(d) and kl & 0xf == (cl & 0xf) + 1 and kl >> 4 == ns2.code_len(ctl) and base + k + (kl >> 4) <= len(d):
-                    code = d[base + k:base + k + (kl >> 4)]; st = ns2.stage(ctl)
-                    if st is not None and not check(label, st, ctl, code): out.append((f'{label}#NDSR@{c - base:#x}', st, ctl, code))
-            o = d.find(word, o + 1, min(c, top))
+    # 条目表在包内头 64 KB：每条 16 字节 {u32 控制段偏移（相对包起点）, u32 控制段长 << 4 | 类型, u32 代码区偏移, u32 代码长 << 4 | 类型 + 1}。
+    # 原先按控制段魔数在整段数据里找、再回头查条目表：16 GB 的数据档里 'NDSR' 可能只是碰巧（一款 Switch 2 游戏的 Asset/assets_a000.dat 有 7 处，
+    # 第一处在 +6 GB），从假包一路扫到档尾，struct.pack('<I', c - base) 在 >4 GiB 的匹配上溢出，整份文件被跳过（里面的着色器全部运行时首遇现编）。
+    # 改成先看条目表、按条目里的偏移去认控制段：只在头 64 KB 内找，条目里的偏移是 u32，永远到不了 4 GiB 以外。
+    for o in range(base + 8, top - 15, 4):
+        w = struct.unpack_from('<I', d, o)[0]
+        c = base + w
+        if w < 0x20 or c + ns2.KEY_CTL > len(d) or d[c:c + 8] != ns2.CTL_MAGIC + ns2.CTL_VERSION: continue
+        cl, k, kl = struct.unpack_from('<3I', d, o + 4)
+        ctl = d[c:c + max(cl >> 4, ns2.KEY_CTL)]
+        if cl >> 4 >= ns2.KEY_CTL and c + (cl >> 4) <= len(d) and kl & 0xf == (cl & 0xf) + 1 and kl >> 4 == ns2.code_len(ctl) and base + k + (kl >> 4) <= len(d):
+            code = d[base + k:base + k + (kl >> 4)]; st = ns2.stage(ctl)
+            if st is not None and not check(label, st, ctl, code): out.append((f'{label}#NDSR@{c - base:#x}', st, ctl, code))
     return out
+
+PDAT, PDAT_PMAP = b'PDAT', b'PMAP'
+PDAT_ZSTD, PDAT_CTL, PDAT_SPAN = b'\x28\xb5\x2f\xfd', ns2.CTL_MAGIC + ns2.CTL_VERSION, 1 << 20   # a PMAP frame never takes up 1 MB (the largest of one Switch 2 game's 27,299: 186 KB inflated); pdat_shaders stops if one does
+ZSTD_FIRST_BLOCK = 0x21000   # a frame's header and whole first block (128 KB at most): zstd gives no output before it has the block
+
+
+def pdat_jobs(files, parts=64):
+    """The .dat archives of the phx engine (magic PDAT) in byte ranges of about equal length (one Switch 2 game: 16.6 GB of records), each a flatbuffer whose tag is at +4, most of them one zstd frame
+    each. → ([(path, rel, (PDAT, start, end)), …], the PDAT paths)"""
+    ds = []
+    for p, r in files:
+        if not r.endswith('.dat'): continue   # only .dat files are opened for the magic: a game holds tens of thousands of files, the others are read once by scan_file anyway
+        with romfs_list.open_file(p) as f: h = f.read(4)
+        if h == PDAT: ds.append((p, r, romfs_list.file_size(p)))
+    step = max(sum(n for *_, n in ds) // parts, 1 << 24)
+    return [(p, r, (PDAT, a, min(a + step, n))) for p, r, n in ds for a in range(0, n, step)], {p for p, _, _ in ds}
+
+
+def _zstd_frame(buf):
+    """Decode one zstd frame at the start of buf → (data, consumed bytes), or None when it is not a frame"""
+    import zstandard
+    try:
+        o = zstandard.ZstdDecompressor().decompressobj()
+        out = o.decompress(buf)
+    except zstandard.ZstdError:
+        return None
+    if not o.eof: return None
+    return out, len(buf) - len(o.unused_data)
+
+
+def pdat_shaders(path, rel, start, end, out):
+    """A byte range of a PDAT archive (pdat_jobs). The catalog that lists the records (assets.cat, a PARC file of ID hashes) is not read: a record is found by what it is. A PMAP record is one
+    shader program: its control sections (NVN2, 0xe0 to 0x128 bytes, their own length at +0x30) lie 8-aligned in the flatbuffer, each directly followed by its code area (control +0x44 bytes), as
+    vertex + pixel (19,143 records), vertex + pixel + geometry (85) or one compute shader (8,071). A record too small to shrink is stored as it is, so control sections are looked for outside the frames too (one, compute)"""
+    with romfs_list.open_file(path) as f:
+        f.seek(start); d = f.read(end - start + PDAT_SPAN)
+    def program(x, at, label):
+        for m in re.finditer(re.escape(PDAT_CTL), x):
+            c = m.start()
+            if c & 7 or c + ns2.KEY_CTL > len(x): continue
+            nctl, ncode = struct.unpack_from('<I', x, c + 0x30)[0], struct.unpack_from('<I', x, c + 0x44)[0]
+            if nctl < ns2.KEY_CTL or c + nctl + ncode > len(x): red(f'{label}: the control section at {c:#x} runs past its record')
+            ctl, code = x[c:c + nctl], x[c + nctl:c + nctl + ncode]
+            st = ns2.stage(ctl)
+            if st is None or (why := check(label, st, ctl, code)): red(f'{label}: the shader at {c:#x} is not one: {why if st else "no stage"}')
+            out.append((f'{label}@{at:#x}#var0', st, ctl, code))
+    frames = []   # the frames' extents here, so a control section inside a stored literal of one is not read as a stored record
+    p = d.find(PDAT_ZSTD, 0, end - start)
+    while p >= 0:
+        r = _zstd_frame(d[p:p + ZSTD_FIRST_BLOCK])
+        if r is not None and r[0][4:8] == PDAT_PMAP:
+            r2 = _zstd_frame(d[p:p + PDAT_SPAN])
+            if r2 is None: red(f'/{rel}: the PMAP frame at {start + p:#x} is longer than {PDAT_SPAN:#x} bytes')
+            x, used = r2
+            frames.append((p, p + used))
+            program(x, start + p, f'/{rel}#PMAP')
+        p = d.find(PDAT_ZSTD, p + 4, end - start)
+    for m in re.finditer(re.escape(PDAT_CTL), d[:end - start]):
+        c = m.start()
+        if not any(a <= c < b for a, b in frames):
+            n = struct.unpack_from('<I', d, c + 0x30)[0] + struct.unpack_from('<I', d, c + 0x44)[0]
+            program(d[c:c + n], start + c, f'/{rel}#PMAP')
+
 
 def sead_prim_shaders(d, label):
     """sead's primitive drawer for NVN2 (Lib/sead/primitive_renderer/primitive_drawer_nvn2_shader.bin, Donkey Kong Bananza / Splatoon Raiders): four u32 offsets (vertex control section,
@@ -266,8 +333,7 @@ def glslc_shaders(d, label, need=True):
     start at code +0 (the first word is a scheduling word), and the stage then comes from the control's thread group (+0x748), which only compute sections fill. Its few version-0x1d.0 outputs keep
     something else at control +0x20 (odd values such as 0x136b), so a length that is not a multiple of 4 is not a control length"""
     out = []
-    for m in re.finditer(b'\x91\x68\x86\x19', d):
-        h = m.start()
+    for h in at(d, b'\x91\x68\x86\x19'):
         if h + 0x48 > len(d): continue   # the magic sits at the file's end: the length field itself is not in the file (check before reading, audit P2-45)
         size = struct.unpack_from('<I', d, h + 0x44)[0]
         c = d.find(CTL_MAGIC, h, h + size) if 0x760 < size <= len(d) - h else -1
@@ -284,7 +350,7 @@ def glslc_shaders(d, label, need=True):
             ctl, code = sec; st = glslc_stage(ctl, code)
             if not st or check(label, st, ctl, code): continue
         out.append((f'{label}#GLSLC@{h:#x}', st, ctl, code))
-    out += ns2.glslc_shaders(d, label)   # the Switch 2's GLSLC (version 0x00220015): another header, read by ns2_shaders.py
+    out += ns2.glslc_shaders(d, label, at=at(d, ns2.GLSLC_MAGIC))   # the Switch 2's GLSLC (version 0x00220015): another header, read by ns2_shaders.py
     if not out and need: red(f'{label}: no GLSLC output')
     return out
 
@@ -517,45 +583,26 @@ def mtarc_shaders(d, label, out):
 SCNE, ZSTD_MAGIC = b'SCNE', bytes.fromhex('28b52ffd')
 BIG = 128 << 20   # plain files above this are scanned through mmap (scan_file); the same threshold as graphics/tools/shbake/nxsh_extract.py BIG
 
-class Mapped(mmap.mmap):
-    """A read-only map of a big file that the readers take like bytes. A bare mmap differs from bytes silently in two places: `b'BNSH' in m` is False even when
-    m holds it (mmap's `in` only matches one byte), and iterating yields 1-byte bytes instead of ints. Slicing, len, indexing, find, re and struct already agree;
-    any other bytes method is missing and fails loudly"""
-    def __contains__(self, x): return self.find(x) >= 0 if isinstance(x, (bytes, bytearray)) else super().__contains__(x)
-    def __iter__(self): return iter(memoryview(self))
+CHUNK = onepass.CHUNK   # one_pass 一块的大小（tools/onepass.py，与 S2Arm 抽取共用）
 
-class MappedSpan(romfs_list._ImageSpan):
-    """镜像里起点不对齐的大文件（romfs_list.map_file 的 _ImageSpan：文件映射、下标平移）：补上 Mapped 的「多字节包含」按内容判与逐字节遍历给整数"""
-    def __contains__(self, x): return self.find(x if isinstance(x, (bytes, bytearray)) else bytes([x])) >= 0
-    def __iter__(self): return iter(memoryview(self))
+def _needles():
+    """scan_plain / scan_blob 对整份大文件问「有没有」的全部标记（判这份文件要不要细读）。要加新标记就加在这里，否则那个标记照旧单独扫一遍"""
+    return (UE3_DNBC, b'BNSH\0\0\0\0', b'BAHS', ns2.CTL_MAGIC + ns2.CTL_VERSION, b'Yaz0', b'\x91\x68\x86\x19', MGFX)
+
+def _where_needles():
+    """scan_blob / glslc_shaders / mgfx_shaders / ns2.bare_programs 要逐个位置读的标记：大文件在 one_pass 那一遍里顺手记下全部命中位置（at() 取），
+    不再各自对整份映射 re.finditer 一遍（#3323 Pura X：一款 13.6 GB 单文件 CPK「有没有标记」扫完后，scan_blob 对整份映射再找一遍 BNSH，
+    手机内存装不下整份、换页换出又读回，第 3 步 20 分钟没有输出；MateBook 上这个工作进程映射常驻涨到 13 GB）"""
+    return (b'BNSH\0\0\0\0', b'NDSR', ns2.CTL_MAGIC + ns2.CTL_VERSION, MGFX, ns2.GLSLC_MAGIC)
+
+one_pass, at = onepass.one_pass, onepass.at   # 大文件只读一遍、命中位置按 at() 取（tools/onepass.py）
+# 大文件映射：「多字节包含」按 _needles() 一遍记下、_where_needles() 的命中位置同一遍记下（tools/onepass.py OnePass；进度阶段「直连库·大文件扫描」）
+Mapped, MappedSpan = onepass.classes(_needles, _where_needles, '直连库·大文件扫描')
+_OnePass = onepass.OnePass
 
 def map_big(path):
-    """大文件按 Mapped 映射（同 Mapped(open(path).fileno(), 0, ACCESS_READ)）。RomFS 只有镜像 romfs.std（不落散文件，Windows 单一 IMG 出包正是这样）时
-    映射镜像里那一段：起点按映射粒度对齐就是镜像上的 Mapped，不对齐就是 MappedSpan（同 romfs_list.map_file，#1439）；都是文件映射、零拷贝，页走系统文件缓存。
-    原先这里拷进同长的匿名映射：大乱斗特别版 RomFS 那个约 16 GB 的单文件一拷就是 16 GB，15 GB 内存的 Windows 机在「直连抽取 0/114」卡死、整机换页（#1560）。
-    Python 3.12 以下没有 __buffer__（PEP 688），不对齐时正则 / struct 拿不到平移后的内容，才退回拷贝"""
-    try:
-        with open(path, 'rb') as f: return Mapped(f.fileno(), 0, access=mmap.ACCESS_READ)
-    except FileNotFoundError:
-        pass
-    hit = romfs_list._in_image(path)
-    if hit is not None and hit[1] in hit[0]:
-        im, rel = hit; start, size = im.span(rel); delta = start % mmap.ALLOCATIONGRANULARITY
-        if size and (delta == 0 or sys.version_info >= (3, 12)):
-            with open(im.path, 'rb') as g:
-                if delta == 0: return Mapped(g.fileno(), size, offset=start, access=mmap.ACCESS_READ)
-                return MappedSpan(mmap.mmap(g.fileno(), size + delta, offset=start - delta, access=mmap.ACCESS_READ), delta, size)
-    n = romfs_list.file_size(path); m = Mapped(-1, n)
-    with romfs_list.open_file(path) as f:
-        view, at = memoryview(m), 0
-        try:
-            while at < n:
-                got = f.readinto(view[at:at + (8 << 20)])
-                if not got: raise OSError(f'{path}：从 RomFS 镜像读短了（{at} / {n} 字节）')
-                at += got
-        finally:
-            view.release()
-    return m
+    """大文件按 Mapped 映射（RomFS 只有镜像时映射镜像里那一段，见 tools/onepass.py map_big）"""
+    return onepass.map_big(path, Mapped, MappedSpan)
 
 
 def bea_members(d, label):
@@ -913,7 +960,7 @@ def mgfx_effect(d, p, label):
 
 def mgfx_shaders(d, label):
     out = []
-    for m in re.finditer(MGFX, d): out += mgfx_effect(d, m.start(), label) or []
+    for i in at(d, MGFX): out += mgfx_effect(d, i, label) or []
     if label.endswith('.xnb') and b'EffectReader' in d[:0x200] and not out: red(f'{label}: an XNB effect without an MGFX version 8 effect of NVN shaders')
     return out
 
@@ -1308,13 +1355,13 @@ def scan_blob(d, label, out):
     if d[:4] == b'NDSR': out.extend(ndsr_shaders(d, label)); return
     if shaders := sead_prim_shaders(d, label): out.extend(shaders); return
     n0 = len(out)
-    for m in re.finditer(b'BNSH\0\0\0\0', d):
-        size = struct.unpack_from('<I', d, m.start() + 0x1c)[0]
-        if m.start() + size <= len(d) and d[m.start() + 0x60:m.start() + 0x64] == b'grsc': out.extend(bnsh_shaders(d, m.start(), label))
+    for i in at(d, b'BNSH\0\0\0\0'):
+        size = struct.unpack_from('<I', d, i + 0x1c)[0]
+        if i + size <= len(d) and d[i + 0x60:i + 0x64] == b'grsc': out.extend(bnsh_shaders(d, i, label))
     if MGFX in d: out.extend(mgfx_shaders(d, label))
     if ns2.CTL_MAGIC + ns2.CTL_VERSION in d:   # NVN2 shaders outside the containers above (Ocarina's Movie/Ndve/*.dat): an NDSR pack inside the file, then bare control block + code area
-        for m in re.finditer(b'NDSR', d): out.extend(ndsr_shaders(d, f'{label}@{m.start():#x}', m.start()))
-        out.extend(ns2.bare_programs(d, label, {ns2.key_ctl(c) for _, _, c, _ in out[n0:] if ns2.is_nvn2(c)}))
+        for i in at(d, b'NDSR'): out.extend(ndsr_shaders(d, f'{label}@{i:#x}', i))
+        out.extend(ns2.bare_programs(d, label, {ns2.key_ctl(c) for _, _, c, _ in out[n0:] if ns2.is_nvn2(c)}, at=at(d, ns2.CTL_MAGIC + ns2.CTL_VERSION)))
 
 def group(label):
     """source group (second half of the package file name)"""
@@ -1566,6 +1613,9 @@ def scan_file(args):
         return rel, uniq_keys(found), var_pairs(found), trees
     if head[:4] == b'MDB1':   # Media.Vision 的 MVGL 归档（时空异客 / Cyber Sleuth）：条目由 S2Arm 抽取（nxsh_extract 的 mdb1_visit）逐个解出、
         return rel, {}, set(), {}   # 相邻对在那边配；这里不按裸字节扫——ounce64（Switch 2 版着色器变体）裸扫会配出控制段与代码区对不上的假键（直连库全数「NVN2 控制段长度不合」）
+    if len(args) > 2 and head[:4] == PDAT:   # a byte range of a phx archive (pdat_jobs)
+        pdat_shaders(path, rel, args[2][1], args[2][2], found)
+        return rel, uniq_keys(found), var_pairs(found), trees
     if len(args) > 2 and head[:8] == ONEPACK:   # a range of Trinity packs (trpfs_jobs)
         trinity_shaders(path, rel, args[2], found)
         return rel, uniq_keys(found), var_pairs(found), trees
@@ -1622,10 +1672,12 @@ def scan_plain(path, rel, d, found, trees):
             return rel, {}, set(), 'defer'
     elif b'BNSH\0\0\0\0' not in d and b'BAHS' not in d and d[:4] != b'MSHD' and d[:4] != b'NDSR' and ns2.CTL_MAGIC + ns2.CTL_VERSION not in d and not (d[:4] == b'SARC' and b'Yaz0' in d) and b'\x91\x68\x86\x19' not in d and MGFX not in d: return rel, {}, set(), {}   # a SARC may hold Yaz0 members
     else:
-        scan_blob(d, '/' + rel, found)
-        # whole GLSLC outputs in a file no other reader takes (FINAL FANTASY TACTICS - The Ivalice Chronicles: its engine's technique files, resources_nx/…/shader/*.tec, 261 outputs beside
-        # main's 49). Metroid Dread's MSHD files hold GLSLC outputs too, which mshd_shaders already reads; no other profile's loose files hold any
-        if not found and d[:4] != b'MSHD' and b'\x91\x68\x86\x19' in d: found += glslc_shaders(d, '/' + rel, need=False)
+        label = '/' + rel
+        scan_blob(d, label, found)
+        # Bare hits do not account for a file's GLSLC outputs. Prefer explicit section pointers on a key tie.
+        # MSHD already reads its own embedded outputs.
+        if (not found or any('#NVN2@' in row[0] for row in found)) and d[:4] != b'MSHD' and ns2.GLSLC_MAGIC in d:
+            found[:0] = glslc_shaders(d, label, need=False)
     return rel, uniq_keys(found), var_pairs(found), trees
 
 def uniq_keys(found):
@@ -1725,11 +1777,12 @@ def main():
     tr_jobs, trp = trpfs_jobs(files)   # Pokémon Legends: Z-A's Trinity packs (data.trpfs and its index data.trpfd), decoded by the game's own Oodle in the Mac host
     ue_jobs, uep = ue_legacy_jobs(files, main_v)   # DRAGON QUEST XI S's legacy Unreal paks, decoded by the game's own LZ5 in the Mac host
     bd_jobs, bdts = bdt_jobs(files)   # Dark Souls Remastered's dvdbnd archives: the entries of each .bdt by its .bhd5 index, in ranges
-    big += pak_jobs + tr_jobs + ue_jobs + bd_jobs
+    pd_jobs, pdats = pdat_jobs(files)   # the phx engine's PDAT archives: the PMAP records in byte ranges
+    big += pak_jobs + tr_jobs + ue_jobs + bd_jobs + pd_jobs
     if (tr_jobs or ue_jobs) and not (os.environ.get('DM_OODLE_HOST') and os.environ.get('DM_OODLE_MODULES')):   # the game's decoder (oodle): unset, take the defaults pack/ue_pak.py
         found, _ = uepak.oodle_host_find(romfs_v[0])                                                        # uses on the same tree (build/s2arm-host, main.fixups.tsv beside the RomFS)
         if found: os.environ['DM_OODLE_HOST'], os.environ['DM_OODLE_MODULES'] = map(str, found)            # workers inherit it; none found → oodle() reds when a file needs it
-    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts]
+    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts and p not in pdats]
     with cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=(common, {}, zdicts)) as ex:
         tk = Ticker('直连库·直连抽取', len(big) + len(files))
         for m in (ex.map(scan_counted, big), ex.map(scan_counted, files, chunksize=16)):

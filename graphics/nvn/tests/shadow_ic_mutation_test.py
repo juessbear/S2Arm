@@ -7,7 +7,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
+import cc_cache  # noqa: E402  变异源文件固定目录（cc_cache.fixed_src_dir：编译缓存的键含源文件路径，临时目录次次不命中）
 
 ROOT = Path(__file__).resolve().parents[3]
 REPLAY = Path("graphics/nvn/replay")
@@ -78,7 +79,7 @@ def run(root, buf, args):
                                    cwd=root, text=True).split() if sys.platform == "darwin" else []
     files = [args.test_source or ROOT / "graphics/nvn/tests/t_nvn_replay.c", "graphics/nvn/tests/nvn_clear_view_unused.c",
              *(REPLAY / (n + ".c") for n in MODULES), "graphics/nvn/gfx/nvn/nvn_tex.c", "graphics/nvn/gfx/tex/nvn_deswizzle.c"]
-    with tempfile.TemporaryDirectory(prefix="s2a-shadow-") as d:
+    with cc_cache.fixed_src_dir('shadow-ic') as d:
         tmp = Path(d)
         objects = []
         for i, src in enumerate(files):
@@ -121,8 +122,8 @@ def run(root, buf, args):
         entry = (root / REPLAY / "rp_entry.c").read_text()
         # 两层缓存叠用（t_shadow_ic_pool_stack）：池区间最近一格不认代际，删池重建后用旧长度回答
         entry_cases = [
-            ("池区间最近一格漏判代际", "    if (last->epoch == ep && addr >= last->lo && addr < last->lim &&",
-             "    if (addr >= last->lo && addr < last->lim &&", "!stale_last"),
+            ("池区间最近一格漏判代际", "    if (last->epoch == ep && addr < last->lim &&",
+             "    if (addr < last->lim &&", "!stale_last"),
         ]
         print("【负对照开始】", flush=True)
         for name, old, new, expected in entry_cases:

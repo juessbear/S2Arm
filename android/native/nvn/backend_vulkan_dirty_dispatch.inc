@@ -24,7 +24,7 @@ static VkShaderModule dirty_shader_module(const struct nvn_gpu_shader_s *sh, con
         .codeSize = rewritten_words * sizeof *rewritten, .pCode = rewritten,
     };
     if (vkCreateShaderModule(g.d, &ci, NULL, &mod) != VK_SUCCESS) mod = VK_NULL_HANDLE;
-    if (mod) *set_index = set;
+    if (mod) { *set_index = set; pset_note_sets(set + 1); }   // 补丁组号 = 最高组号 + 1：算进本会话用到的组数
     free(rewritten);
     return mod;
 }
@@ -37,15 +37,15 @@ static void dirty_shader_prepare(struct nvn_gpu_shader_s *sh, const VkShaderModu
     if (sh->dirty_covered) memcpy(sh->dirty_covered, covered, sh->nent);
 }
 
-static VkPipeline dirty_make_pipeline(struct nvn_gpu_pipe_s *p, VkShaderModule module, uint32_t set_index) {
-    if (!module) return VK_NULL_HANDLE;
+// 半精度与普通变体共用这份布局。只在装布局时串行，锁外各自编译管线。
+static int dirty_ensure_layout(struct nvn_gpu_pipe_s *p, uint32_t set_index) {
     // 附加布局与绑定的组号必须和该模块实际写入的 DescriptorSet 一致。
     assert(set_index == p->nset);
-    if (set_index != p->nset) return VK_NULL_HANDLE;
+    if (set_index != p->nset) return 0;
     if (!p->dirty_layout) {
         p->dirty_dsl = dirty_set_layout(1);
-        if (!p->dirty_dsl) return VK_NULL_HANDLE;
-        VkDescriptorSetLayout sets[5];
+        if (!p->dirty_dsl) return 0;
+        VkDescriptorSetLayout sets[NVK_NSET + 1];
         memcpy(sets, p->dsl, p->nset * sizeof *sets);
         sets[p->nset] = p->dirty_dsl;
         const struct nvn_gpu_shader_s *sh = p->cshader;
@@ -56,11 +56,21 @@ static VkPipeline dirty_make_pipeline(struct nvn_gpu_pipe_s *p, VkShaderModule m
             .pushConstantRangeCount = sh->push_bytes != 0, .pPushConstantRanges = &push,
         };
         if (vkCreatePipelineLayout(g.d, &layout, NULL, &p->dirty_layout) != VK_SUCCESS) {
+            p->dirty_layout = VK_NULL_HANDLE;   // 创建失败时输出未定义，另一变体仍可重试
             vkDestroyDescriptorSetLayout(g.d, p->dirty_dsl, NULL);
             p->dirty_dsl = VK_NULL_HANDLE;
-            return VK_NULL_HANDLE;
+            return 0;
         }
     }
+    return 1;
+}
+static VkPipeline dirty_make_pipeline(struct nvn_gpu_pipe_s *p, VkShaderModule module, uint32_t set_index) {
+    if (!module) return VK_NULL_HANDLE;
+    static pthread_mutex_t layout_mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&layout_mu);
+    const int ready = dirty_ensure_layout(p, set_index);
+    pthread_mutex_unlock(&layout_mu);
+    if (!ready) return VK_NULL_HANDLE;
     VkComputePipelineCreateInfo ci = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -68,11 +78,57 @@ static VkPipeline dirty_make_pipeline(struct nvn_gpu_pipe_s *p, VkShaderModule m
         .layout = p->dirty_layout,
     };
     VkPipeline result = VK_NULL_HANDLE;
-    if (plc_create_aux_compute(&ci, &result) != VK_SUCCESS) {
+    const uint64_t dvb_t0 = now_ns();   // 驱动编译：前台 / 后台分别计（g_dvb）
+    const VkResult dvb_r = plc_create_aux_compute(&ci, &result);
+    dvb_note(now_ns() - dvb_t0);
+    if (dvb_r != VK_SUCCESS) {
         if (result) vkDestroyPipeline(g.d, result, NULL);
         return VK_NULL_HANDLE;
     }
     return result;
+}
+
+#ifdef S2A_GPU_LAND_TEST
+static void (*dirty_test_prepare_gate)(int);
+void nvn_gpu_vk_test_dirty_prepare_gate(void (*gate)(int)) { dirty_test_prepare_gate = gate; }
+static int dirty_test_builds;   // 宿主单测：脏页记录变体真建了几次
+int nvn_gpu_vk_test_dirty_builds(void) { return __atomic_load_n(&dirty_test_builds, __ATOMIC_ACQUIRE); }
+void nvn_gpu_vk_test_dirty_state(nvn_gpu_pipe p, int st) { __atomic_store_n(&p->dirty_state, st, __ATOMIC_RELEASE); }   // 模拟「后台在建」
+#endif
+// 脏页记录变体只建一次、谁先认领谁建（dirty_state 0 → 1 → 2）。返回 1 = 本线程建完；0 = 别人认领过（在建或已建完）。
+//   布局 / 组布局 / 管线（dirty_make_pipeline 懒建 p->dirty_layout、p->dirty_dsl）全写完才 release 发布 2，读侧 acquire。
+static int dirty_claim_build(struct nvn_gpu_pipe_s *p) {
+    int expect = 0;
+    if (!__atomic_compare_exchange_n(&p->dirty_state, &expect, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
+#ifdef S2A_GPU_LAND_TEST
+    __atomic_add_fetch(&dirty_test_builds, 1, __ATOMIC_RELEASE);
+#endif
+    p->dirty_pipeline = dirty_make_pipeline(p, p->cshader->dirty_module, p->cshader->dirty_set_index);
+    atomic_fetch_add_explicit(&g_dvb_results[p->dirty_pipeline ? DVB_OK : DVB_FAIL], 1, memory_order_relaxed);
+    __atomic_store_n(&p->dirty_state, 2, __ATOMIC_RELEASE);
+    return 1;
+}
+
+// 后台备脏页变体（12-17 vivo trMx6p：提交线程驱动编译样本 89.8% 在 dirty_make_pipeline——基础计算管线已由首遇推演挪到后台，
+//   变体还在第一次可测写出的派发时当场在提交线程上编，同一份着色器在驱动里第二遍从头编）。推演的后台线程建完基础管线
+//   （pk_cs_done / nvk_pipe_warm_build）后调这里，在同一条后台线程上把变体也建好。只给有可测写出的着色器（dirty_module 非空）建；
+//   计算管线只在会话收尾销毁（g.pipes），调用方持的指针整局有效。弱链接[replay]：rp_peek.inc 调用
+void nvn_gpu_cpipe_prepare_dirty(nvn_gpu_pipe p) {
+    // 持久化预热与推演都可能在收尾时到达。准入前不能读管线，发布变体后才能归还计数。
+    if (!p || !pipe_call_enter(NULL)) return;
+    if (!p->is_gfx && p->cshader) {
+        atomic_fetch_add_explicit(&g_dvb_results[DVB_BASE], 1, memory_order_relaxed);
+#ifdef S2A_GPU_LAND_TEST
+        if (dirty_test_prepare_gate) {
+            pthread_mutex_lock(&g_mu);
+            const int active = g.pipe_calls_active;
+            pthread_mutex_unlock(&g_mu);
+            dirty_test_prepare_gate(active);
+        }
+#endif
+        if (g.dirty_on && p->cshader->dirty_module) (void)dirty_claim_build(p);
+    }
+    pipe_call_leave();
 }
 
 static VkPipeline dirty_half_variant(struct nvn_gpu_pipe_s *p, const uint32_t *code, size_t words) {
@@ -165,10 +221,13 @@ static void dirty_select_writers(struct nvn_gpu_cmd_s *c, struct nvn_gpu_pipe_s 
     memcpy(records, writers, n * sizeof *writers);
     d->count += n;
     if (!measured) return;
-    VkPipeline variant = half ? half->dirty_pipeline : p->dirty_pipeline;
-    if (!half && !p->dirty_attempted) {
-        p->dirty_attempted = 1;
-        variant = p->dirty_pipeline = dirty_make_pipeline(p, sh->dirty_module, sh->dirty_set_index);
+    VkPipeline variant = half ? half->dirty_pipeline : VK_NULL_HANDLE;
+    if (!half) {
+        // 后台建完就用；后台在建不等，本笔不测（下面 !variant 返回：这些写出照整段回写，同变体建不出时的保守路）；
+        //   没人建过（推演没推到的）才在本线程建，同原行为
+        int st = __atomic_load_n(&p->dirty_state, __ATOMIC_ACQUIRE);
+        if (st == 0 && dirty_claim_build(p)) st = 2;
+        if (st == 2) variant = p->dirty_pipeline;   // 在建跳过的那些照算进读数的 uncovered（eligible − capped − instrumented）
     }
     if (!variant) return;
     VkDescriptorSet ds = dirty_set_take(c, p->dirty_dsl);

@@ -680,7 +680,7 @@ void *s2a_gl_entry(const char *name) {
     return fn;
 }
 // 装载器找遍直连层 / 游戏模块 / libc / romfs NRO 都没定义的 gl* 导入（runtime/src/gfxmode.c s2a_direct_stub）：核心名给安全空实现，其余回 NULL
-void *gl_stub(const char *name);   // graphics/nvn/gfx/gl/gl_core.m
+void *gl_stub(const char *name);   // graphics/nvn/gfx/gl/gl_names.c（与安卓 / 鸿蒙 GLES 直通层共用）
 void *s2a_gl_stub(const char *name) { return gl_stub(name); }
 
 // 直连帧数 / 每帧绘制数：NVN 层与 Vulkan 层各自计数，一局只有一层出帧，相加即本局的数（只数 NVN 时 Vulkan 款起局 90 秒就被看门判「没出首帧」）
@@ -900,6 +900,7 @@ void s2a_direct_frame_sample_set(void (*f)(uint64_t c, int64_t *o)) { g_ft_sampl
 static int g_ft_gc;   // 表头带分配 / GC 列（ft_open 时按是否登记定）
 static struct { uint64_t t_ns, draws, passes; int64_t gc[5]; int has_gc; } g_ft[FTN];
 static uint64_t g_ft_c;   // 已上屏次数（上屏线程独写）
+unsigned long long s2a_ft_frame(void) { uint64_t c = __atomic_load_n(&g_ft_c, __ATOMIC_RELAXED); return c > 8 ? c - 8 : 0; }   // frames.tsv 的帧号（dm_perf_present 同口径），pso_archive.h 写批行用
 static int g_ft_fd = -2;
 static uint64_t g_ft_last;
 static int g_ft_pace_last;
@@ -1008,7 +1009,9 @@ int nvn_game_fps(void);   // graphics/nvn/gfx/nvn/hle_nvn.c
 static void ft_pace(void) {
     int fps = nvn_game_fps();
     if (fps <= 0 || fps == g_ft_pace_last) return;
-    g_ft_pace_last = fps; LOG("[gal] 帧节拍：交换间隔 %d，每帧 %.1f ms（%d 帧/秒）", 60 / fps, 1000.0 / fps, fps);
+    // frame= 从这一帧起生效（同 frames.tsv 的 frame 号 = 上屏次数 − 8）：游戏来回切交换间隔时（12-17 真机：整局 1 / 2 交替约 30 行），
+    //   tools/game_fps.py 按 MARK 之后各间隔实际持续的帧数取占多数的那个，不取最后一行（原先等于掷硬币，同款上限在 2048 / 4096 之间跳）
+    g_ft_pace_last = fps; LOG("[gal] 帧节拍：交换间隔 %d，每帧 %.1f ms（%d 帧/秒） frame=%llu", 60 / fps, 1000.0 / fps, fps, (unsigned long long)(g_ft_c > 8 ? g_ft_c - 8 : 0));
 }
 
 int dm_vk_shutdown_session(void);

@@ -28,6 +28,8 @@
 "cheats.shared.warn.title" = "其他玩家分享的金手指";
 "cheats.shared.warn.message" = "这条是其他玩家分享的，S2Arm 没验证过，可能让游戏出错或弄坏存档。仍要打开吗？";
 "cheats.shared.warn.on" = "仍然打开";
+"cheats.memw.warn.title" = "这条会写游戏内存";
+"cheats.memw.warn.message" = "这条会往游戏内存写数据，可能把存档写坏，坏了修不回来。仍要打开吗？";
 "cheats.import.badItem" = "%@（%@）";
 "cheats.import.failed" = "有文件没导入";
 "cheats.import.failed.message" = "%@";
@@ -173,6 +175,15 @@
 "vpad.layout.2d" = "2D 布局";
 "vpad.layout.2d.note" = "十字键放大、可按斜角，没有摇杆，适合横版和像素游戏";
 "vpad.layout.err.builtin" = "default / touch 是内置方案，请另存为新方案";
+"vpad.layout.err.global" = "这个 App 只装了一款游戏，没有「全部游戏的默认布局」";
+"vpad.global.following" = "本款：跟着全部游戏的默认布局";
+"vpad.global.following.note" = "在这款里改按键，只改这一款";
+"vpad.global.own" = "本款：单独的布局";
+"vpad.global.make" = "设为全部游戏的默认";
+"vpad.global.make.note" = "没单独改过的游戏都用这套；单独改过的照旧";
+"vpad.global.follow" = "恢复默认";
+"vpad.global.follow.note" = "这款改回跟着全部游戏的默认；自己的布局留一份备份";
+"vpad.error.globalNotSaved" = "默认布局没存上";
 "vpad.layout.err.buttonCount" = "需要完整的 14 个按键，可额外提供 LS/RS";
 "vpad.layout.err.buttonFields" = "按键字段、范围或编号无效，不允许重复编号";
 "vpad.layout.err.buttonMissing" = "缺少必需按键";
@@ -390,6 +401,7 @@
 "diag.export" = "导出诊断包";
 "diag.prompt.abnormalExit" = "上次 S2Arm 没有正常退出（崩溃、卡住或被系统关掉）";
 "diag.prompt.imlLost" = "上次 S2Arm 没有正常退出。这次安装丢了「提高内存上限」权限，玩大游戏时退出多半是内存不够。按你装 S2Arm 的方式补上：\n· 电脑上的 S2Arm（免费或付费 Apple ID）：点游戏库第一格「S2Arm」里的「续签 S2Arm」重装一次；重装后还看到这条提示，就用下面的 GetMoreRam 补上，再点一次「续签 S2Arm」。\n· 自己的开发者证书（.p12 + 描述文件）：在苹果开发者网站给 S2Arm 的 App ID（苹果给每个 App 登记的身份）打开「Increased Memory Limit」，重新生成描述文件，用新描述文件重签再装。\n· AltStore：用 AltStore Classic 2.2 或更新版重装（不是刷新）。\n· SideStore 0.7.0：签名会丢这项权限，用下面的 GetMoreRam 补上后，在 SideStore 里重装。\n· Sideloadly：暂不支持，它没说免费账号会保留这项权限，自定义权限要付费开发者账号。\n· 第三方签名工具 / 买的证书（全能签、轻松签、ESign 之类）：给不了这项权限（描述文件是卖家的，没法为 S2Arm 打开），换成上面电脑上的 S2Arm 或 AltStore，用你自己的 Apple ID 装。\n· GetMoreRam：用装 S2Arm 的同一个 Apple ID 把它自签装到手机（占免费账号一个 App 名额，用完可删），登录后打开 App IDs、点刷新、选 S2Arm、点「Add Increased Memory Limit」，再用原来的方式重装 S2Arm。";
+"diag.prompt.imlLost.app" = "上次这款游戏没有正常退出。这个 App 签名时没带「提高内存上限」权限，玩大游戏时退出多半是内存不够。请证书发放人在这款的 App ID 上开启它（通配 * 的描述文件开不了，要给这款单独建 App ID），或在电脑上的 S2Arm 改用 Apple ID 签名，再对这款点「推到 iPhone」重新装一次。";
 "diag.prompt.imlLost.thirdParty" = "上次 S2Arm 没有正常退出。你用第三方签名工具或买的证书（全能签、轻松签、ESign 之类，用的是通配或别人的描述文件）重签了 S2Arm。这类签名给不了「提高内存上限」权限：描述文件是卖家的，没法为 S2Arm 单独打开这一项，大游戏会内存不够闪退或变慢。换成下面任一种装法：\n· 电脑上的 S2Arm（免费或付费 Apple ID 都行）：电脑上装 S2Arm、登录你自己的 Apple ID，点游戏库第一格「S2Arm」里的「续签 S2Arm」装到手机，会自动带上这项权限。\n· AltStore Classic 2.2 或更新版：用你自己的 Apple ID 安装。\n· 你自己的付费开发者账号：在苹果开发者网站给 S2Arm 的 App ID 打开「Increased Memory Limit」，生成描述文件后用它签。\n换装法前先在存档页把存档导出备份。";
 "diag.prompt.crash" = "系统报告上次 S2Arm 崩溃或卡住了";
 "diag.prompt.message" = "%@。会上传运行日志、崩溃记录和游戏用过的图形管线清单（只有着色器编号），不传存档、密钥和游戏文件；传完给你一个短码。";
@@ -448,10 +460,12 @@
 "gfx.brightness" = "画面亮度";
 "gfx.brightness.system" = "跟随系统";
 "iml.lost.body" = "大游戏可能内存不够闪退或变慢。按你装 S2Arm 的方式补上：\n· 电脑上的 S2Arm（免费或付费 Apple ID）：点游戏库第一格「S2Arm」里的「续签 S2Arm」重装一次；重装后还看到这条提示，就用下面的 GetMoreRam 补上，再点一次「续签 S2Arm」。\n· 自己的开发者证书（.p12 + 描述文件）：在苹果开发者网站给 S2Arm 的 App ID（苹果给每个 App 登记的身份）打开「Increased Memory Limit」，重新生成描述文件，用新描述文件重签再装。\n· AltStore：用 AltStore Classic 2.2 或更新版重装（不是刷新）。\n· SideStore 0.7.0：签名会丢这项权限，用下面的 GetMoreRam 补上后，在 SideStore 里重装。\n· Sideloadly：暂不支持，它没说免费账号会保留这项权限，自定义权限要付费开发者账号。\n· 第三方签名工具 / 买的证书（全能签、轻松签、ESign 之类）：给不了这项权限（描述文件是卖家的，没法为 S2Arm 打开），换成上面电脑上的 S2Arm 或 AltStore，用你自己的 Apple ID 装。\n· GetMoreRam：用装 S2Arm 的同一个 Apple ID 把它自签装到手机（占免费账号一个 App 名额，用完可删），登录后打开 App IDs、点刷新、选 S2Arm、点「Add Increased Memory Limit」，再用原来的方式重装 S2Arm。";
+"iml.lost.body.app" = "大游戏容易内存不够闪退或变慢，这次照常能玩。第三方签名工具或买的证书（全能签、轻松签、ESign 之类）给不了这项权限。想彻底解决：请证书发放人在这款的 App ID 上开启它（通配 * 的描述文件开不了，要给这款单独建 App ID），或在电脑上的 S2Arm 改用 Apple ID 签名，再对这款点「推到 iPhone」重新装一次。";
 "iml.lost.body.thirdParty" = "你用第三方签名工具或买的证书（全能签、轻松签、ESign 之类，用的是通配或别人的描述文件）重签了 S2Arm。这类签名给不了「提高内存上限」权限：描述文件是卖家的，没法为 S2Arm 单独打开这一项，大游戏会内存不够闪退或变慢。换成下面任一种装法：\n· 电脑上的 S2Arm（免费或付费 Apple ID 都行）：电脑上装 S2Arm、登录你自己的 Apple ID，点游戏库第一格「S2Arm」里的「续签 S2Arm」装到手机，会自动带上这项权限。\n· AltStore Classic 2.2 或更新版：用你自己的 Apple ID 安装。\n· 你自己的付费开发者账号：在苹果开发者网站给 S2Arm 的 App ID 打开「Increased Memory Limit」，生成描述文件后用它签。\n换装法前先在存档页把存档导出备份。";
 "iml.lost.short" = "大游戏可能内存不够闪退。点「了解详情」看怎么重新签名带上这项权限。";
 "iml.lost.short.thirdParty" = "你用第三方签名工具或买的证书（通配 / 别人的描述文件）重签了 S2Arm，这类签名给不了「提高内存上限」，大游戏会内存不够闪退。点「了解详情」看换哪种装法。";
 "iml.lost.title" = "这次安装丢了「提高内存上限」权限";
+"iml.lost.title.app" = "这个游戏 App 签名时没带「提高内存上限」权限";
 "iml.lost.title.thirdParty" = "用第三方签名工具 / 买的证书重签的 S2Arm 没有「提高内存上限」权限";
 "lan.denied.later" = "以后再说";
 "lan.denied.message" = "系统没有允许「%@」查找本地网络中的设备，联机找不到其他玩家。\n\n请到「设置 › 隐私与安全性 › 本地网络」，打开「%@」，再回来重新进联机。";
@@ -848,8 +862,10 @@
 "initFail.reason.device.numbers" = "这台设备的系统能给 App 的地址范围只有 %1$@ MB，这款游戏要 %2$@ MB（和存储空间无关，清理空间没有用）：换一台内存更大的 iPhone / iPad 再试。";
 "initFail.reason.device.numbers.tv" = "这台设备的系统能给 App 的地址范围只有 %1$@ MB，这款游戏要 %2$@ MB（和存储空间无关，清理空间没有用）：换一台内存更大的设备再试。";
 "initFail.reason.deviceIml" = "这次安装缺少「提高内存上限」权限，系统给 App 的地址范围被压小了，装不下这款游戏。请在电脑上的 S2Arm 点「S2Arm」卡片里的「续签 S2Arm」重装（会自动带上），或用 AltStore Classic 2.2 以上 / Xcode 个人团队重装、用 GetMoreRam 补开。第三方签名工具 / 买的证书给不了这项权限。";
+"initFail.reason.deviceIml.app" = "这个 App 签名时没带「提高内存上限」权限，系统给它的地址范围被压小了，装不下这款游戏。请证书发放人在这款的 App ID 上开启它（通配 * 的描述文件开不了，要给这款单独建 App ID），或在电脑上的 S2Arm 改用 Apple ID 签名，再对这款点「推到 iPhone」重新装一次。";
 "initFail.reason.deviceIml.thirdParty" = "你用第三方签名工具或买的证书（通配 / 别人的描述文件）重签了 S2Arm，这类签名给不了「提高内存上限」权限，系统给 App 的地址范围被压小了，装不下这款游戏。请改用电脑上的 S2Arm（用你自己的 Apple ID 点「续签 S2Arm」）或 AltStore Classic 2.2 以上重装。";
 "initFail.reason.deviceIml.numbers" = "这次安装缺少「提高内存上限」权限，系统只给 App %1$@ MB 地址范围，这款要 %2$@ MB。请在电脑上的 S2Arm 点「S2Arm」卡片里的「续签 S2Arm」重装（会自动带上），或用 AltStore Classic 2.2 以上 / Xcode 个人团队重装、用 GetMoreRam 补开。第三方签名工具 / 买的证书给不了这项权限。";
+"initFail.reason.deviceIml.numbers.app" = "这个 App 签名时没带「提高内存上限」权限，系统只给它 %1$@ MB 地址范围，这款要 %2$@ MB。请证书发放人在这款的 App ID 上开启它（通配 * 的描述文件开不了，要给这款单独建 App ID），或在电脑上的 S2Arm 改用 Apple ID 签名，再对这款点「推到 iPhone」重新装一次。";
 "initFail.reason.deviceIml.numbers.thirdParty" = "你用第三方签名工具或买的证书（通配 / 别人的描述文件）重签了 S2Arm，这类签名给不了「提高内存上限」权限，系统只给 App %1$@ MB 地址范围，这款要 %2$@ MB。请改用电脑上的 S2Arm（用你自己的 Apple ID 点「续签 S2Arm」）或 AltStore Classic 2.2 以上重装。";
 
 /* 手机出包（ios/onphone_pack.m、ios/onphone_pack_ui.m） */
@@ -871,6 +887,7 @@
 "onphonePack.status.done" = "已完成";
 "onphonePack.status.todo" = "待做";
 "onphonePack.status.skipped" = "未接入，已跳过";
+"onphonePack.status.notBuilt" = "未编成（原因见下方黄字）";
 "onphonePack.status.failed" = "失败";
 "onphonePack.state.running" = "正在出包…";
 "onphonePack.state.pausing" = "正在暂停：等当前步骤走到检查点…";
@@ -921,7 +938,11 @@
 "onphonePack.fail.detail" = "读写 %s 失败";
 "onphonePack.fail.python" = "这份 App 里的出包组件起不来（详情在诊断包里）";
 "onphonePack.note.noCert" = "这台 iPhone 上还没有签名证书：开始游戏前，到设置 →「签名证书」导入一张。";
+"onphonePack.note.noSeed" = "没联网，未取到云端管线种子：首次进游戏可能较卡，联网后重新出包可改善。";
+"onphonePack.note.seedSlow" = "网络太慢，没取到云端管线种子：首次进游戏可能较卡，网络好时重新出包可改善。";
 "onphonePack.note.signFailed" = "还没签上：%s。开始游戏时会再签一次。";
 "onphonePack.note.noPrecompile" = "本次没有预编，首次游玩会卡顿，原因：%s";
 "onphonePack.bg.title" = "正在出包：「%@」";
 "onphonePack.bg.subtitle" = "%@ · 总进度 %d%%";
+"library.importWait.title" = "正在导入新文件";
+"library.importWait.body" = "你刚放进来的游戏文件正在导入，导入完会自动开始，玩到的是新版本。";

@@ -571,7 +571,7 @@ import TestPixels
         host.appearance = NSAppearance(named: .darkAqua)
         host.frame = NSRect(x: 0, y: 0, width: width, height: height)
         host.layoutSubtreeIfNeeded()
-        let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds)); host.cacheDisplay(in: host.bounds, to: rep)
+        let rep = try XCTUnwrap(TestPixels.render(host, scale: 2))   // 固定 2×：墨量阈值按像素数，不能随这台机器接的屏幕倍率变
         var ink = 0; let px = try XCTUnwrap(TestPixels(rep))
         for y in stride(from: 0, to: px.height, by: 4) { for x in stride(from: 0, to: px.width, by: 4) {
             if let c = px[x, y], c.red + c.green + c.blue > 0.9 { ink += 1 } } }
@@ -673,7 +673,7 @@ import TestPixels
                                                                        ExportFlow.Row(device: "P3", kind: "iPhone", name: "备用机")])
         flow.rows[0].state = .done
         flow.rows[1].state = .failed; flow.rows[1].code = "shell_install_required"   // 码与原因句取作业层同一对（pack/jobs/install.py SHELL_INSTALL_FIRST / SHELL_UPDATE_FIRST）
-        flow.rows[1].message = "手机上还没装 S2Arm：先点「安装 S2Arm」，装好后再把这款推到 iPhone。"
+        flow.rows[1].message = "手机上找不到单独安装的 S2Arm：S2Arm 若装在 LiveContainer 里，电脑认不出也推不进；请把 S2Arm 单独装（SideStore / 签名工具直装，或点「安装 S2Arm」），装好后再把这款推到 iPhone。"
         flow.rows[2].state = .failed; flow.rows[2].code = "shell_update_required"
         flow.rows[2].message = "手机上的 S2Arm 不是这一版：先点「更新 S2Arm」，再把这款推到 iPhone。"
         model.exportFlows["0100A"] = flow

@@ -15,6 +15,10 @@
     <string name="import_save_access_failed">ゲームが起動中なら終了し、バックアップを読み取れるか確認してください。</string>
     <string name="import_save_failed">セーブデータをインポートできませんでした。%1$s</string>
     <string name="import_save_done">セーブデータを復元しました（%1$d 個のファイル）。ゲームを開くと続きから遊べます。</string>
+    <string name="import_save_pick_file">バックアップファイル（ZIP または .s2asave）を選ぶ…</string>
+    <string name="import_save_pick_folder">セーブデータのフォルダを選ぶ…</string>
+    <string name="import_save_community_summary">%1$s の別エミュレーター / ツールのセーブデータを認識しました（%2$d 個のファイル、%3$d バイト）。確認すると、現在のセーブデータを先にバックアップしてから、このセーブデータを配置し、次回のゲーム起動時に読み込みます。</string>
+    <string name="import_save_pending_done">%1$s のセーブデータを配置しました（%2$d 個のファイル）。ゲームを起動すると読み込まれます。配置前のセーブデータはバックアップ済みです。</string>
     <string name="export_save">現在のセーブデータをエクスポート…</string>
     <string name="export_save_backup">復元前のバックアップをエクスポート…</string>
     <string name="export_save_running">セーブデータを処理中です。しばらくお待ちください…</string>
@@ -69,11 +73,20 @@
     <string name="ldn_test_failed">3 秒以内に %1$s:30456 へ接続できなかったか、接続が拒否されました。中継側のゲームを起動して前面に表示したまま、VPN／ネットワークとファイアウォールを確認してください。保存して後で試すこともできます。</string>
     <string name="ldn_saved">保存しました。App を完全に終了してから開き直すと反映されます。</string>
     <string name="ldn_help">全員が同じ中継を使う必要があります。中継側の App は前面に表示したままにしてください。到達可能なパブリック、LAN、または別途設定した VPN の IPv4 を使います（VPN は内蔵していません）。固定の TCP ポート 30456 に到達できる必要があります。ホストすると全ネットワークインターフェイスで待ち受け、到達可能な相手にポート 30456 を開くため、信頼できるネットワークでのみ使ってください。手動モードでは中継の自動検出や選出は行いません。変更後は App を完全に終了して開き直してください。実行中のゲームに戻った場合は以前の設定のままです。</string>
-    <string name="fps_overlay_show">FPS・メモリ・温度を表示（FPS はフレーム提出の成功回数）</string>
-    <string name="quality_high">高画質</string>
-    <string name="quality_saver">省電力</string>
-    <string name="quality_note">高画質を選ぶと、エッジ適応型の空間アップスケーリングなどが有効になり、画面がより鮮明になります。</string>
+    <string name="fps_overlay_show">パフォーマンス表示を開く（下の項目を個別に選択可、FPS はフレーム提出の成功回数）</string>
+    <string name="scaling_filter">画質向上</string>
+    <string-array name="scaling_filter_labels">
+        <item>標準</item>
+        <item>2D ゲーム向け</item>
+        <item>シャープ拡大</item>
+        <item>FSR</item>
+    </string-array>
+    <string name="scaling_filter_note">シャープ拡大と FSR は毎フレーム GPU の処理が少し増えるため、フレームレートと消費電力にわずかに影響します。</string>
     <string name="fps_overlay_description">ゲームのフレーム提出に成功した回数（毎秒更新、画面のリフレッシュレートではありません）、この App のメモリ使用量（5 秒ごとに更新）、バッテリー温度とシステムの発熱レベル（毎秒更新）</string>
+    <string name="fps_overlay_fps">%1$s FPS</string>
+    <string name="fps_overlay_item_fps">FPS</string>
+    <string name="fps_overlay_item_memory">メモリ</string>
+    <string name="fps_overlay_item_temperature">温度</string>
     <string name="fps_overlay_brief">%1$s FPS · %2$s</string>
     <string name="fps_overlay_thermal">バッテリー %1$s · 発熱 %2$s</string>
     <string-array name="thermal_levels">
@@ -167,6 +180,10 @@
     <string name="warm_first">\u0020+ 初回使用 %d</string>
     <string name="touch_menu_edit_positions">ボタン位置を編集</string>
     <string name="touch_menu_restore_default">デフォルトレイアウトに戻す</string>
+    <string name="touch_global_following">このゲーム：全ゲーム共通の既定レイアウト</string>
+    <string name="touch_global_own">このゲーム：個別のレイアウト</string>
+    <string name="touch_global_make">全ゲームの既定にする</string>
+    <string name="touch_global_not_saved">既定レイアウトを保存できませんでした</string>
     <string name="touch_menu_show_pad">画面上のボタンを表示</string>
     <string name="touch_menu_hide_pad">画面上のボタンを非表示</string>
     <string name="touch_passthrough_on">タッチをゲームへ直接送る：オン（タップでオフ）</string>
@@ -202,6 +219,8 @@
     <string name="player_err_other_next">ライブラリで「問題を報告…」をタップして診断をアップロードし、表示されたコードを送ってください。</string>
     <string name="player_err_vulkan10">このデバイスの GPU は Vulkan 1.0 までしか対応しておらず、S2Arm Android 版の対応範囲外です。</string>
     <string name="player_err_vulkan10_next">対応：Snapdragon 8 Gen 2 または Dimensity 9000 以降、Android 14 以降（Vulkan 1.1 以上）。Adreno 6xx–7xx、Dimensity 8000 シリーズ、Turnip、Samsung Xclipse はベストエフォートで対応します。</string>
+    <string name="player_err_32bit">このゲームは 32 ビットのゲームで、現在は対応していません。</string>
+    <string name="player_err_32bit_next">再インストールや端末の変更では解決しません。</string>
     <string name="library_game_starting">ゲームを起動しています。まもなく開きます…</string>
     <string name="library_current_game">実行中のゲーム</string>
     <string name="library_switch_title">ゲームを変更</string>
@@ -209,6 +228,8 @@
     <string name="library_switch_confirm">終了して起動</string>
     <string name="library_switch_waiting">「%1$s」を終了しています…</string>
     <string name="library_switch_timeout">実行中のゲームが 20 秒以内に終了しませんでした。少し待ってからもう一度タップしてください。</string>
+    <string name="library_relaunch_waiting">「%1$s」を再起動しています…</string>
+    <string name="library_relaunch_timeout">「%1$s」が再起動を求めましたが、前の実行が 20 秒以内に終了しませんでした。もう一度ゲームをタップしてください。</string>
     <string name="library_switch_cancel">キャンセル</string>
     <string name="library_delete">ゲームを削除</string>
     <string name="library_delete_cancel">キャンセル</string>
@@ -343,6 +364,7 @@
     <string name="rumble_strength_save_failed">このゲームの振動の強さを保存できませんでした。</string>
     <string name="cheats_title">チート</string>
     <string name="cheats_import">txt をインポート</string>
+    <string name="cheats_import_any">.txt / .zip をインポート</string>
     <string name="cheats_footer">項目を一つずつ有効化します。約1秒で反映され、再起動は不要です。チートはセーブデータに影響する可能性があるため、事前にバックアップしてください。</string>
     <string name="cheats_footer_build_id">このゲームのバージョン（ビルドID の最初の16桁）：%1$s。チートファイル名は通常これと一致します。異なる名前のファイルは反映されません。</string>
     <string name="cheats_delete_file">このファイルを削除</string>
@@ -370,7 +392,9 @@
     <string name="cheats_shared_warn_title">ほかのプレイヤーが共有したチート</string>
     <string name="cheats_shared_warn_message">ほかのプレイヤーが共有したチートで、S2Arm では確認していません。ゲームの不具合やセーブデータの破損を起こす可能性があります。それでもオンにしますか？</string>
     <string name="cheats_shared_warn_on">それでもオンにする</string>
-    <string name="cheats_footer_empty">チートファイルがまだありません。「txt をインポート」をタップしてください。</string>
+    <string name="cheats_memw_warn_title">ゲームのメモリに書き込むチート</string>
+    <string name="cheats_memw_warn_message">このチートはゲームのメモリにデータを書き込みます。セーブデータが壊れるおそれがあり、壊れたデータは元に戻せません。それでもオンにしますか？</string>
+    <string name="cheats_footer_empty">チートファイルがまだありません。「.txt / .zip をインポート」をタップしてください。</string>
     <string name="cheats_status_modifies_code">ゲームコードを変更するため、スマホ上でインポートしても動作しません</string>
     <string name="cheats_file_status">%1$s · %2$s</string>
     <string name="library_installed">%1$s：インストールが完了しました。お楽しみください！</string>
@@ -391,15 +415,27 @@
     <string name="dguard_copy">診断情報をコピー</string>
     <string name="dguard_go">それでも起動</string>
     <string name="save_atomic_notice">セーブに関する注意：このストレージは安全に保存できません。保存中に強制終了すると、書きかけのセーブデータが残ることがあります。ゲームの保存が終わってから終了してください。</string>
+    <string name="pad_wait_title">コントローラーを接続</string>
+    <string name="pad_wait_body">ゲームには %1$d 台のコントローラーが必要ですが、接続中は %2$d 台です。切断されたコントローラーを再接続すると、ゲームが再開します。</string>
+    <string name="pad_wait_cancel">キャンセル</string>
     <string name="keyboard_title">テキスト入力</string>
     <string name="keyboard_ok">OK</string>
     <string name="keyboard_cancel">キャンセル</string>
     <string name="keyboard_invalid">文字数と使える文字を確認してください</string>
     <string name="load_starting">起動中…</string>
+    <string name="load_restarting">再起動しています…</string>
     <string name="settings_app_section">App 設定</string>
     <string name="settings_game_section">ゲーム設定</string>
     <string name="controllers_title">コントローラー</string>
     <string name="controllers_none">コントローラーが接続されていません</string>
+    <string name="assign_menu">プレイヤーを割り当て…</string>
+    <string name="assign_title">プレイヤーを割り当て</string>
+    <string name="assign_hint">P1 から順に、各プレイヤーのコントローラーでボタンを押してください。割り当てなかったコントローラーは接続されたままで、プレイヤーにはなりません。</string>
+    <string name="assign_waiting">コントローラーのボタンを押してください</string>
+    <string name="assign_restart">最初からやり直す</string>
+    <string name="assign_automatic">自動に戻す（接続順）</string>
+    <string name="assign_save_failed">割り当てを保存できませんでした。もう一度お試しください。</string>
+    <string name="assign_ok">OK</string>
     <string name="import_game_running">%1$s は実行中です。ゲームを終了してここに戻ると、自動でインポートされます。</string>
     <string name="import_version_mismatch">%1$s：.s2arm と .img がこのゲームの別々のバージョン（本体または更新が違う）から書き出されています。同じバージョンから書き出した組を使ってください。</string>
     <string name="library_image_missing_title">ゲームデータが必要です</string>
@@ -419,7 +455,7 @@
     <string name="guide_settings_app">**右上の歯車**：アプリ全体の設定。画質、ローカル通信、問題報告など。</string>
     <string name="guide_settings_game">**ゲームを選択 → 上部のスライダーボタン（ゲーム設定）**：このゲームのセーブデータ、コミュニティパッチ、言語、Mod。</string>
     <string name="guide_settings_ingame">**ゲーム中、左上の歯車**でいつでもゲーム内メニューを開けます。ボタン位置、チートなど。</string>
-    <string name="guide_cheats_import">チート画面の**「txt をインポート」**でチートファイルを追加します。デフォルトでは**オフ**です。</string>
+    <string name="guide_cheats_import">チート画面の**「.txt / .zip をインポート」**でチートファイルを追加します。デフォルトでは**オフ**です。</string>
     <string name="guide_cheats_ingame">ゲーム中：**左上の歯車 → チート**で、使いたいものをオンに。各チートは約 1 秒で有効になります。</string>
     <string name="guide_report_where">**右上の歯車 → 一番下の「問題を報告」**。</string>
     <string name="guide_report_code">何が起きたかを一言書いて（必須）アップロード。**D-** で始まる短いコードが発行されるので、グループチャットや GitHub の Issue に貼り付けてください。</string>

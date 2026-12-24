@@ -110,8 +110,8 @@ def _cool_wait(c):
 def _classify(text):
     """plumesign 登录输出 → 失败码（impactor.explain 同一份原文对照）"""
     import impactor
-    code = impactor.explain(text)
-    return code if code in ("apple_id_wrong", "two_factor_wrong", "signing_server_unreachable", "apple_server_unreachable", "apple_login_refused", "login_identity_rejected") else "job_failed"
+    code = impactor.refine_server(impactor.explain(text), text)   # 连不上签名辅助服务器：探一次，服务器坏了改报 signing_server_down（D-BA48）
+    return code if code in ("apple_id_wrong", "two_factor_wrong", "signing_server_unreachable", "signing_server_down", "apple_server_unreachable", "apple_login_refused", "login_identity_rejected") else "job_failed"
 
 
 def _account_result(c, W):
@@ -120,22 +120,8 @@ def _account_result(c, W):
     return dict(got, enabled=True) if got else dict(account=None, team=None, teamName="", enabled=True)
 
 
-def login(c):
-    """作业 appleLogin（见文件头）"""
-    import install
-    password = getattr(c, "apple_password", None)
-    c.apple_password = None
-    if not install.mac_plume(c):
-        return dict(enabled=False)
-    account = str(c.r.get("account") or "").strip()
-    if not account or not password:
-        raise Failure("填好 Apple ID 邮箱和密码再登录。", code="apple_id_wrong")
-    W = install.win_install_mod(c)
-    exe = install.plumesign_exe(c, W)
-    if not exe:
-        raise Failure("这个 S2Arm 安装包里缺登录要用的组件，请重新下载安装 S2Arm。", code="job_failed", internal="plumesign 不在随包目录 / S2A_PLUMESIGN / PATH")  # 非玩家句（internal 只进诊断）
-    _cool_wait(c)
-    c.check()   # 等冷却时取消了：照作业取消收尾，不连苹果
+def _run_login(c, exe, account, password, W):
+    """起一次 plumesign account login，驱动验证码交互。返回 (returncode, 已抹密码的输出, repeat, sms_sent, 最近一次验证码提示原文)。"""
     c.begin(SAY_SIGN_IN, 1, 1, key="appleLogin")
     make_dirs(_code_file(c).parent, mode=0o700)
     proc = subprocess.Popen([exe, "account", "login", "-u", account], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -191,16 +177,38 @@ def login(c):
     text = "".join(lines)
     if password:   # plumesign 若把读到的密码回显出来（终端里交互登录时会显示），进日志 / 报错前抹掉
         text = text.replace(password, "***")
-    password = None
+    return proc.returncode, text, repeat, sms_sent, prompt[0]
+
+
+def login(c):
+    """作业 appleLogin（见文件头）"""
+    import install
+    password = getattr(c, "apple_password", None)
+    c.apple_password = None
+    if not install.mac_plume(c):
+        return dict(enabled=False)
+    account = str(c.r.get("account") or "").strip()
+    if not account or not password:
+        raise Failure("填好 Apple ID 邮箱和密码再登录。", code="apple_id_wrong")
+    W = install.win_install_mod(c)
+    exe = install.plumesign_exe(c, W)
+    if not exe:
+        raise Failure("这个 S2Arm 安装包里缺登录要用的组件，请重新下载安装 S2Arm。", code="job_failed", internal="plumesign 不在随包目录 / S2A_PLUMESIGN / PATH")  # 非玩家句（internal 只进诊断）
+    _cool_wait(c)
+    c.check()   # 等冷却时取消了：照作业取消收尾，不连苹果
+    try:
+        rc, text, repeat, sms_sent, prompt = _run_login(c, exe, account, password, W)
+        c.check()   # 取消（再发一次 / 关掉登录框）：照作业取消收尾
+    finally:
+        password = None
     log = c.logs / (c.task + "-login.log")
-    log.write_text(text, encoding="utf-8")   # plumesign 不回显密码；这里只有它的提示与报错
-    c.check()   # 取消（再发一次 / 关掉登录框）：照作业取消收尾
-    if proc.returncode == 0 and LOGIN_OK in text:
+    log.write_text(text, encoding="utf-8")   # plumesign 不回显密码，正文只有它的提示与报错
+    if rc == 0 and LOGIN_OK in text:
         _cool_after(c, None)
         return _account_result(c, W)
     _cool_after(c, None if repeat or REPEAT in text else _classify(text))
     if repeat or REPEAT in text:
-        raise Failure(SAY_2FA_REPEAT, code="login_identity_rejected", internal=prompt[0].strip()[-300:] if repeat else text.strip().splitlines()[-1][-300:])
+        raise Failure(SAY_2FA_REPEAT, code="login_identity_rejected", internal=prompt.strip()[-300:] if repeat else text.strip().splitlines()[-1][-300:])
     if sms_sent and NO_TERMINAL.search(text):   # 改短信时要选号：管道里选不了（见文件头）
         raise Failure(SAY_SMS_PICK, code="two_factor_wrong", internal=text.strip().splitlines()[-1][-300:] if text.strip() else "")
     code = _classify(text)

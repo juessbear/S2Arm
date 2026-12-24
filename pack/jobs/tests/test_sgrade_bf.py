@@ -118,8 +118,35 @@ class UpgradeMac(unittest.TestCase):
                     self.assertTrue(sgrade_bf.upgrade_mac(c, "G", rt))
                     m = json.loads((rt / "manifest.json").read_text())
                     self.assertEqual((m["libGen"], m["builtBy"]["version"]), (host_update.LIB_GEN, "0.6.3"))
-                    self.assertFalse(sgrade_bf.mac_due(c, "G", m), "更新完：Mac 那份不再要更新")
+                    self.assertFalse(sgrade_bf.mac_due(c, "G", m, rt), "更新完：Mac 那份不再要更新")
                     self.assertFalse(sgrade_bf.upgrade_mac(c, "G", rt), "再点：不再重出")
+
+    def test_translator_fix_for_mac_rebuilds_and_records_xfp(self):
+        """翻译器修复清单 mac 那一档：期望手写——清单 release 0.6.3 X0 → step X0→X1（键 k）。Mac 运行版本是 0.6.3 出的、库里有 k：
+        标 mac 的 → 判要重出，重出后清单记新库的翻译器指纹 X1，不再判要更新（点完消掉）；同一个键只标 ios → Mac 那份不判。
+        反证：mac_due 去掉 xlateFix 那一项，第一条红；_upgrade_mac 不记 xlateFp，「重出后不再要」红"""
+        import host_update
+        k = "00000000000000a1"
+        for plat, due in (("mac", True), ("ios", False), ("mac,ios", True)):
+            with self.subTest(plat), tempfile.TemporaryDirectory() as t:
+                t = Path(t); rt = t / "runtime"; (rt / "romfs").mkdir(parents=True); (rt / "shaders/direct").mkdir(parents=True)
+                (rt / "shaders/direct/keys.tsv").write_text(k + "\n")
+                (rt / "manifest.json").write_text(json.dumps({"files": {"shaders/direct/keys.tsv": [17, ""]}, "bfGen": sgrade_bf.BF_GEN,
+                                                              "libGen": host_update.LIB_GEN, "builtBy": {"version": "0.6.3"}}))
+                (t / "engine.json").write_text(json.dumps({"version": "0.6.3"}))
+                (t / "translator").mkdir(); (t / "translator/xlate_affected.tsv").write_text(f"release\t0.6.3\tX0\nstep\tX0\tX1\t1\t修复\nkey\tX1\t{k}\t{plat}\n")
+                new = t / "new"; (new / "b-c").mkdir(parents=True); (new / "keys.tsv").write_text(k + "\n"); (new / "b-c/lib.idx").write_bytes(b"1")
+                (new / "b-c/inputs.tsv").write_text("xfp\tX1\n")
+                c = types.SimpleNamespace(emit=lambda *a, **k: None, private=t, engine=t, library=t)
+                m0 = json.loads((rt / "manifest.json").read_text())
+                self.assertEqual(sgrade_bf.mac_due(c, "G", m0, rt), due)
+                self.assertEqual(host_update.mac_xlate_fix(c, "G", m0, rt), due, "「建议更新」与「更新这款」同一判据")
+                with patch.object(sgrade_bf, "rebuild", return_value=new):
+                    self.assertEqual(sgrade_bf.upgrade_mac(c, "G", rt), due)
+                if due:
+                    m = json.loads((rt / "manifest.json").read_text())
+                    self.assertEqual(m.get("xlateFp"), "X1", "记新库的翻译器指纹")
+                    self.assertFalse(sgrade_bf.mac_due(c, "G", m, rt), "重出后：不再要更新")
 
     def test_vulkan_gl_game_records_without_rebuild(self):
         """D-RAKK（mac/0.6.5，0100CD801CE5E000）：Vulkan / OpenGL 款的 Mac 运行版本只有空的直连目录、库代数没记 → 原先判要重出，
@@ -137,11 +164,11 @@ class UpgradeMac(unittest.TestCase):
                 calls = []
                 with patch.object(sgrade_bf, "gfx_api", return_value=api), \
                         patch.object(sgrade_bf, "rebuild", side_effect=lambda *a, **k: calls.append(1) or new):
-                    self.assertTrue(sgrade_bf.mac_due(c, "G", json.loads((rt / "manifest.json").read_text())), "库代数没记：判要更新")
+                    self.assertTrue(sgrade_bf.mac_due(c, "G", json.loads((rt / "manifest.json").read_text()), rt), "库代数没记：判要更新")
                     self.assertEqual(sgrade_bf.upgrade_mac(c, "G", rt), rebuilt)
                     m = json.loads((rt / "manifest.json").read_text())
                     self.assertEqual((bool(calls), m.get("libGen"), m.get("bfGen")), (rebuilt, host_update.LIB_GEN, sgrade_bf.BF_GEN))
-                    self.assertFalse(sgrade_bf.mac_due(c, "G", m), "做完：不再判要更新")
+                    self.assertFalse(sgrade_bf.mac_due(c, "G", m, rt), "做完：不再判要更新")
                     if not rebuilt:
                         self.assertEqual(sorted(p.name for p in (rt / "shaders/direct").iterdir()), ["keys.tsv"], "库目录不动")
 
@@ -251,6 +278,75 @@ class IosInputsImage(unittest.TestCase):
             self.assertEqual(how, "game.img")
             self.assertEqual((root / "romfs.std").read_bytes(), std, "镜像 = 源 romfs.std，逐字节相同")
             self.assertEqual((root / "aoc/1/data").read_bytes(), b"dlc payload")
+
+
+class CopyRangeDiskFull(unittest.TestCase):
+    """12-15：从 game.img 拷 RomFS 段写满盘 → 不预检、写满当场报缺多少 / 哪块盘 / 哪个文件，并删掉半截文件；
+    虚拟 IMG 的 romfs.std 克隆不了（exFAT）→ 软链源，不整份拷。期望手写"""
+    def test_enospc_reports_and_removes_partial(self):
+        class Zeros:   # 假 game.img：一段 20 GB 的 RomFS（读不完、不占盘）
+            def seek(self, n): pass
+            def read(self, n): return bytes(n)
+        with tempfile.TemporaryDirectory() as d:
+            dst = Path(d) / "src" / "romfs.std"
+            real_open = open
+            class Full:   # 写进第一块 4 MiB 后盘满
+                def __init__(self, f): self.f, self.n = f, 0
+                def __enter__(self): return self
+                def __exit__(self, *a): self.f.close()
+                def write(self, b):
+                    self.n += 1
+                    if self.n > 1: raise OSError(28, "No space left on device", str(dst))
+                    self.f.write(b)
+            fake = lambda p, mode="r", *a, **k: Full(real_open(p, mode, *a, **k)) if "w" in mode else real_open(p, mode, *a, **k)
+            with patch.object(sgrade_bf, "open", fake, create=True), self.assertRaises(Failure) as cm:
+                sgrade_bf._copy_range(Zeros(), 0, 20 * 10**9, dst)
+            e, msg = cm.exception, str(cm.exception)
+            self.assertEqual(e.code, "disk_full")
+            self.assertIn("romfs.std", msg)
+            self.assertIn("共 20.0 GB", msg)
+            self.assertIn("还差约 20.0 GB", msg)   # 20e9 − 4 MiB
+            self.assertIn(f"所在的盘是 {sgrade_bf._mount_of(d)}", msg)
+            self.assertFalse(dst.exists(), "写了一半的文件要删掉")
+
+    def test_truncated_img_removes_partial(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "game.img"; src.write_bytes(b"x" * 100)
+            dst = Path(d) / "romfs.std"
+            with open(src, "rb") as f, self.assertRaises(Failure):
+                sgrade_bf._copy_range(f, 0, 200, dst)
+            self.assertFalse(dst.exists())
+
+    def test_clone_shares_std_instead_of_copying(self):
+        # 临时产物根克隆：romfs.std 不交给 clonedir（它跟随软链 / 克隆不了就整拷），走 share——卷不能克隆时是带身份记录的软链，不整份拷
+        import layout
+        c = types.SimpleNamespace(engine=str(Path(sgrade_bf.__file__).resolve().parents[2]))
+        share = layout.share_std(c)
+        with tempfile.TemporaryDirectory() as d:
+            src, dst = Path(d) / "src", Path(d) / "roots" / "g@sgbf"
+            (src / "exefs").mkdir(parents=True); (src / "exefs/main").write_bytes(b"m"); (src / "romfs.std").write_bytes(b"r" * 4096)
+            dst.parent.mkdir()
+            with patch.object(share, "_clone", lambda s_, d_: False):   # 模拟 exFAT：不能克隆
+                sgrade_bf._clone(c, src, dst)
+            std = dst / "romfs.std"
+            self.assertTrue(std.is_symlink()); self.assertEqual(os.readlink(std), os.path.realpath(src / "romfs.std"))
+            self.assertTrue((dst / share.REC).is_file()); self.assertIsNone(share.check(str(dst)))
+            self.assertEqual((dst / "exefs/main").read_bytes(), b"m")
+            # 源本身是软链（ios_inputs 建的）：照样只建软链到真实文件
+            dst2 = Path(d) / "roots" / "g@b"
+            with patch.object(share, "_clone", lambda s_, d_: False):
+                sgrade_bf._clone(c, dst, dst2)
+            self.assertEqual(os.readlink(dst2 / "romfs.std"), os.path.realpath(src / "romfs.std"))
+
+    def test_broken_std_link_is_red_not_missing(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "r"; root.mkdir(); os.symlink(str(Path(d) / "gone.std"), root / "romfs.std")
+            with self.assertRaises(Failure) as cm:
+                sgrade_bf._has_romfs(root)
+            self.assertIn("断了的软链", str(cm.exception))
+            c = types.SimpleNamespace(engine=str(Path(sgrade_bf.__file__).resolve().parents[2]))
+            with self.assertRaises(Failure):
+                sgrade_bf._clone(c, root, Path(d) / "x")
 
 
 class IosInputsLoose(unittest.TestCase):
@@ -528,6 +624,21 @@ class RechainIos(unittest.TestCase):
         self.assertEqual((r, calls, self.spawned), ("background", [], ["0100AAAA00000000"]))
         self.assertEqual((self.pack / "shaders/direct/b-old/lib.idx").read_bytes(), b"OLD")
         self.assertEqual(((self.pack / "index.tsv").read_text(encoding="utf-8"), self.info["ios"]), (before, rec))
+
+    def test_push_on_test_chain_skips_background(self):
+        """12-16 维护者：内部真机测试链（S2A_TEST_CHAIN=1）同一情形（推到 iPhone、只有 shaderMiss）不起后台重编（原先每次部署都在重活锁外起一支）。
+        期望手写：返回 'testChain'、没调重出、一次后台都没起、资源包与记录原样；同一份记录去掉环境变量（玩家路径）照旧起后台一次"""
+        self.stale_miss()
+        before = (self.pack / "index.tsv").read_text(encoding="utf-8"); rec = dict(self.info["ios"])
+        with patch.dict(os.environ, {"S2A_TEST_CHAIN": "1"}):
+            r, calls = self.run_rechain(chain="old", ios_miss=3, mode="push")
+        self.assertEqual((r, calls, self.spawned), ("testChain", [], []))
+        self.assertEqual((self.pack / "shaders/direct/b-old/lib.idx").read_bytes(), b"OLD")
+        self.assertEqual(((self.pack / "index.tsv").read_text(encoding="utf-8"), self.info["ios"]), (before, rec))
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("S2A_TEST_CHAIN", None)
+            r, calls = self.run_rechain(chain="old", ios_miss=3, mode="push")
+        self.assertEqual((r, calls, self.spawned), ("background", [], ["0100AAAA00000000"]))
 
     def test_push_with_chain_change_rebuilds_now(self):
         """反例：链号变了（shader，手机按 b-<链> 找库，旧库目录对不上）、库代数旧了（libGen）→ 推送照旧当场重编，不起后台。期望手写"""

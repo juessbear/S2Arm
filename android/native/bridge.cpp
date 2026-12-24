@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <unwind.h>
 #include <dlfcn.h>
+#include "../../runtime/include/s2a_funcstart.h"   // 越过最近有名符号时给真正所在的无符号函数（不然这一帧挂到前面那个导出名上）
 #include <sys/system_properties.h>
 #include <malloc.h>   // mallopt：:game 进程的堆分配器策略（JNI_OnLoad 前的 s2a_tune_heap_for_game）
 #ifndef M_CACHE_SIZE_MAX
@@ -849,6 +850,62 @@ static void *stop_game(void *context) {
     __android_log_print(ANDROID_LOG_FATAL, "S2Arm", "Stop deadline during game initialization; no cleanup completion claimed");
     _exit(124);
 }
+
+// 只读探针（s2a_loader_source.read_at / size）：给 guest_gl.c 在图形模式选择前看模块动态符号表与必要字串，
+//   不整份读、不校验哈希；路径规则与 read_game_asset 同一份（asset_paths / module_root + 名字规则）。
+static bool probe_asset_path(AndroidHost *host, const char *filename, std::string *path) {
+    if (!host || !filename) return false;
+    auto found = host->asset_paths.find(filename);
+    if (found != host->asset_paths.end()) { *path = found->second; return true; }
+    if (!host->module_root.empty() && game_asset_by_rule(filename)) { *path = host->module_root + filename; return true; }
+    return false;
+}
+static int read_game_asset_at(void *context, const char *filename, uint64_t offset, void *out, size_t len) {
+    auto *host = static_cast<AndroidHost *>(context);
+    if (!host || !filename || !out) return EINVAL;
+    std::string path;
+    if (!probe_asset_path(host, filename, &path)) return ENOENT;
+    if (host->asset_root.empty()) {
+        FILE *file = fopen(path.c_str(), "rb");
+        if (!file) return errno ? errno : EIO;
+        if (offset > static_cast<uint64_t>(INT64_MAX) || fseeko(file, static_cast<off_t>(offset), SEEK_SET) != 0) { fclose(file); return EIO; }
+        bool ok = fread(out, 1, len, file) == len && !ferror(file);
+        fclose(file); return ok ? 0 : EIO;
+    }
+    AAsset *asset = AAssetManager_open(host->assets, path.c_str(), AASSET_MODE_RANDOM);
+    if (!asset) return EIO;
+    off64_t sz = AAsset_getLength64(asset);
+    if (sz < 0 || offset > static_cast<uint64_t>(sz) || len > static_cast<size_t>(sz) - offset || offset > static_cast<uint64_t>(INT64_MAX)) {
+        AAsset_close(asset); return EIO;
+    }
+    if (AAsset_seek64(asset, static_cast<off64_t>(offset), SEEK_SET) < 0) { AAsset_close(asset); return EIO; }
+    uint8_t *dst = static_cast<uint8_t *>(out); size_t got = 0, left = len;
+    while (left) {
+        int n = AAsset_read(asset, dst + got, left);
+        if (n <= 0) { AAsset_close(asset); return EIO; }
+        got += static_cast<size_t>(n); left -= static_cast<size_t>(n);
+    }
+    AAsset_close(asset); return 0;
+}
+static int size_game_asset(void *context, const char *filename, uint64_t *out) {
+    auto *host = static_cast<AndroidHost *>(context);
+    if (!host || !filename || !out) return EINVAL;
+    std::string path;
+    if (!probe_asset_path(host, filename, &path)) return ENOENT;
+    if (host->asset_root.empty()) {
+        FILE *file = fopen(path.c_str(), "rb");
+        if (!file) return errno ? errno : EIO;
+        if (fseeko(file, 0, SEEK_END) != 0) { fclose(file); return EIO; }
+        off_t n = ftello(file); fclose(file);
+        if (n < 0) return EIO;
+        *out = static_cast<uint64_t>(n); return 0;
+    }
+    AAsset *asset = AAssetManager_open(host->assets, path.c_str(), AASSET_MODE_RANDOM);
+    if (!asset) return EIO;
+    off64_t n = AAsset_getLength64(asset); AAsset_close(asset);
+    if (n < 0) return EIO;
+    *out = static_cast<uint64_t>(n); return 0;
+}
 #endif
 
 extern "C" JNIEXPORT jint JNICALL
@@ -928,6 +985,14 @@ Java_org_s2arm_android_NativeBridge_configureProfileFreeze(JNIEnv *, jclass, jbo
     (void)enabled;
     return ENOSYS;
 #endif
+}
+
+// 出包版本 / 运行版本两行（12-15）：起局前交给 os.c，会话日志绑好后紧跟首行写进宿主日志（原先只进 logcat）
+extern "C" void s2a_android_version_lines_set(const char *packed, const char *run);
+extern "C" JNIEXPORT void JNICALL
+Java_org_s2arm_android_NativeBridge_configureRunVersion(JNIEnv *env, jclass, jstring packed, jstring run) {
+    std::string p = jstring_or(env, packed, ""), r = jstring_or(env, run, "");
+    s2a_android_version_lines_set(p.c_str(), r.c_str());
 }
 
 // red.log 的目录由 Java 侧按当前应用传入（外部私有目录优先，不可用时 Java 再传内部私有目录）；
@@ -1070,6 +1135,8 @@ Java_org_s2arm_android_NativeBridge_configureFrameLogDir(JNIEnv *env, jclass, js
 // 第三个读者：设备档案（direct/dev_facts.c，#1749 M0）写 files/devprofile/。
 static std::string g_gpu_driver_files_dir, g_gpu_driver_external_dir;
 extern "C" const char *s2a_android_gpu_driver_files_dir(void) { return g_gpu_driver_files_dir.c_str(); }
+// 设备档案（direct/dev_facts.c）的落盘根，平台无关名：鸿蒙由 ohos/host/host_ohos.c 提供
+extern "C" const char *s2a_app_files_dir(void) { return g_gpu_driver_files_dir.c_str(); }
 extern "C" const char *s2a_android_gpu_driver_external_dir(void) { return g_gpu_driver_external_dir.c_str(); }
 // 隔离探针（direct_session.c）：诊断 / 非 game 构建里没有这个符号。
 extern "C" int s2a_android_vk_probe_driver(void) __attribute__((weak));
@@ -1106,15 +1173,18 @@ Java_org_s2arm_android_NativeBridge_configureThreadedRenderer(JNIEnv *env, jclas
 #endif
 }
 
-// 玩家画质选项：宿主创建前设 S2A_HIGH_QUALITY（1 = 高画质，0 = 更省电），后端上屏读它决定是否走 EASU（调试开关 nvk_upscale 可覆盖）。
-//   玩家入口，发布包也认（不走 s2a_debug_entries_open）
+// 玩家「画质提升」：宿主创建前设 S2A_SCALING_FILTER（外壳每次起局都显式设，值见 ScalingFilter.java，四档同 iOS），
+//   后端上屏读它定放大模式（backend_vulkan_wsi.inc wsi_upscale_mode；调试开关 nvk_upscale 设了以它为准）。
+//   玩家入口，发布包也认（不走 s2a_debug_entries_open）；四档以外的值 EINVAL，不按标准处理。
 extern "C" JNIEXPORT jint JNICALL
-Java_org_s2arm_android_NativeBridge_configureHighQuality(JNIEnv *, jclass, jboolean on) {
+Java_org_s2arm_android_NativeBridge_configureScalingFilter(JNIEnv *env, jclass, jstring filter) {
 #ifdef S2A_ANDROID_GAME_RUNTIME
     if (g_game_host) return EBUSY;
-    return ::setenv("S2A_HIGH_QUALITY", on ? "1" : "0", 1) == 0 ? 0 : errno;
+    std::string value = jstring_or(env, filter, "");
+    if (value != "Bilinear" && value != "Nearest" && value != "Easu" && value != "Fsr") return EINVAL;
+    return ::setenv("S2A_SCALING_FILTER", value.c_str(), 1) == 0 ? 0 : errno;
 #else
-    (void)on;
+    (void)env; (void)filter;
     return ENOSYS;
 #endif
 }
@@ -1175,17 +1245,17 @@ extern "C" JNIEXPORT jint JNICALL
 Java_org_s2arm_android_NativeBridge_startGame(JNIEnv *env, jclass, jlong handle, jobject assets, jstring asset_root,
         jobjectArray names, jobjectArray images, jobjectArray fixups, jobjectArray gates, jobjectArray widen,
         jstring npdm, jstring game_data, jstring state_dir, jlong program_id, jstring boot_spec, jint console_mode,
-        jint mode_preference, jbyteArray graphics_descriptor) {
+        jint mode_preference, jbyteArray graphics_descriptor, jint program_index) {
 #ifndef S2A_ANDROID_GAME_RUNTIME
     (void)env; (void)handle; (void)assets; (void)asset_root; (void)names; (void)images; (void)fixups;
     (void)gates; (void)widen; (void)npdm; (void)game_data; (void)state_dir; (void)program_id; (void)boot_spec; (void)console_mode;
-    (void)mode_preference; (void)graphics_descriptor;
+    (void)mode_preference; (void)graphics_descriptor; (void)program_index;
     return ENOSYS;
 #else
     AndroidHost *host = get(handle);
     if (!host || host != g_game_host || !host->game_runtime || !g_stop_watched || !s2a_host_get()
             || !host->window.ready_for_game() || host->stop_started.load() || program_id <= 0
-            || console_mode < 0 || console_mode > 1 || !assets || !names || !images || !fixups || !gates || !widen)
+            || console_mode < 0 || console_mode > 1 || program_index < 0 || program_index >= 16 || !assets || !names || !images || !fixups || !gates || !widen)
         return EINVAL;
     if (host->launch_accepted.load()) return EALREADY;
     int screen_width, screen_height;
@@ -1241,12 +1311,13 @@ Java_org_s2arm_android_NativeBridge_startGame(JNIEnv *env, jclass, jlong handle,
         host->native_owner = self_handle(RTLD_NOW | RTLD_LOCAL);
         if (!host->native_owner) return ENOENT;
         for (const std::string &name : host->module_names) host->module_name_ptrs.push_back(name.c_str());
-        host->source = {host, read_game_asset, release_game_asset};
+        host->source = {host, read_game_asset, release_game_asset, read_game_asset_at, size_game_asset};
         // C1：v2 请求。graphics 表只能由 native 在 Prepare/commit 后填，外壳只交已验证描述字节。
         host->request = {};
         host->request.size = sizeof host->request;
         host->request.version = S2A_ANDROID_RUNTIME_ABI_V2;
         host->request.mode_preference = static_cast<uint32_t>(mode_preference);
+        host->request.program_index = static_cast<uint32_t>(program_index);   // 多程序合集：原生读 programs/<n>/（runtime.h）
         host->request.services.base = {S2A_ANDROID_SERVICES_REQUEST_V2_SIZE, S2A_ANDROID_SERVICES_ABI_V2, 1,
             host->native_owner, s2a_host_get(), host->game_data.c_str(), host->state.c_str(),
             host->window.runtime_api(), static_cast<uint32_t>(console_mode), 0};
@@ -1525,6 +1596,8 @@ Java_org_s2arm_android_NativeBridge_setAudioOutputAllowed(JNIEnv *, jclass, jboo
 #if defined(S2A_ANDROID_GAME_RUNTIME) && defined(S2A_ANDROID_DEBUG_ENV) && defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
 extern "C" void nvn_vk_stage_foreground(int visible);
 #endif
+// 弱声明放在条件编译外：退后台写出是出货路径，所有目标都要编得过；没链 nvk 后端的目标（诊断目标）这里是空指针、不叫。
+extern "C" int nvn_gpu_vk_pipe_cache_background(void) __attribute__((weak));   // nvn/backend_vulkan.c
 extern "C" JNIEXPORT void JNICALL
 Java_org_s2arm_android_NativeBridge_setForeground(JNIEnv *, jclass, jlong handle, jboolean foreground) {
     if (!handle) return;
@@ -1532,6 +1605,10 @@ Java_org_s2arm_android_NativeBridge_setForeground(JNIEnv *, jclass, jlong handle
 #if defined(S2A_ANDROID_GAME_RUNTIME) && defined(S2A_ANDROID_DEBUG_ENV) && defined(S2A_ANDROID_VK_BACKEND_NVN_VK)
     nvn_vk_stage_foreground(foreground != JNI_FALSE);
 #endif
+    // 退后台叫一次驱动管线缓存局中写出（不等）：玩家划掉前几乎总先切后台，划掉 / 被系统杀没有停局收尾写，
+    //   本局还没写出的那批管线就丢了（后端自己只在建管线那一刻判补写）；增量模式的段合并也只能在这里做（停局走不到）。整份模式取数据在本线程约 10 毫秒，增量模式取数据也在后台线程；写盘都在后台线程。
+    if (!foreground && nvn_gpu_vk_pipe_cache_background && nvn_gpu_vk_pipe_cache_background())
+        __android_log_print(ANDROID_LOG_INFO, "S2Arm", "nvk gpu: 退后台：驱动管线缓存派写者（本局新管线 / 段复核 / 段合并有待做的）");
     s2a_aaudio_set_foreground(foreground != JNI_FALSE);
     s2a_capacity_foreground(foreground != JNI_FALSE);
     s2a_adpf_set_foreground(foreground != JNI_FALSE);
@@ -1609,6 +1686,19 @@ Java_org_s2arm_android_NativeBridge_setHostBuild(JNIEnv *env, jclass, jstring bu
 extern "C" JNIEXPORT jint JNICALL
 Java_org_s2arm_android_NativeBridge_pollSaveAtomic(JNIEnv *, jclass) {
     return s2a_save_atomic_poll();
+}
+// 等手柄接回（#3180，共用 direct_prompt.c s2a_pad_wait_poll / s2a_pad_wait_cancel）：Java 侧游戏局里每 0.5 秒问一次，
+//   返回等待代号（0 = 没在等），out[0] / out[1] = 游戏要几只、现在连着几只；玩家点「取消」时按代号取消
+extern "C" JNIEXPORT jint JNICALL
+Java_org_s2arm_android_NativeBridge_pollPadWait(JNIEnv *env, jclass, jintArray out) {
+    int need = 0, have = 0;
+    const int generation = s2a_pad_wait_poll(&need, &have);
+    if (out && env->GetArrayLength(out) >= 2) { const jint v[2] = {need, have}; env->SetIntArrayRegion(out, 0, 2, v); }
+    return generation;
+}
+extern "C" JNIEXPORT void JNICALL
+Java_org_s2arm_android_NativeBridge_cancelPadWait(JNIEnv *, jclass, jint generation) {
+    s2a_pad_wait_cancel(generation);
 }
 // 游玩时间落盘（共用 runtime/src/playtime.c，口径同 iOS app.m 的 10 秒心跳与进后台）：Java 侧游戏在前台时每 10 秒、
 //   onPause 与收局前各调一次；攒着不满 1 秒时内部空转。诊断目标不链 playtime.c，弱引用取不到就跳过。
@@ -1827,10 +1917,11 @@ static void s2a_log_exit(const char *why, int code) {
         // dladdr 只依赖动态符号表：即使 so 被 strip，也能看出这一帧属于哪个模块
         // （我们的 libs2arm_android.so / libart.so / libc.so / 驱动），从而判断是谁调的 exit。
         Dl_info di;
-        const char *mod = "?", *sym = "?";
+        const char *mod = "?", *sym = "?"; char fn[96];
         if (dladdr(u.p[i], &di) && di.dli_fname) {
             mod = di.dli_fname;
-            if (di.dli_sname) sym = di.dli_sname;
+            const char *nm = s2a_func_name(&di, (uintptr_t)u.p[i], fn, sizeof fn, nullptr);
+            if (nm) sym = nm;
         }
         len = snprintf(buf, sizeof buf, "#%02d %p %s %s\n", i, u.p[i], sym, mod);
         if (len > (int)sizeof buf - 1) len = (int)sizeof buf - 1;   // dladdr 的模块/符号名可能很长

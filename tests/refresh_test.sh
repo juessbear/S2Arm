@@ -19,9 +19,10 @@ set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); bad=0; trap 'rm -rf
 unset DEVELOPER_DIR S2A_DEVELOPER_DIR S2A_TC_RESOLVED S2A_TC_METAL S2A_PSO_OS
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 mkdir -p $T/repo/pack $T/roots/acnh@v1/ctl; cp "$H/pack/refresh.sh" "$H/pack/roots.sh" $T/repo/pack/; mkdir -p $T/repo/pack/orch && cp "$H/pack/orch/current.py" $T/repo/pack/orch/; mkdir -p $T/repo/tools; cp "$H/tools/toolchain.sh" "$H/tools/_timeout.sh" "$H/tools/toolchain.env" "$H/tools/cores.sh" "$H/tools/progress.sh" "$H/tools/plock.sh" "$H/tools/flock_hold.py" "$H/tools/mem_admit.sh" "$H/tools/mem_peak.tsv" "$H/tools/mem_peak_sample.py" $T/repo/tools/; export S2A_MEM_DIR=$T/mem; export S2A_DISK_FREE_G=999 S2A_REFRESH_LOCKS=$T/locks S2A_RUN_ROOT=$T/run; touch $T/roots/acnh@v1/ctl/control.nacp; printf '%s\n' acnh@v1 > $T/roots/acnh@现行
+for f in $(python3 "$H/pack/roots_cli.py" deps); do mkdir -p "$T/repo/${f%/*}" && cp "$H/$f" "$T/repo/$f"; done   # 产物根实现（pack/roots.sh 转调 pack/roots_cli.py）要的文件
 mkdir -p $T/repo/translator; printf 'import os\nprint(os.environ.get("FAKE_GLSLC", "no"))\n' > $T/repo/translator/glslc_offline.py   # 运行时 GLSLC 款判据桩（⑬c）
 cp "$H/pack/decoder_need.sh" $T/repo/pack/; mkdir -p $T/repo/graphics/nvn/tools; cp "$H/graphics/nvn/tools/romfs_list.py" $T/repo/graphics/nvn/tools/   # 解码器款判据（⑬e）：真判据读假根 RomFS
-mkdir -p "$T/repo/tools"; cp "$H/tools/pool_workers.py" "$T/repo/tools/"   # romfs_list / pak_crypto 经它取核数（#1332：核数唯一来源）
+mkdir -p "$T/repo/tools"; cp "$H/tools/pool_workers.py" "$H/tools/clip.sh" "$T/repo/tools/"   # romfs_list / pak_crypto 经它取核数（#1332：核数唯一来源）
 printf '#!/bin/bash\necho "原件核对桩 rc=${FAKE_SRCVER_RC:-0}"; exit ${FAKE_SRCVER_RC:-0}\n' > $T/repo/pack/srcver.sh   # 原件版本核对桩（pack/srcver.sh 自己的单测见 tests/srcver_test.sh）
 # 桩：记「阶段 起/止 时刻 开关」；stage_direct 按 FAKE_NODIRECT 决定出不出 keys.tsv；FAKE_FAIL=<阶段> 让那段退出 1（基础设施出错）；
 #   FAKE_GAP=<阶段> 让那段打「【黄】直连缺口：桩缺口 3 支」退出 3（内容缺口）；FAKE_DFAIL=<阶段> 让那段打「【红】直连库失败：…」退出 3（抽取：只有直连用的那两份抽不出）
@@ -38,6 +39,9 @@ echo "$s 止 \$(date +%s.%N)" >> $T/log
 [ "\${FAKE_FAIL:-}" = "$s" ] && { echo "🔴 $s 桩失败"; exit 1; }
 [ "\${FAKE_GAP:-}" = "$s" ] && { echo "【黄】acnh 直连缺口：桩缺口 3 支"; exit 3; }
 [ "\${FAKE_DFAIL:-}" = "$s" ] && { echo "【红】acnh 直连库失败：直连抽取失败（桩：Unity 无类型树）"; exit 3; }
+# FAKE_YEL=<阶段>:<末行>：那段照常退 0、末行换成给的黄行（🟡 / 【黄】开头），核安卓末行把链上各段的黄项都收进来
+[ "\${FAKE_YEL%%:*}" = "$s" ] && { echo "\${FAKE_YEL#*:}"; exit 0; }
+[ "\${FAKE_YEL2%%:*}" = "$s" ] && { echo "\${FAKE_YEL2#*:}"; exit 0; }
 echo "🟢 $s 桩"
 EOF
 done
@@ -113,33 +117,40 @@ PYEOF
 ATE false
 o=$(rm -f $T/android-prog; S2A_PACK_PLAT=android S2A_PROGRESS=$T/android-prog R); r=$?; ran=$(grep ' 起 ' $T/log | cut -d' ' -f1 | LC_ALL=C sort | tr '\n' ' '); pg=$(cut -f3,4 $T/android-prog 2> /dev/null | tr '\t\n' '/ ')
 ck "⑫ Android enabled=false：跑系统数据 / 追加内容 / 能力清单 / 索引，抽取与直连库 skipped、不跑，rc=${r}，阶段 ${ran}，进度 ${pg}" \
-  '[ $r = 0 ] && [ "$ran" = "aoc caps romfsidx sysdata " ] && [ "$pg" = "1/6 2/6 3/6 4/6 5/6 6/6 " ] && grep -q "^extract skipped（安卓运行时未读 LibPack，#1434 接上后恢复）$" <<< "$o" && grep -q "^direct skipped（安卓运行时未读 LibPack，#1434 接上后恢复）$" <<< "$o" && ! grep -q "^extract " $T/log && ! grep -q "^direct " $T/log'
+  '[ $r = 0 ] && [ "$ran" = "aoc caps romfsidx sysdata " ] && [ "$pg" = "1/7 2/7 3/7 4/7 5/7 6/7 7/7 " ] && grep -q "^extract skipped（安卓运行时未读 LibPack，#1434 接上后恢复）$" <<< "$o" && grep -q "^direct skipped（安卓运行时未读 LibPack，#1434 接上后恢复）$" <<< "$o" && ! grep -q "^extract " $T/log && ! grep -q "^direct " $T/log'
 ck "⑫ Android enabled=false：末行带 skipped 黄项（一键出包的 result warnings 从这行取，rc=${r}）" \
   'grep -q "^🟢 acnh Android 共享资源已刷新：.*；🟡 1 项：离线 Vulkan 直连库 skipped（安卓运行时未读 LibPack，#1434 接上后恢复）$" <<< "$o"'
 ck "⑫ Android enabled=false：⏱ 分阶段用时里 extract / direct 记 0 秒" '[[ "$(grep "^⏱" <<< "$o")" =~ extract\ 0\ .*direct\ 0 ]]'
 ATE true
 o=$(rm -f $T/android-prog; S2A_PACK_PLAT=android S2A_PROGRESS=$T/android-prog R); r=$?; ran=$(grep ' 起 ' $T/log | cut -d' ' -f1 | LC_ALL=C sort | tr '\n' ' '); pg=$(cut -f3,4 $T/android-prog 2> /dev/null | tr '\t\n' '/ ')
 # 安卓全开时实际跑的阶段（按名排序，手写自 target.json「refresh」bash 端清单）：⑪ 与 ⑪b 共用这一份，不各写一遍（12-04 两支各改一处、合在一起就红）
-ANDROID_FULL="aoc caps direct direct_profile extract romfsidx sysdata "
-ck "⑪ Android enabled=true：系统数据、追加内容、能力清单、索引、配置推导、抽取、直连库（清单 target.json refresh 六组），rc=${r}，阶段 ${ran}，进度 ${pg}" '[ $r = 0 ] && [ "$ran" = "$ANDROID_FULL" ] && [ "$pg" = "1/6 2/6 3/6 4/6 5/6 6/6 " ]'
+ANDROID_FULL="aoc caps direct direct_profile direct_seed extract romfsidx sysdata "
+ck "⑪ Android enabled=true：系统数据、追加内容、能力清单、索引、配置推导、抽取、直连库、管线种子表（清单 target.json refresh 七组），rc=${r}，阶段 ${ran}，进度 ${pg}" '[ $r = 0 ] && [ "$ran" = "$ANDROID_FULL" ] && [ "$pg" = "1/7 2/7 3/7 4/7 5/7 6/7 7/7 " ]'
 ck "⑪ Android 抽取在 RomFS 索引之后、直连库在抽取之后，各跑一次" 'python3 -c "import sys; e,i,d,x=map(float,sys.argv[1:]); sys.exit(0 if e >= i and d >= x else 1)" $(t extract 起) $(t romfsidx 止) $(t direct 起) $(t extract 止) && [ "$(grep -c "^extract 起" $T/log)" = 1 ] && [ "$(grep -c "^direct 起" $T/log)" = 1 ]'
+# 12-16：管线种子表 direct_seed 进安卓清单（同 iOS），在直连库之后跑一次；链上各段的黄项（直连缺口 🟡、种子来源 0 份【黄】）都进末行、按项计数，不互相顶掉
+ck "⑪ Android 管线种子表在直连库之后、只跑一次" '[ "$(grep -c "^direct_seed 起" $T/log)" = 1 ] && python3 -c "import sys; s,d=map(float,sys.argv[1:]); sys.exit(0 if s >= d else 1)" $(t direct_seed 起) $(t direct 止)'
+o=$(S2A_PACK_PLAT=android FAKE_YEL="direct_seed:【黄】桩款 种子来源 0 份，开局预热无料（桩）" R); r=$?; l=$(grep '^🟢 .* Android 共享资源已刷新：' <<< "$o" | tail -1)
+ck "⑪c 种子来源 0 份的【黄】进末行（rc=${r}；${l:0:120}）" '[ $r = 0 ] && [[ "$l" == *"；🟡 1 项：桩款 种子来源 0 份，开局预热无料（桩）" ]]'
+o=$(S2A_PACK_PLAT=android FAKE_YEL="direct:🟡 直连缺口（部分出库）：桩 2 支" FAKE_YEL2="direct_seed:【黄】桩款 种子来源 0 份，开局预热无料（桩）" R); r=$?; l=$(grep '^🟢 .* Android 共享资源已刷新：' <<< "$o" | tail -1)
+ck "⑪c 直连缺口与种子来源 0 份两项都进末行、计 2 项（rc=${r}；${l:0:160}）" '[ $r = 0 ] && [[ "$l" == *"；🟡 2 项：直连缺口（部分出库）：桩 2 支；桩款 种子来源 0 份，开局预热无料（桩）" ]]'
 for stage in sysdata aoc caps romfsidx; do
   o=$(S2A_PACK_PLAT=android FAKE_FAIL=$stage R); r=$?
   ck "⑪ Android ${stage} 失败即红" '[ $r = 1 ] && [[ "$o" == *"刷新停在 $stage 阶段"* ]]'
 done
+# 12-23 D-784W：安卓直连链三段回到黄口径（12-10 改红后，Vulkan 款库全部编不出来时整单失败、包出不来）。库是性能优化，缺了手机首遇现编：打黄、照常出包
 o=$(S2A_PACK_PLAT=android FAKE_FAIL=direct_profile R); r=$?
-ck "⑪ Android 配置推导出错 → 红、不跑抽取 / 直连库、不出包（12-10：缺直连库出包报红，同 iOS 直连单轨；rc=${r}）" '[ $r = 1 ] && [[ "$o" == *"刷新停在 direct_profile 阶段"* ]] && [ "$(grep -c "^extract 起" $T/log)" = 0 ] && [ "$(grep -c "^direct 起" $T/log)" = 0 ]'
+ck "⑪ Android 配置推导出错 → 打黄、不跑抽取 / 直连库、照常出包（rc=${r}）" '[ $r = 0 ] && [[ "$o" == *"这款游戏的着色器库没能编出来：安卓直连库没出（direct_profile rc=1"* ]] && [ "$(grep -c "^extract 起" $T/log)" = 0 ] && [ "$(grep -c "^direct 起" $T/log)" = 0 ]'
 ar() { grep '^🟢 acnh Android 共享资源已刷新：' <<< "$o" | tail -1; }
 o=$(S2A_PACK_PLAT=android R); r=$?
 ck "⑪ Android 直连库出成 → 那行不带黄项（rc=${r}）" '[ $r = 0 ] && [ -n "$(ar)" ] && [[ "$(ar)" != *🟡* ]]'
 rm -f $T/roots/.failed/acnh_android_direct.out; o=$(S2A_PACK_PLAT=android FAKE_FAIL=direct R); r=$?
-ck "⑪ Android 直连库工具出错（退 1）→ 红、不出包（rc=${r}）" '[ $r = 1 ] && [[ "$o" == *"刷新停在 direct 阶段"* ]] && [[ "$o" == *"🔴 direct 桩失败"* ]]'
+ck "⑪ Android 直连库工具出错（退 1）→ 打黄、照常出包、那行带黄项与原因、输出副本进 .failed/（rc=${r}；$(ar | sed 's/^.*；//' | cut -c1-70)）" '[ $r = 0 ] && [[ "$(ar)" == *"；🟡 1 项：这款游戏的着色器库没能编出来：安卓直连库没出（direct rc=1：🔴 direct 桩失败）" ]] && [ -s $T/roots/.failed/acnh_android_direct.out ] && [[ "$o" != *【红】* ]]'
 o=$(S2A_PACK_PLAT=android FAKE_GAP=direct R); r=$?
-ck "⑪ Android 直连库内容缺口（退 3）→ 红、不出包，带缺口原文（rc=${r}）" '[ $r = 1 ] && [[ "$o" == *"刷新停在 direct 阶段"* ]] && [[ "$o" == *"直连缺口：桩缺口 3 支"* ]]'
+ck "⑪ Android 直连库内容缺口（退 3）→ 打黄、照常出包、那行带缺口原文（rc=${r}）" '[ $r = 0 ] && [[ "$(ar)" == *"；🟡 1 项：这款游戏的着色器库没能编出来：安卓直连库没出（direct rc=3："*" 直连缺口：桩缺口 3 支）" ]]'
 rm -f $T/roots/.failed/acnh_android_extract.out; o=$(S2A_PACK_PLAT=android FAKE_FAIL=extract R); r=$?
-ck "⑪ Android 抽取出错（退 1）→ 红、不跑直连库、不出包（rc=${r}）" '[ $r = 1 ] && [[ "$o" == *"刷新停在 extract 阶段"* ]] && ! grep -q "^direct 起" $T/log'
+ck "⑪ Android 抽取出错（退 1）→ 打黄、不跑直连库、照常出包、副本进 .failed/（rc=${r}）" '[ $r = 0 ] && [[ "$(ar)" == *"；🟡 1 项：这款游戏的着色器库没能编出来：安卓直连库没出（extract rc=1：🔴 extract 桩失败）" ]] && ! grep -q "^direct 起" $T/log && [ -s $T/roots/.failed/acnh_android_extract.out ]'
 o=$(S2A_PACK_PLAT=android FAKE_DFAIL=extract R); r=$?
-ck "⑪ Android 抽取只坏直连那两份（退 3）→ 红带原因、不跑直连库（rc=${r}）" '[ $r = 1 ] && [[ "$o" == *"刷新停在 extract 阶段"* ]] && [[ "$o" == *"Unity 无类型树"* ]] && ! grep -q "^direct 起" $T/log'
+ck "⑪ Android 抽取只坏直连那两份（退 3）→ 打黄带原因、不跑直连库（rc=${r}）" '[ $r = 0 ] && [[ "$(ar)" == *"；🟡 1 项：这款游戏的着色器库没能编出来：安卓直连库没出（extract rc=3："*" 直连库失败：直连抽取失败（桩：Unity 无类型树））" ]] && ! grep -q "^direct 起" $T/log'
 # ⑪b 安卓不要 Xcode（12-04 走查 P2）：工具链解析换成必红的桩（打「🔴 打 iPhone 包的 Xcode 不能用」、返回 1，等于本机没装 Xcode）→
 #   安卓刷新照常退 0、各段照跑、阶段看不到 DEVELOPER_DIR；苹果路线照旧退 2。负对照：把 refresh.sh 的条件改回旧写法（Mac 上安卓也解析）→ 安卓退 2
 cp $T/repo/tools/toolchain.sh $T/toolchain.real; printf '#!/bin/bash\necho "🔴 打 iPhone 包的 Xcode 不能用：桩" >&2; return 1\n' > $T/repo/tools/toolchain.sh

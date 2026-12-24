@@ -208,7 +208,7 @@ namespace S2A.Services
 
             DeriveLanguages(given, nacp.Value);
 
-            Aoc.Register(gameDir);   // DLC：aoc.tsv 里的全部登记为已拥有（有数据的挂 aoc/<idx>/，仅授权的挂载时报红）
+            Aoc.Register(gameDir, ProgramId);   // DLC：aoc.tsv 里的全部登记为已拥有（有数据的挂 aoc/<idx>/，仅授权的挂载时报红）
 
             Saves.SelectUser(device);
             // 本地玩家（LocalPlayer.cs，#623）：游戏库里选的玩家定当前用户；没给玩家走旧规则——存档位置里记的用户号（SaveFolder.cs，审计 P1-162）。都在建存档之前
@@ -220,6 +220,7 @@ namespace S2A.Services
             if (requireSuccess) saveResult.ThrowIfFailure();
             Saves.Seed(device, applicationId);
             if (Saves.Dir() == null) SaveFolder.ReadIn(device, applicationId);   // 存档位置 SaveData：玩家放了新存档就读进来（SaveFolder.cs）；测试 / 导入种子局不读
+            if (Saves.Dir() == null) SaveFolder.ReadPendingImport(device, applicationId);   // 安卓：其他模拟器 / 工具的待读存档（S2A_SAVE_IMPORT_FOLDER，#3268）；其他平台没设环境变量 = 不动
             Native.Mark("服务：存档\0"u8);
 
             // Ryujinx 加载器原本做的显卡侧三步（FileSystemExtensions / ArmProcessContext）：着色器缓存按程序号、GPU 认得客体内存、宿主就绪

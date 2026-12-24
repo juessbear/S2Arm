@@ -12,6 +12,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -121,10 +122,13 @@ namespace S2A.DirectCompiler
             }
         }
 
-        public static byte[] Compile(byte[] requestUtf8)
+        public static byte[] Compile(byte[] requestUtf8) =>
+            Compile(requestUtf8 == null ? ReadOnlyMemory<byte>.Empty : new ReadOnlyMemory<byte>(requestUtf8));
+
+        public static byte[] Compile(ReadOnlyMemory<byte> requestUtf8)
         {
             // 诊断：拒收行带上请求 sha，真机上就能把拒收与同一条请求对上（不用另开请求落盘开关）。
-            _requestSha = Convert.ToHexStringLower(Sha256.HashData(requestUtf8));
+            _requestSha = Convert.ToHexStringLower(Sha256.HashData(requestUtf8.Span));
             using JsonDocument document = JsonStrict.Parse(requestUtf8, MaxRequestBytes);
             JsonElement root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
@@ -188,7 +192,6 @@ namespace S2A.DirectCompiler
             var allocator = new DirectAllocator(profile) { RequestKey = requestId };
             // 顶点存储拆分（宿主没有 vertexPipelineStoresAndAtomics、顶点段写存储）：计算版及其绑定 / 保留位；null = 不拆
             VertexComputePart vertexCompute = null;
-            var accessors = new List<DirectGpuAccessor>();
             var translated = new List<(DirectStage stage, ShaderProgram shader, DirectGpuAccessor accessor)>();
             IReadOnlyDictionary<int, int> linkMapVs = null, linkMapFs = null;
             using var context = new GpuContext(new ProfileOnlyRenderer(profile.TranslationCaps), new DirtyHacks(Array.Empty<ulong>()))
@@ -202,7 +205,6 @@ namespace S2A.DirectCompiler
                     DirectStage cs = program.StageOf("cs");
                     ValidateComputeControl(cs, program.Compute);
                     var accessor = new DirectGpuAccessor(profile, program, cs, 0, allocator, queries);
-                    accessors.Add(accessor);
                     ShaderProgram shader = DecodeCompute(cs, accessor).Translate();
                     int limit = profile.Caps.MaximumComputeSharedMemorySize;
                     if (shader.BinaryCode != null && program.Compute.SharedMemoryBytes > limit)
@@ -250,7 +252,7 @@ namespace S2A.DirectCompiler
                     {
                         if (pass == 1)
                         {
-                            contexts.Clear(); translated.Clear(); accessors.Clear(); queries.Clear();
+                            contexts.Clear(); translated.Clear(); queries.Clear();
                             allocator = new DirectAllocator(profile) { RequestKey = requestId };
                         }
                         foreach (var item in ordered)
@@ -258,7 +260,6 @@ namespace S2A.DirectCompiler
                             DirectStage stage = program.StageOf(item.name);
                             if (stage == null || (layerSelect != null && item.name == "gs")) continue;
                             var accessor = new DirectGpuAccessor(profile, program, stage, item.index, allocator, queries, linked);
-                            accessors.Add(accessor);
                             contexts.Add((stage, accessor, ShaderCache.DecodeGraphicsShader(accessor, TargetApi.Vulkan, StageFlags(stage), 0)));
                         }
                         if (layerSelect is (int loc, int comp) &&
@@ -296,10 +297,28 @@ namespace S2A.DirectCompiler
                 throw new DirectCompileException("TRANSLATION", error.GetType().Name + ": " + error.Message);
             }
 
-            foreach (DirectGpuAccessor accessor in accessors)
-                if (accessor.Diagnostics.Count != 0)
-                    throw new DirectCompileException("TRANSLATION_DIAGNOSTIC",
-                        accessor.Diagnostics[0] + " (stage " + accessorStage(accessor, translated) + ")");
+            // 池表哨兵槽 0xff：偏移 0 = 内存池表（只读绑定，数据区由物理指针降级后写入），偏移 1 = 写日志位图（可写）。
+            //   纯读程序只有池表；有写（Store / 原子）的程序两表齐全。表个数、标志不对仍按诊断拒收，不靠日志猜来源。
+            //   原始指针还须由安卓消费端逐条验证并降为表内偏移。
+            const string rawPrefix = "Global memory operation \"";
+            const string rawSuffix = "\" traced to no storage buffer: it goes through the memory pool table.";
+            foreach (var (stage, shader, accessor) in translated)
+            {
+                if (accessor.Diagnostics.Count == 0) continue;
+                var tables = shader.Info.SBuffers.Where(b => b.SbCbSlot == 0xff).ToArray();
+                int maps = tables.Count(b => b.SbCbOffset == 0 && (b.Flags & BufferUsageFlags.Write) == 0);
+                int logs = tables.Count(b => b.SbCbOffset == 1 && (b.Flags & BufferUsageFlags.Write) != 0);
+                bool poolReady = maps == 1 && tables.Length == 1 + logs && logs <= 1;
+                string diagnostic = accessor.Diagnostics.FirstOrDefault(m =>
+                {
+                    if (!poolReady || !m.StartsWith(rawPrefix, StringComparison.Ordinal) ||
+                        !m.EndsWith(rawSuffix, StringComparison.Ordinal)) return true;
+                    string op = m.Substring(rawPrefix.Length, m.Length - rawPrefix.Length - rawSuffix.Length);
+                    return op != "Load" && logs != 1;   // 写 / 原子必须带写日志绑定
+                });
+                if (diagnostic != null)
+                    throw new DirectCompileException("TRANSLATION_DIAGNOSTIC", diagnostic + " (stage " + stage.Stage + ")");
+            }
 
             // NVN 高级混合（颜色目标 0）：请求带事实、片元形状认得时，加目标快照、在片元收尾按公式自算（DirectAdvancedBlend）。
             //   认不出不占绑定号：程序照常出、不带快照，回放按普通混合画并具名记账。不带事实的程序一字不动
@@ -355,9 +374,6 @@ namespace S2A.DirectCompiler
                     $"does not match control {x}x{y}x{z} shared {aligned}");
         }
 
-        private static string accessorStage(DirectGpuAccessor accessor, List<(DirectStage stage, ShaderProgram shader, DirectGpuAccessor accessor)> translated) =>
-            translated.FirstOrDefault(t => ReferenceEquals(t.accessor, accessor)).stage?.Stage ?? "?";
-
         private static void ValidateSpirv(DirectStage stage, ShaderProgram shader, DirectGpuAccessor accessor,
             DirectAllocator allocator, DirectProfile profile, bool kindCheck, bool rejectViewportArray)
         {
@@ -391,13 +407,7 @@ namespace S2A.DirectCompiler
                     throw new DirectCompileException("UNSUPPORTED_PROGRAM", stage.Stage + ": viewport arrays are not implemented");
                 if (opcode == 15 && count >= 4)
                 {
-                    int nameStart = i + 3;
-                    int chars = (count - 3) * 4;
-                    byte[] raw = new byte[chars];
-                    Buffer.BlockCopy(words, nameStart * 4, raw, 0, chars);
-                    int end = Array.IndexOf(raw, (byte)0);
-                    string name = System.Text.Encoding.UTF8.GetString(raw, 0, end < 0 ? chars : end);
-                    if (name == "main") entry = true;
+                    if (SpirvReflection.DecodeUtf8WordString(words, i + 3, count - 3) == "main") entry = true;
                 }
                 instructionEnd = i + count;
                 i += count;
@@ -407,27 +417,37 @@ namespace S2A.DirectCompiler
                 throw new DirectCompileException("SPIRV_INVALID", stage.Stage + ": trailing words after the instruction stream");
             if (!entry)
                 throw new DirectCompileException("SPIRV_INVALID", stage.Stage + ": no main entry point");
-            foreach (SharedDescriptor pair in SpirvReflection.Descriptors(words))
+            List<SharedDescriptor> descriptors = SpirvReflection.DescriptorsList(words);
+            var stageBindings = new Dictionary<(int Set, int Binding), DirectBinding>(allocator.Bindings.Count);
+            foreach (DirectBinding b in allocator.Bindings)
             {
+                if (b.Stage == stage.Stage || b.Stage == "program")
+                    stageBindings.TryAdd((b.Set, b.Binding), b);
+            }
+            var descriptorKeys = new HashSet<(int Set, int Binding)>(descriptors.Count);
+            foreach (SharedDescriptor pair in descriptors)
+            {
+                descriptorKeys.Add((pair.Set, pair.Binding));
                 if (pair.Set < 0 || pair.Set > 3)
                     throw new DirectCompileException("SPIRV_INVALID", stage.Stage + ": descriptor set " + pair.Set + " outside 0..3");
                 if (pair.Set == 0 && pair.Binding == 0) continue;   // support buffer
-                DirectBinding src = allocator.Bindings.FirstOrDefault(b => b.Set == pair.Set && b.Binding == pair.Binding &&
-                                                                          (b.Stage == stage.Stage || b.Stage == "program"));
-                if (src == null)
+                if (!stageBindings.TryGetValue((pair.Set, pair.Binding), out DirectBinding src))
                     throw new DirectCompileException("SPIRV_INVALID",
                         stage.Stage + ": SPIR-V descriptor " + pair.Set + ":" + pair.Binding + " has no allocator source");
                 // 只在“两边都明确”时比对描述符种类：UBO 是 Uniform(2)，纹理/图像是 UniformConstant(0)。
                 // 之前只比对 set/binding 是否存在，类型错要到设备上建管线才暴露（驱动只报一个符号名）。
                 SpirvReflection.CheckDescriptorKind(stage.Stage, pair, src.Kind, kindCheck);
             }
-            foreach (DirectBinding binding in allocator.Bindings.Where(b => b.Kind != "support" &&
-                                                                             (b.Stage == stage.Stage || b.Stage == "program")))
+            if (shader.Info != null)
             {
-                bool present = SpirvReflection.Descriptors(words).Any(d => d.Set == binding.Set && d.Binding == binding.Binding);
-                if (!present && shader.Info != null)
-                    throw new DirectCompileException("SPIRV_INVALID",
-                        stage.Stage + ": reflected binding " + binding.Set + ":" + binding.Binding + " is absent from SPIR-V");
+                foreach (DirectBinding binding in allocator.Bindings)
+                {
+                    if (binding.Kind == "support" || (binding.Stage != stage.Stage && binding.Stage != "program"))
+                        continue;
+                    if (!descriptorKeys.Contains((binding.Set, binding.Binding)))
+                        throw new DirectCompileException("SPIRV_INVALID",
+                            stage.Stage + ": reflected binding " + binding.Set + ":" + binding.Binding + " is absent from SPIR-V");
+                }
             }
         }
 
@@ -520,17 +540,19 @@ namespace S2A.DirectCompiler
                 // 整池数组：翻译器对追不到槽的句柄（算术 / 共享内存 / 全局内存 / phi 汇合拼出的）回退成按池编号读的两个数组
                 //   （compat BindlessElimination：贴图数组长 = max(2, 贴图池长)、采样器数组（类型 None）长 = max(2, 采样器池长)，
                 //   句柄 PackOffsets(0, 0, Direct) = 0x40000000、cbuf 0）。这不是从 c0 / c2 读句柄，不需要逐句柄事实；宿主按 NVN 池建快照绑整表。
-                //   只认长度恰好等于请求里的池长的那一对（别的 cbuf 0 数组照旧走下面的拒绝），贴图缓冲不在池里（按槽绑）
-                if (binding.Kind == "texture" && binding.Source == "texture" && resolved.CbufSlot == 0 &&
+                //   只认长度恰好等于请求里的池长的那一对（别的 cbuf 0 数组照旧走下面的拒绝）；纹素缓冲回退记成 pool = "buffer-texture"
+                //   （宿主按 UNIFORM_TEXEL_BUFFER 整池绑定，其余仍按普通贴图池 / 采样器池）
+                if (binding.Kind == "texture" && (binding.Source == "texture" || binding.Source == "buffer-texture") && resolved.CbufSlot == 0 &&
                     resolved.HandleIndex == TextureHandle.PackOffsets(0, 0, TextureHandleType.Direct) &&
                     resolved.ArrayLength > 1 && binding.Count == resolved.ArrayLength)
                 {
                     bool sampPool = (resolved.Type & SamplerType.Mask) == SamplerType.None;
+                    bool tbufPool = (resolved.Type & SamplerType.Mask) == SamplerType.TextureBuffer;
                     int poolLength = Math.Max(2, sampPool ? entry.accessor.SamplerPoolLength : entry.accessor.TexturePoolLength);
                     // 布局项的 count 是 16 位，且要多一项表尾 dummy（nvn_backend.h nvn_gpu_pool_*）：池长到 0xffff 及以上表达不了，落到下面照旧具名拒
                     if (resolved.ArrayLength == poolLength && poolLength < 0xffff)
                     {
-                        binding.Pool = sampPool ? "sampler" : "texture";
+                        binding.Pool = sampPool ? "sampler" : tbufPool ? "buffer-texture" : "texture";
                         binding.Slot = -1;
                         continue;
                     }
@@ -588,7 +610,7 @@ namespace S2A.DirectCompiler
                 if (binding.Kind == "texture" && !resolved.Separate &&
                     entry.accessor.TrySeparateUbo(resolved.HandleIndex, resolved.CbufSlot, out int sepTexWord, out int sepTexCbuf, out int sepSampWord, out int sepSampCbuf))
                 {
-                    // D-H78E（#2931）：类型 1 句柄两半都在游戏 UBO。结果给 uboHandle {slot, offset, pair{slot, offset, sid:false}} + sampler {source:ubo, handle: 同一对}：
+                    // D-H78E（#2931）：类型 1 句柄两半都在游戏 UBO。结果给 uboHandle {slot, offset, pair{slot, offset, sid:false}} + sampler（非纹素缓冲时）：
                     //   宿主解析（nvn_vk_program_result.c ubo_texture_parse，离线库同一种写法）与回放（rp_draw.c ubo_packed）读两个字相或，
                     //   贴图号 = 低 20 位、采样器号 = 高 12 位，同 Ryujinx ReadPackedId。没有 slot / samp_slot / constSampler。数组具名报未接。
                     if (binding.Count != 1 || resolved.ArrayLength > 1)
@@ -600,18 +622,66 @@ namespace S2A.DirectCompiler
                     binding.UboOffset = sepTexWord * 4;
                     binding.UboSamplerSlot = sepSampCbuf - UserUboFirstCbuf;
                     binding.UboSamplerOffset = sepSampWord * 4;
+                    binding.UboSamplerSid = false;
                     continue;
+                }
+                if (binding.Kind == "texture" && !resolved.Separate &&
+                    entry.accessor.TrySeparateC2Ubo(resolved.HandleIndex, resolved.CbufSlot, out int mixTexWord, out int mixSampWord, out int mixSampCbuf, out bool mixSid))
+                {
+                    // #3457：类型 1 / 2 句柄，贴图半在 c2 分离贴图表、采样器半在游戏 UBO（DirectGpuAccessor.TrySeparateC2Ubo）。结果给 slot = 贴图字
+                    //   （宿主取分离贴图槽 128 + (字 − 90) / 2）+ sampler {source: ubo, handle {slot = 采样器 NVN UBO 号, offset = 字 × 4, sid}}；
+                    //   回放读 UBO 那个字当采样器半（类型 2 左移 20），与贴图字相或取高 12 位 = 采样器号（Ryujinx ReadPackedId）。数组具名报未接。
+                    if (binding.Count != 1 || resolved.ArrayLength > 1)
+                        throw new DirectCompileException("UNSUPPORTED_PROGRAM",
+                            WithHandleDetail(binding.Stage + ": texture handle from cbuf slot " + resolved.CbufSlot + " is not implemented (separate sampler array)",
+                                HandleDetailFields(allocator, binding, resolved, messageHasShape: false)));
+                    binding.Slot = mixTexWord;
+                    binding.UboSamplerSlot = mixSampCbuf - UserUboFirstCbuf;
+                    binding.UboSamplerOffset = mixSampWord * 4;
+                    binding.UboSamplerSid = mixSid;
+                    continue;
+                }
+                if (resolved.CbufSlot >= 0)
+                {
+                    (int w0, int w1, TextureHandleType hType) = TextureHandle.UnpackOffsets(resolved.HandleIndex);
+                    if (hType == TextureHandleType.SeparateSamplerHandle || hType == TextureHandleType.SeparateSamplerId)
+                    {
+                        (int cb0, int cb1) = TextureHandle.UnpackSlots(resolved.CbufSlot, -1);
+                        if (cb0 >= UserUboFirstCbuf && cb0 <= UserUboLastCbuf &&
+                            cb1 >= UserUboFirstCbuf && cb1 <= UserUboLastCbuf)
+                        {
+                            string shape = binding.Kind != "texture" ? "image" :
+                                resolved.Separate ? "separate" : binding.Count != 1 || resolved.ArrayLength > 1 ? "array" : null;
+                            if (shape != null)
+                                throw new DirectCompileException("UNSUPPORTED_PROGRAM",
+                                    WithHandleDetail(binding.Stage + ": texture handle from cbuf slot " + resolved.CbufSlot + " is not implemented (" + shape + ")",
+                                        HandleDetailFields(allocator, binding, resolved, messageHasShape: false)));
+                            binding.Slot = -1;
+                            binding.UboSlot = cb0 - UserUboFirstCbuf;
+                            binding.UboOffset = w0 * 4;
+                            binding.UboSamplerSlot = cb1 - UserUboFirstCbuf;
+                            binding.UboSamplerOffset = w1 * 4;
+                            binding.UboSamplerSid = hType == TextureHandleType.SeparateSamplerId;
+                            continue;
+                        }
+                    }
                 }
                 if (resolved.CbufSlot >= UserUboFirstCbuf && resolved.CbufSlot <= UserUboLastCbuf)
                 {
                     // 句柄在游戏自己的 UBO 里（#999 第 2 片）：照 Ryujinx（TextureBindingsManager 每笔读绑定 UBO 当时的句柄字）
-                    //   与 iOS NVN_RB_TEXU，结果给 uboSlot（NVN UBO 号 = cbuf − 3，同存储绑定的 uboSlot）和 uboOffset（句柄字的字节偏移
+                    //   与 iOS NVN_RB_TEXU / TBUFU，结果给 uboSlot（NVN UBO 号 = cbuf − 3，同存储绑定的 uboSlot）和 uboOffset（句柄字的字节偏移
                     //   = HandleIndex × 4），不给 slot（slot 只指 c2 句柄表 / 组合槽）。回放在绑定时读当时的 UBO 字解出贴图号 / 采样器号。
                     //   编译期事实是这个 (stage, handle, cbufSlot) 的精确事实（NeedTexture 不借组合槽事实，缺就 MISSING_FACT）。
-                    //   只接单个、非分离的采样贴图；分离对（第 4 片）、句柄数组（第 5 片）、贴图缓冲、图像仍如实报未接。
-                    string shape = binding.Kind != "texture" ? "image" : binding.Source == "buffer-texture" ? "buffer texture" :
-                        resolved.Separate ? "separate" : binding.Count != 1 || resolved.ArrayLength > 1 ? "array" :
-                        resolved.HandleIndex < 0 || (long)resolved.HandleIndex * 4 + 4 > UserUboMaxBytes ? "offset outside 64 KiB" : null;
+                    //   贴图数组（BindlessToArray 把 UBO 里按运行时下标取的句柄变成的数组，第 5 片，火纹角色 / 战斗着色器）：
+                    //   元素 k 的 32 位组合句柄在 uboOffset + 8k；同一份 uboSlot / uboOffset / count 结果，回放逐项读 UBO 绑数组。
+                    //   单个纹素缓冲（NVN_RB_TBUFU）同单个贴图；分离对（第 4 片）、纹素缓冲数组、图像仍如实报未接。
+                    bool uboArrayShape = binding.Kind == "texture" && !resolved.Separate && binding.Source == "texture" &&
+                                         resolved.ArrayLength > 1 && binding.Count == resolved.ArrayLength && resolved.HandleIndex >= 0;
+                    long uboArrayBytes = (long)resolved.HandleIndex * 4 + (uboArrayShape ? 8L * resolved.ArrayLength : 4);
+                    string shape = binding.Kind != "texture" ? "image" :
+                        resolved.Separate ? "separate" :
+                        !uboArrayShape && (binding.Count != 1 || resolved.ArrayLength > 1) ? "array" :
+                        resolved.HandleIndex < 0 || uboArrayBytes > UserUboMaxBytes ? "offset outside 64 KiB" : null;
                     if (shape != null)
                         throw new DirectCompileException("UNSUPPORTED_PROGRAM",
                             WithHandleDetail(binding.Stage + ": texture handle from cbuf slot " + resolved.CbufSlot + " is not implemented (" + shape + ")",
@@ -752,7 +822,7 @@ namespace S2A.DirectCompiler
                 // NVN2：地址在推常量槽 k = c[24 + k] 的 cbOffset 处（{8 字节地址, 4 字节大小}，同 Dsh.cs sbuf_push / iOS nvn_refl.h SBUFQ）。
                 //   不是用户 UBO：原先落进下一支成 uboSlot 21..28，安卓按 UBO 槽 < 16 具名拒。结果里写 pushSlot / pushOffset（见 WriteContent）
             }
-            else if (binding.CbSlot >= 3)
+            else if (binding.CbSlot >= 3 && binding.CbSlot != 0xff)
             {
                 binding.UboSlot = binding.CbSlot - 3;
                 binding.UboOffset = off;
@@ -833,7 +903,7 @@ namespace S2A.DirectCompiler
                 if (binding.Kind == "spill") writer.WriteNumber("bytesPerGroup", binding.SpillBytesPerGroup);
                 if (binding.Kind == "texture" && binding.UboSlot >= 0 && binding.UboSamplerSlot >= 0)
                 {
-                    // 类型 1 两半都在游戏 UBO（ResolvePoolSlots，D-H78E）：贴图字 + 采样器字相或成打包句柄，采样器取同一对的高 12 位
+                    // 类型 1/2 两半都在游戏 UBO（ResolvePoolSlots，D-H78E）：贴图字 + 采样器字相或成打包句柄，非纹素缓冲时采样器取同一对的高 12 位
                     void Handle()
                     {
                         writer.WriteNumber("slot", binding.UboSlot);
@@ -841,18 +911,37 @@ namespace S2A.DirectCompiler
                         writer.WriteStartObject("pair");
                         writer.WriteNumber("slot", binding.UboSamplerSlot);
                         writer.WriteNumber("offset", binding.UboSamplerOffset);
-                        writer.WriteBoolean("sid", false);
+                        writer.WriteBoolean("sid", binding.UboSamplerSid);
                         writer.WriteEndObject();
                     }
                     writer.WriteStartObject("uboHandle");
                     Handle();
                     writer.WriteEndObject();
-                    writer.WriteStartObject("sampler");
-                    writer.WriteString("source", "ubo");
-                    writer.WriteStartObject("handle");
-                    Handle();
-                    writer.WriteEndObject();
-                    writer.WriteEndObject();
+                    if (binding.Source != "buffer-texture")
+                    {
+                        writer.WriteStartObject("sampler");
+                        writer.WriteString("source", "ubo");
+                        writer.WriteStartObject("handle");
+                        Handle();
+                        writer.WriteEndObject();
+                        writer.WriteEndObject();
+                    }
+                }
+                else if (binding.Kind == "texture" && binding.Slot >= 0 && binding.UboSamplerSlot >= 0)
+                {
+                    // #3457：贴图在 c2 分离贴图表（上面已写 slot）、采样器半在游戏 UBO：只多一个 sampler 对象（同 uboHandle 写法里的 sampler），
+                    //   宿主（nvn_vk_program_result.c ubo_texture_parse）收成「贴图槽 128 + k、采样器取 UBO 字」；纹素缓冲不用采样器，不写
+                    if (binding.Source != "buffer-texture")
+                    {
+                        writer.WriteStartObject("sampler");
+                        writer.WriteString("source", "ubo");
+                        writer.WriteStartObject("handle");
+                        writer.WriteNumber("slot", binding.UboSamplerSlot);
+                        writer.WriteNumber("offset", binding.UboSamplerOffset);
+                        writer.WriteBoolean("sid", binding.UboSamplerSid);
+                        writer.WriteEndObject();
+                        writer.WriteEndObject();
+                    }
                 }
                 else if (binding.Kind == "texture" && binding.UboSlot >= 0)
                 {
@@ -1198,15 +1287,34 @@ namespace S2A.DirectCompiler
             }
         }
 
-        public static IEnumerable<SharedDescriptor> Descriptors(uint[] words)
+        internal static string DecodeUtf8WordString(uint[] words, int wordStart, int wordCount)
         {
+            if (wordCount <= 0) return string.Empty;
+            if (BitConverter.IsLittleEndian)
+            {
+                ReadOnlySpan<byte> bytes = MemoryMarshal.AsBytes(words.AsSpan(wordStart, wordCount));
+                int end = bytes.IndexOf((byte)0);
+                return Encoding.UTF8.GetString(end < 0 ? bytes : bytes.Slice(0, end));
+            }
+            int chars = wordCount * 4;
+            var raw = new byte[chars];
+            Buffer.BlockCopy(words, wordStart * 4, raw, 0, chars);
+            int nul = Array.IndexOf(raw, (byte)0);
+            return Encoding.UTF8.GetString(raw, 0, nul < 0 ? chars : nul);
+        }
+
+        public static IEnumerable<SharedDescriptor> Descriptors(uint[] words) => DescriptorsList(words);
+
+        internal static List<SharedDescriptor> DescriptorsList(uint[] words)
+        {
+            var result = new List<SharedDescriptor>();
             var decorations = new Dictionary<uint, (int set, int binding)>();
             var variables = new List<(uint id, int storage)>();
             var names = new Dictionary<uint, string>();
             for (int i = 5; i < words.Length;)
             {
                 int count = (int)(words[i] >> 16), opcode = (int)(words[i] & 0xFFFF);
-                if (count == 0 || i + count > words.Length) yield break;
+                if (count == 0 || i + count > words.Length) return result;
                 if (opcode == 71 && count >= 4)
                 {
                     uint target = words[i + 1];
@@ -1227,20 +1335,16 @@ namespace S2A.DirectCompiler
                 else if (opcode == 5 && count >= 3)
                 {
                     // OpName: target id + 字符串（驱动报错里的符号名就是它，例如 fp_c1）
-                    uint target = words[i + 1];
-                    int chars = (count - 2) * 4;
-                    var raw = new byte[chars];
-                    Buffer.BlockCopy(words, (i + 2) * 4, raw, 0, chars);
-                    int end = Array.IndexOf(raw, (byte)0);
-                    names[target] = System.Text.Encoding.UTF8.GetString(raw, 0, end < 0 ? chars : end);
+                    names[words[i + 1]] = DecodeUtf8WordString(words, i + 2, count - 2);
                 }
                 i += count;
             }
-            var seen = new HashSet<(int, int)>();
+            var seen = new HashSet<(int, int)>(variables.Count);
             foreach (var v in variables)
                 if (decorations.TryGetValue(v.id, out var entry) && seen.Add((entry.set, entry.binding)))
-                    yield return new SharedDescriptor(entry.set, entry.binding, v.storage,
-                                                      names.TryGetValue(v.id, out var nm) ? nm : null);
+                    result.Add(new SharedDescriptor(entry.set, entry.binding, v.storage,
+                                                    names.TryGetValue(v.id, out var nm) ? nm : null));
+            return result;
         }
     }
 

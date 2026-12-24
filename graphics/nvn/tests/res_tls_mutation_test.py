@@ -5,9 +5,11 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
-import tempfile
 
 from rp_rec_mutation_test import CORE, FLAGS, REPO, WEAK
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
+import cc_cache  # noqa: E402  变异源文件固定目录（cc_cache.fixed_src_dir：编译缓存的键含源文件路径，临时目录次次不命中）
 
 RES = "graphics/nvn/replay/rp_res.c"
 TESTS = Path("graphics/nvn/tests")
@@ -34,7 +36,7 @@ MUTANTS = (
      "_Alignas(64) static struct rp_res_tls g_rtls;", "thread-initial"),
     ("视图槽未解码", "e->slot = tl->vm_slot_plus_one - 1;", "e->slot = tl->vm_slot_plus_one;", "registered-slot"),
     ("视图槽未编码", "tl->vm_slot_plus_one = slot + 1;", "tl->vm_slot_plus_one = slot;", "ring-slot"),
-    ("声明位置未编码", "g_rtls.decl_stage_not = ~stage;", "g_rtls.decl_stage_not = stage;", "thread-location"),
+    ("声明位置未编码", "tl->decl_stage_not = ~stage;", "tl->decl_stage_not = stage;", "thread-location"),
 )
 
 
@@ -46,6 +48,8 @@ def main():
     args = parser.parse_args()
     extra = ["-fsanitize=" + args.sanitizer, "-fno-omit-frame-pointer"] if args.sanitizer else []
     flags = [*FLAGS, *extra, "-Werror"]
+    if not args.baseline:
+        flags += ["-DS2A_REPLAY_LINKED=1"]
     code = subprocess.check_output(["git", "show", f"{args.baseline}:{RES}"], cwd=REPO, text=True) if args.baseline else (REPO / RES).read_text()
     old = ("g_vm_slot", "g_decl_at.stage", "g_decl_at.slot", "t_pin", "g_vm")
     new = ("g_rtls.vm_slot_plus_one - 1", "~g_rtls.decl_stage_not", "~g_rtls.decl_slot_not", "g_rtls.pin", "g_rtls.vm")
@@ -56,7 +60,7 @@ def main():
         args.emit_probe.write_text(code + "\n" + probe)
         return
 
-    with tempfile.TemporaryDirectory(prefix="res_tls_") as temp:
+    with cc_cache.fixed_src_dir('res_tls') as temp:
         work = Path(temp)
         others = [TESTS / "t_res_tls.c", TESTS / "nvn_clear_view_unused.c", *(f for f in CORE if f != RES)]
         objs = []

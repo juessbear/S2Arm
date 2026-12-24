@@ -640,6 +640,20 @@ class NextTargetTests(unittest.TestCase):
 class LaunchArgsTests(unittest.TestCase):
     # 11-02 beta.3 走查：`--control --data-root <目录>` 让 <目录> 落单被 macOS 当成要打开的文件，App 不建窗口。期望：数据目录是一个整体参数，没有落单的路径
     def test_data_root_is_one_token(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HEAVY_HELD_BY", None)   # 在重活锁里跑本单测时环境里带着持锁标记，这里核的是不带标记的形状
+            self._data_root_is_one_token()
+
+    # 12-22 持锁标记：环境里有 HEAVY_HELD_BY=<数字> → open --env 带进 App（经 LaunchServices 起的 App 不继承环境）；不是纯数字 → 不带
+    def test_held_marker_passed_with_open_env(self):
+        with mock.patch.object(ctl, "WINDOWS", False), mock.patch.object(ctl, "LINUX", False):
+            with mock.patch.dict(os.environ, {"HEAVY_HELD_BY": "4242"}):
+                self.assertEqual(ctl.launch_args("/A/S2Arm.app", root="/d", custom=False),
+                                 ["open", "-g", "--env", "HEAVY_HELD_BY=4242", "/A/S2Arm.app", "--args", "--control"])
+            with mock.patch.dict(os.environ, {"HEAVY_HELD_BY": "42 x"}):
+                self.assertEqual(ctl.launch_args("/A/S2Arm.app", root="/d", custom=False), ["open", "-g", "/A/S2Arm.app", "--args", "--control"])
+
+    def _data_root_is_one_token(self):
         args = ctl.launch_args("/A/S2Arm.app", root="/d/数据 目录", custom=True)
         self.assertEqual(args, ["open", "-g", "/A/S2Arm.app", "--args", "--control", "--data-root=/d/数据 目录"])
         self.assertTrue(all(a.startswith("-") for a in args[3:]))
@@ -959,6 +973,10 @@ class BatchCommandTests(unittest.TestCase):
                                                                  {"gameId": "0100B", "platforms": ["iphone"]}], "location": "/tmp/包"}))
         self.assertEqual(code, 0)
         self.assertIn("甲：mac completed；iphone completed", text)
+        calls, code, _ = self.run_batch(["0100a:mac,iphone,android", "0100b:android"], {"total": 2, "completed": 2, "failed": 0})
+        self.assertEqual(calls[0], ("POST", "/batch", {"games": [{"gameId": "0100A", "platforms": ["mac", "iphone", "android"]},
+                                                                 {"gameId": "0100B", "platforms": ["android"]}]}))
+        self.assertEqual(code, 0)
         _, code, _ = self.run_batch(["0100a"], {"total": 1, "completed": 0, "failed": 1})
         self.assertEqual(code, 1)
 
@@ -1050,13 +1068,13 @@ rec.update(state=final, ended=time.time()); w()
         return r.exception.code, out.getvalue(), time.time() - t0
 
     def test_stuck_control_job_completes(self):
+        # 控制口卡住时按作业记录判到终态就返回：code == 0 即证明（等满上限返回的是「N 秒内没结束」字串），不再看墙钟
         proc = self.job(3)
-        code, out, took = self.run_wait()
+        code, out, _ = self.run_wait()
         proc.wait()
         self.assertEqual(code, 0, out)
         self.assertIn("控制口没应答", out)
         self.assertIn("completed", out)
-        self.assertLess(took, 20)
 
     def test_stuck_control_job_process_gone_fails(self):
         proc = self.job(2, final=None)

@@ -29,6 +29,19 @@ has_file() { [ -f "runtime/tests/t_$1.c" ] || [ -f "runtime/tests/t_$1.m" ] || [
 #   先看文件（便宜），对不上才取一次 make 数据库
 is_target() { [ -n "${MPK:-}" ] || MPK=" $(make -pn 2> /dev/null | grep -oE '^native-test-[a-z_0-9]+' | sed 's/^native-test-//' | sort -u | tr '\n' ' ') "; case $MPK in *" $1 "*) return 0;; esac; return 1; }
 is_key() { has_file "$1" || [ -f "runtime/tests/mk/$1.mk" ] || is_target "$1"; }
+# Mac / Linux 分跑（12-20 门禁提速）：能在 Linux 上跑的组只登记在 runtime/linux_groups.txt 这一份清单里（一行一组，# 起注释），
+#   门禁步表不抄组名：NATIVE_GATE_PART=linux 只跑清单里的组（同 GATE_ONLY，不构建宿主）；NATIVE_GATE_PART=mac 跳过清单里的组（并进 GATE_SKIP，宿主照常构建）。
+#   清单与两边目标是否对得上由 tests/linux_groups_test.sh 核
+LGF=runtime/linux_groups.txt
+lin_groups() { sed 's/#.*//' "$LGF" | tr -s ' \t' '\n' | grep -v '^$'; }
+case ${NATIVE_GATE_PART:-} in
+  '') ;;
+  linux|mac) [ -s "$LGF" ] && [ -n "$(lin_groups)" ] || { echo "原生层：NATIVE_GATE_PART=${NATIVE_GATE_PART} 但 $LGF 没有或是空的 → 红"; exit 1; }
+    if [ "$NATIVE_GATE_PART" = linux ]; then [ -z "${GATE_ONLY:-}" ] || { echo "原生层：NATIVE_GATE_PART=linux 与 GATE_ONLY 不能同时给 → 红"; exit 1; }
+      GATE_ONLY=$(lin_groups | tr '\n' ' ')
+    else GATE_SKIP="${GATE_SKIP:-} $(lin_groups | tr '\n' ' ')"; fi;;
+  *) echo "原生层：NATIVE_GATE_PART=${NATIVE_GATE_PART} 不认识（只认 linux / mac）→ 红"; exit 1;;
+esac
 for k in ${GATE_SKIP:-} ${GATE_ONLY:-}; do is_key "$k" || { echo "原生层：子项键 $k 在 runtime/tests 或 graphics/nvn/tests 下没有对应的 C / Objective-C 单测，make 里也没有 native-test-$k 目标 → 红"; exit 1; }; done
 # 跑一组并判：绿 → G+1；红 → R+1、记「键 原因」进 WHY、把细节行攒进 DET
 G=0; R=0; WHY=; DET=; TM=; BON=0; TC=
@@ -41,10 +54,11 @@ J=${NATIVE_GATE_J:-${S2A_CPU_GATE:-$(( $(sysctl -n hw.ncpu 2> /dev/null || nproc
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/s2a_native_gate_XXXXXX"); trap 'rm -rf "$OUT"' EXIT
 # 整步被外面停掉（门禁无进展看门狗、步时限发 TERM）时先说清还有哪几组在跑、各跑了多久、输出尾巴，再退：原先 EXIT 只删临时目录，
 #   11-19 两轮「挂死：连续 300 秒无进展」的红里看不出是哪一组挂住（每组本有 GT 秒时限，看门狗先到说明那组的进程收不掉）
+mono() { local u; if read -r u _ < /proc/uptime 2> /dev/null; then echo "${u%%.*}"; else echo "$SECONDS"; fi; }   # 单调钟整秒（同 tools/gate.sh，12-22：WSL 墙钟约每 33 秒被校快 2 秒，date / SECONDS 量的时长凭空多出来）；没有 /proc/uptime（Mac）退回 SECONDS
 hung_report() {
   local f k n=0
   for f in "$OUT"/*.start; do [ -e "$f" ] || continue; k=${f##*/}; k=${k%.start}; [ -f "$OUT/$k.rc" ] && continue
-    n=$((n + 1)); echo "✗ 组 ${k}：被停时还在跑（已 $(( $(date +%s) - $(cat "$f") )) 秒），输出尾部："; tail -8 "$OUT/$k.out" 2> /dev/null | sed 's/^/    /'; done
+    n=$((n + 1)); echo "✗ 组 ${k}：被停时还在跑（已 $(( $(mono) - $(cat "$f") )) 秒），输出尾部："; tail -8 "$OUT/$k.out" 2> /dev/null | sed 's/^/    /'; done
   [ $n = 0 ] && echo "被停时没有在跑的组（停在组外：前置构建 / 判定 / 记耗时）"
 }
 trap 'echo "原生层单测钩子被停（信号）：$(date +%T)"; hung_report; exit 143' TERM INT
@@ -79,7 +93,7 @@ MP=; { [ -z "${GATE_ONLY:-}" ] || [ "${GATE_BUILD_ONLY:-}" = 1 ]; } && MP=$(make
 exec_group() {   # exec_group <键>：跑一组，输出 / 退出码 / 秒数写进 $OUT
   local k=$1 t0=$SECONDS rc
   export GATE2_ITEM_TAG="rtgrp:$k"   # gate2 实读按组归（12-06 补学分组）：本组 make 及其子进程的 Python 读带组标签
-  date +%s > "$OUT/$k.start"; times > "$OUT/$k.c0"
+  mono > "$OUT/$k.start"; times > "$OUT/$k.c0"
   if [ "${GATE_BUILD_ONLY:-}" = 1 ]; then   # 只编：规则照常编 / 链，「运行单测程序」那一行由 tools/build_only_shell.sh 跳过（多数组在规则里才编，没有先决目标可单独构建）
     NVN_TEST_PREBUILT=${NVN_TEST_PREBUILT:-} timeout -k 15 "$((GT * GHX))" make -s "native-test-$k" SHELL="$PWD/tools/build_only_shell.sh" > "$OUT/$k.out" 2>&1; rc=$?
     times > "$OUT/$k.c1"; echo "$rc $((SECONDS - t0)) $(cpu_delta "$OUT/$k.c0" "$OUT/$k.c1")" > "$OUT/$k.rc"; return; fi
@@ -125,7 +139,13 @@ judge() {   # judge <键>：按 $OUT 里这一组的结果判，绿 G+1 / 红 R+
   #   本机连跑 120 次复现不出，查不下去）。留到本树 build/tests/gate_red/，每组只留最近 5 份，路径写进细节
   local keep="${S2A_GATE_RED_KEEP:-build/tests/gate_red}" kf=
   if mkdir -p "$keep" 2> /dev/null; then kf="$keep/$k.$(date +%m%d-%H%M%S).$$.out"; cp "$OUT/$k.out" "$kf" 2> /dev/null || kf=
-    ls -t "$keep/$k".*.out 2> /dev/null | tail -n +6 | while read -r old; do rm -f "$old"; done; fi
+    ls -t "$keep/$k".*.out 2> /dev/null | tail -n +6 | while read -r old; do rm -f "$old"; done
+    # 挂死取证的整份调用栈也留（12-15 nvn_vppack 挂死：栈只在 $OUT/<组>.ns/ 里，门禁一退就随 $OUT 删掉，细节里只有前 2 KB，
+    #   4 个进程只看到 3 个，卡在哪个子进程查不到）。与整份输出同名、后缀 .stacks.log，同样每组只留最近 5 份
+    local sf2 ks; for sf2 in "$OUT/$k.ns"/nostall_stacks.*.log; do [ -f "$sf2" ] || continue
+      ks="${kf%.out}.stacks.log"; [ -n "$kf" ] || ks="$keep/$k.$(date +%m%d-%H%M%S).$$.stacks.log"
+      cat "$sf2" >> "$ks" 2> /dev/null && d="$d"$'\n'"（整份调用栈：$(cd "$(dirname "$ks")" && pwd)/$(basename "$ks")）"; done
+    ls -t "$keep/$k".*.stacks.log 2> /dev/null | tail -n +6 | while read -r old; do rm -f "$old"; done; fi
   [ -n "$kf" ] && d="$d"$'\n'"（整份输出：$(cd "$(dirname "$kf")" && pwd)/$(basename "$kf")）"
   DET="${DET}✗ 组 ${k}：${why}"$'\n'"$d"$'\n'
 }
@@ -136,37 +156,73 @@ judge() {   # judge <键>：按 $OUT 里这一组的结果判，绿 G+1 / 红 R+
 #   那条 FAIL 被截掉，留存日志里查不到是哪一项不符。其余特征行与末尾 20 行照原顺序跟在后面
 #   awk 按字节跑（LC_ALL=C，12-11）：macOS 自带 awk 在 UTF-8 区域设置下碰到截断的半个汉字就报 towc 错、整段中止，
 #   一台 Mac 门禁机上「本机没有 libavc 源码包」那行缺件报错因此没进门禁日志，只剩「异常退出（rc=2）」；特征字都是 UTF-8 字节串，按字节照样匹配，输出再由 iconv 清掉坏字节
+#   判据行还认 CHECK 宏的「t_xxx:行号 失败：条件」与 make 的「make: *** … Error N」（12-22 nvn2_codec 五次先红后绿：失败行与 Error 1 都在末尾，
+#   前面几十行负对照打的【红】先占满 4 KB、末尾 20 行一行没进，留存日志只剩「异常退出（rc=2）」，查因只能本机并发复现；Error 码分得出判据红 1 与超时 124）
 red_excerpt() {
   LC_ALL=C awk '{ L[NR] = $0 } END { s = NR - 19
-         for (i = 1; i <= NR; i++) if (L[i] ~ /FAIL|✗|不通/) { print L[i]; P[i] = 1 }
+         for (i = 1; i <= NR; i++) if (L[i] ~ /FAIL|✗|不通|^t_[A-Za-z0-9_]+:[0-9]+ 失败|^g?make(\[[0-9]+\])?: \*\*\*/) { print L[i]; P[i] = 1 }
          for (i = 1; i <= NR; i++)
            if (!(i in P) && (i >= s || L[i] ~ /【红】|unrecognized selector|[Aa]ssertion|[Aa]ssert\(|signal|SIG[A-Z]+|Terminating app|uncaught exception|libc\+\+abi|Abort trap|Segmentation fault|Bus error|EXC_[A-Z_]+|panic|Killed/)) print L[i] }' \
     | head -c 4096 | iconv -c -f UTF-8 -t UTF-8
 }
-uses_pre() { grep -qs 'NVN_TEST_LIB\|NVN_TEST_HOST_OBJS' "runtime/tests/mk/$1.mk"; }   # 这组用 NVN 共用前置（库 / 宿主目标文件）
+# 这组用 NVN 共用前置（库 / 宿主目标文件）。有 make 数据库时按依赖表静态算（PFREE：tools/gate_prereq_free.py 算出的「不用前置」的组），
+#   算不出时退回按分片文本认（认不全：登记在别的分片里的组漏认，所以那时前置照旧先建完再放组，见 run_groups）
+uses_pre() { if [ -n "${PFREE:-}" ]; then case $PFREE in *" $1 "*) return 1;; esac; return 0; fi
+  grep -qs 'NVN_TEST_LIB\|NVN_TEST_HOST_OBJS' "runtime/tests/mk/$1.mk"; }
+prereq_job() {   # 建 NVN 共用前置，退出码 / 秒数写 $OUT/_prereq.rc（写完再改名：并行派发按它在不在判建完没有）
+  local t0=$SECONDS rc; times > "$OUT/_prereq.c0"
+  make -s native-test-prereq > "$OUT/_prereq.out" 2>&1; rc=$?
+  times > "$OUT/_prereq.c1"; echo "$rc $((SECONDS - t0))" > "$OUT/_prereq.rc.tmp"; mv -f "$OUT/_prereq.rc.tmp" "$OUT/_prereq.rc"
+}
+prereq_finish() {   # prereq_finish <键…>：前置建完后在主 shell 记账；建成 → 之后的组带 NVN_TEST_PREBUILT=1；没建成 → 用到它的组记「没跑」
+  local k prc=1 pw=0; read -r prc pw < "$OUT/_prereq.rc" 2> /dev/null
+  if [ "$prc" = 0 ]; then export NVN_TEST_PREBUILT=1
+  else pf=1; R=$((R + 1)); WHY="${WHY}、NVN 共用前置构建失败"
+    k=$(grep -aE ': (fatal )?error:|^clang: error:|^ld: |^Undefined symbols' "$OUT/_prereq.out" | head -10); [ -n "$k" ] || k=$(tail -10 "$OUT/_prereq.out")
+    DET="${DET}✗ NVN 共用前置（make native-test-prereq）构建失败，用到它的组没跑："$'\n'"$k"$'\n'
+    for k in "$@"; do uses_pre "$k" && [ ! -f "$OUT/$k.rc" ] && { echo "125 0" > "$OUT/$k.rc"; : > "$OUT/$k.out"; }; done
+  fi
+  TC="${TC}_prereq	${pw}	$(cpu_delta "$OUT/_prereq.c0" "$OUT/_prereq.c1")	${pf:-0}"$'\n'
+}
 run_groups() {   # run_groups <键…>：前置建一次 → 非 SER 组按上次耗时从长到短并行 → SER 组串行 → 按传入顺序判
   # 派发顺序（11-14 门禁提速）：按上一次各组耗时从长到短（${TF}，本树 build/ 下；没记录的新组排最前，没有 ${TF} 就按传入顺序），最慢的组不再排到最后拖尾。
   #   前置照旧先建完再放组：用到前置产物的组有的登记在别的分片里（如 nvn_replay.mk 一份登记 4 组），按分片名认不全，
   #   和前置同时跑会两边同时 FORCE 重写同一个库（11-14 试过并行，宽屏核心发布目录被两边同时写坏、整片 NVN 组红）
-  local k pre=0 pf= q
+  local k pre=0 pf= q pd=1 left i nl
   for k in "$@"; do uses_pre "$k" && { pre=1; break; }; done
   # 前置没建成 = 用它的组都建不成：直接记红点名前置的报错，这些组记「没跑」，其余组照常并行
   #   （11-01 #1184 / #1299：原先退成串行、每组再各自 FORCE 重建同一个库，976 秒才红，前置失败原因不报）
-  if [ $pre = 1 ]; then
-    local pt0=$SECONDS; times > "$OUT/_prereq.c0"
-    if make -s native-test-prereq > "$OUT/_prereq.out" 2>&1; then export NVN_TEST_PREBUILT=1
-    else pf=1; R=$((R + 1)); WHY="${WHY}、NVN 共用前置构建失败"
-      k=$(grep -aE ': (fatal )?error:|^clang: error:|^ld: |^Undefined symbols' "$OUT/_prereq.out" | head -10); [ -n "$k" ] || k=$(tail -10 "$OUT/_prereq.out")
-      DET="${DET}✗ NVN 共用前置（make native-test-prereq）构建失败，用到它的组没跑："$'\n'"$k"$'\n'
-    fi
-    times > "$OUT/_prereq.c1"; TC="${TC}_prereq	$((SECONDS - pt0))	$(cpu_delta "$OUT/_prereq.c0" "$OUT/_prereq.c1")	${pf:-0}"$'\n'
+  # 前置与不用它的组同时跑（12-20 门禁提速）：有 PFREE（按 make 依赖表算准了谁用前置）时前置进后台占一个槽，不用前置的组照常派发，
+  #   用前置的组等前置建完（_prereq.rc 出现）才派。原先前置一律先建完（约 30–40 秒）再放任何一组，这段时间其余核全空。
+  #   没有 PFREE 时照旧先建完：按分片文本认不全谁用前置，同时跑会两边同时 FORCE 重写同一个库（11-14 试过，宽屏核心发布目录被写坏、整片 NVN 组红）
+  if [ $pre = 1 ]; then rm -f "$OUT/_prereq.rc"
+    if [ -n "${PFREE:-}" ]; then prereq_job & pd=
+    else prereq_job; prereq_finish "$@"; fi
   fi
-  for k in "$@"; do [ -n "$pf" ] && uses_pre "$k" && { echo "125 0" > "$OUT/$k.rc"; : > "$OUT/$k.out"; }; done
   q=$(printf '%s\n' "$@"); [ -s "$TF" ] && q=$(awk 'NR == FNR { t[$2] = $1; next } { print (($1 in t) ? t[$1] : 99999), FNR, $1 }' "$TF" - <<< "$q" | sort -k1,1nr -k2,2n | awk '{ print $3 }')
-  for k in $q; do case $SER in *" $k "*) continue;; esac; [ -f "$OUT/$k.rc" ] && continue
-    while [ "$(jobs -rp | wc -l)" -ge "$J" ]; do wait -n 2> /dev/null || sleep 0.2; done
-    exec_group "$k" &
-  done; wait   # 也等后台的宿主构建（见下方）：SER 组怕抢核，要在全部并行的活之后单独跑
+  left=(); for k in $q; do case $SER in *" $k "*) continue;; esac; [ -f "$OUT/$k.rc" ] || left+=("$k"); done
+  # 等待型组不占核位（12-20 门禁提速）：最近至多 5 次记账（${LG}）每次核秒 ÷ 墙钟都 < 0.2 的组（单测大半时间在睡 / 等超时 / 等别的线程），
+  #   派发时不计入 J 个核位，另有 J 个位只给它们；其余组照旧一组一位。没有记账的组按占核算。核位是这一步分到的核（S2A_CPU_GATE），
+  #   等待型组同时多跑几个，墙钟降、核时间不多占（实测全量 4 位时这类组墙钟合计约 130 组秒、核约 24 核秒）
+  local -A wg=() wp=(); local nc nw p
+  [ -n "$LG" ] && [ -s "$LG" ] && while read -r k; do wg[$k]=1; done < <(tail -n 20000 "$LG" 2> /dev/null | awk -F '\t' '
+    NF >= 5 && $4 > 0 && $5 ~ /^[0-9.]+$/ && $3 !~ /^_/ { r[$3, n[$3]++ % 5] = $5 / $4 }
+    END { for (g in n) { m = n[g] < 5 ? n[g] : 5; ok = 1; for (i = 0; i < m; i++) if (r[g, i] >= 0.2) ok = 0; if (ok) print g } }')
+  # 按上面的顺序派：前置没建完时跳过用前置的组（留在原位，建完后按原顺序接着派）
+  while [ ${#left[@]} -gt 0 ] || [ -z "$pd" ]; do
+    [ -z "$pd" ] && [ -f "$OUT/_prereq.rc" ] && { prereq_finish "$@"; pd=1; }
+    nc=0; nw=0; for p in $(jobs -rp); do if [ -n "${wp[$p]:-}" ]; then nw=$((nw + 1)); else nc=$((nc + 1)); fi; done
+    nl=()
+    for k in "${left[@]}"; do
+      if [ -f "$OUT/$k.rc" ]; then continue; fi
+      if [ -z "$pd" ] && uses_pre "$k"; then nl+=("$k"); continue; fi
+      if [ -n "${wg[$k]:-}" ]; then [ $nw -lt "$J" ] || { nl+=("$k"); continue; }; exec_group "$k" & wp[$!]=1; nw=$((nw + 1))
+      else [ $nc -lt "$J" ] || { nl+=("$k"); continue; }; exec_group "$k" & nc=$((nc + 1)); fi
+    done; left=("${nl[@]}")
+    [ ${#left[@]} -gt 0 ] || [ -z "$pd" ] || break
+    wait -n 2> /dev/null || sleep 0.2
+  done
+  wait   # 也等后台的宿主构建（见下方）：SER 组怕抢核，要在全部并行的活之后单独跑
   for k in "$@"; do case $SER in *" $k "*) [ -f "$OUT/$k.rc" ] || exec_group "$k";; esac; done
   for k in "$@"; do judge "$k"; done
   # 记本次各组耗时，下次派发按它排（只记跑了的组；GATE_ONLY / 跳组时只更新跑到的那些）
@@ -237,15 +293,17 @@ slowest() { printf '%s' "$TM" | sort -rn | head -5 | awk '{printf "%s%s %s 秒",
 # 最慢 5 组单独一行，打在末行之前（末行格式 tools/gate.sh 要解析，不动）
 timing() { ledger; [ -n "$TM" ] && echo "原生层单测最慢 5 组：$(slowest)；宿主构建 ${HB:-0} 秒"; }
 if [ -n "${GATE_ONLY:-}" ]; then
-  n=0; for k in $GATE_ONLY; do n=$((n + 1)); done; run_groups $GATE_ONLY
-  [ $R = 0 ] || { printf '%s' "$DET"; timing; echo "原生层单测${BOT}（只跑 ${GATE_ONLY}）期望 $n 组全绿 → $(summary)"; exit 1; }
-  timing; echo "原生层单测${BOT}（只跑 ${GATE_ONLY}）期望 $n 组全绿 → $(summary)"; exit 0
+  n=0; for k in $GATE_ONLY; do n=$((n + 1)); done; OL="只跑 ${GATE_ONLY}"; [ "${NATIVE_GATE_PART:-}" = linux ] && OL="只跑 $LGF 的 $n 组"; run_groups $GATE_ONLY
+  [ $R = 0 ] || { printf '%s' "$DET"; timing; echo "原生层单测${BOT}（${OL}）期望 $n 组全绿 → $(summary)"; exit 1; }
+  timing; echo "原生层单测${BOT}（${OL}）期望 $n 组全绿 → $(summary)"; exit 0
 fi
 # 宿主构建与单测组并行（11-14 门禁提速：原先先串行编完宿主再开组）：只编宿主、不跑它，组不用它的产物；两边都要的地址护栏库先建好，免得同时写同一个文件
 [ "$(uname -s)" = Darwin ] && make -s "${BUILD:-build}/tests/libs2a_vaguard.dylib" > /dev/null 2>&1
 { t0=$SECONDS; times > "$OUT/_host.c0"; make -s host > "$OUT/_host.out" 2>&1; r=$?; times > "$OUT/_host.c1"; echo "$r $((SECONDS - t0)) $(cpu_delta "$OUT/_host.c0" "$OUT/_host.c1")" > "$OUT/_host.rc"; } &
 # 组 = build.mk 登记的 native-test-* 目标 ∪ 单测文件（graphics/nvn/tests 的单测如 t_dsh_stats 也登记在 runtime/build.mk），减去 GATE_SKIP
 SK=" ${GATE_SKIP:-} "; TG=" $(grep -oE '^native-test-[a-z_0-9]+' <<< "$MP" | sed 's/^native-test-//' | sort -u | tr '\n' ' ') "
+# 不用 NVN 共用前置的组（按 make 依赖表算，见 uses_pre / run_groups）：算不出就空，退回前置先建完再放组
+PFREE=; [ -n "$MP" ] && PFREE=$(python3 -B tools/gate_prereq_free.py <<< "$MP" 2> /dev/null) && [ -n "$PFREE" ] && PFREE=" $PFREE " || PFREE=
 case $TG in (*[![:space:]]*) ;; (*) echo "原生层单测目标列表为空 → 红"; exit 1;; esac
 n=0
 RUN=(); for k in $TG; do case $SK in *" $k "*) continue;; esac; RUN+=("$k"); n=$((n + 1)); done
@@ -264,6 +322,6 @@ for f in runtime/tests/t_*.c runtime/tests/t_*.m graphics/nvn/tests/t_*.c; do
   case $SK in *" $k "*) continue;; esac; case $TG in *" $k "*) continue;; esac
   n=$((n + 1)); R=$((R + 1)); WHY="${WHY}、${k} 没有构建目标（有 ${f}，build.mk 没登记 native-test-${k}）"
 done
-ex=; [ -n "${GATE_SKIP:-}" ] && ex="（${GATE_SKIP} 另跑）"; [ -n "${NDS:-}" ] && ex="${ex}（本批只改 C 源，按源文件清单跳过 $(wc -w <<< "$NDS" | tr -d ' ') 组）"
+ex=; [ -n "${GATE_SKIP:-}" ] && ex="（${GATE_SKIP} 另跑）"; [ "${NATIVE_GATE_PART:-}" = mac ] && ex="（$LGF 里 $(lin_groups | wc -l | tr -d ' ') 组在 Linux 另跑）"; [ -n "${NDS:-}" ] && ex="${ex}（本批只改 C 源，按源文件清单跳过 $(wc -w <<< "$NDS" | tr -d ' ') 组）"
 [ $R = 0 ] || { printf '%s' "$DET"; timing; echo "原生层单测${BOT} 期望 $n 组全绿 → $(summary)$ex"; exit 1; }
 timing; echo "原生层：宿主构建成功；单测${BOT} 期望 $n 组全绿 → $(summary)$ex"

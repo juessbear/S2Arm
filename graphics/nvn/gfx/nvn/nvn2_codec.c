@@ -36,6 +36,7 @@
 #include <errno.h>
 #include <time.h>
 #include <unistd.h>
+#include "mono_wait.h"   // 等待截止按单调钟
 #include <arm_neon.h>
 #if defined(__APPLE__) && !defined(S2A_CV_NO_VT)
 #include <VideoToolbox/VideoToolbox.h>
@@ -189,14 +190,9 @@ static void sp_incr(uint32_t id) {
 }
 // 宿主线程：1 达到、0 超时
 static int sp_wait(const cv_sync *h, uint64_t timeout_ns) {
-    uint64_t end = now_ns() + timeout_ns; int r;
+    const uint64_t end = mono_now_ns() + timeout_ns; int r;
     pthread_mutex_lock(&g_sp_mu);
-    while (!(r = sp_reached_locked(h))) {
-        uint64_t t = now_ns(); if (t >= end) break;
-        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
-        uint64_t ns = (uint64_t)ts.tv_nsec + (end - t); ts.tv_sec += (time_t)(ns / 1000000000ull); ts.tv_nsec = (long)(ns % 1000000000ull);
-        pthread_cond_timedwait(&g_sp_cv, &g_sp_mu, &ts);
-    }
+    while (!(r = sp_reached_locked(h)) && mono_cond_wait_until(&g_sp_cv, &g_sp_mu, end) != ETIMEDOUT) { }
     pthread_mutex_unlock(&g_sp_mu);
     return r;
 }
@@ -678,7 +674,8 @@ typedef struct cvdec {
     // 追帧：游戏开头那几秒画得慢（还在加载，24–44 帧/秒），每次重绘只取一格、不按时间戳跳帧，影片就一路落后（声音照真实时间放、跑到前面；实测落后 4 s 后一直保持）。
     //   出帧线程按「锚点 + 片源时间差」算每帧该交的时刻，队列里下一帧也已经到时就把过时的这一帧丢掉。锚点 = 游戏 Start 那一刻（游戏的声音时间轴从这里起；
     //   不从首帧交出算：解码起步 + 游戏前几帧慢，首帧本身就晚），S2A_VIDEO_OFFSET_MS 再加减（正 = 画面提前）。单次等待超过 1 s（游戏暂停、不来取）把锚点往后挪，不算落后
-    uint64_t cu_t0, cu_drop, start_ns; int64_t cu_p0, cu_off_ns; int cu_gen, cu_on;
+    //   出帧线程空等来的帧（片源晚到：游戏送包跟不上 / 解码跟不上，不是游戏取帧慢）已过了该交的时刻也把锚点挪到现在：这种落后丢帧追不回，后面的帧同样晚到（#3278）
+    uint64_t cu_t0, cu_drop, start_ns, cu_late_n, cu_late_ns; int64_t cu_p0, cu_off_ns; int cu_gen, cu_on;
     uint64_t av1_drain_n;   // 帧并行时没包可解、把在解的帧取完的次数（多 = 解码跟得上，并行用不上）
 } cvdec;
 #define CV_AHEAD_MAX 32
@@ -758,6 +755,9 @@ static int cv_ahead_slots(cvdec *d, size_t frame) {
     d->ah_frame = frame;
     return n;
 }
+// 进过先解队列的帧数（累计，所有解码器合计；单测据此等解码线程把片源都解完再推进游戏时钟，不按墙钟睡一段猜它解完）
+static _Atomic unsigned long long g_cv_ahead_in;
+unsigned long long nvn2_cv_ahead_in(void) { return atomic_load(&g_cv_ahead_in); }
 // 解码线程：转好的一帧进先解队列（满了等出帧线程取走）；0 = 解码器要退 / 换代（同 cv_emit_now）
 static int cv_emit(cvdec *d, void (*wr)(const cv_img *, void *), void *arg, uint16_t fw, uint16_t fh, int64_t pts_ns, int eos, int gen) {
     cv_img tpl;
@@ -780,7 +780,7 @@ static int cv_emit(cvdec *d, void (*wr)(const cv_img *, void *), void *arg, uint
     }
     a->fw = fw; a->fh = fh; a->pts = pts_ns; a->eos = eos; a->gen = gen;
     pthread_mutex_lock(&d->mu);
-    d->ah_n++; if ((uint64_t)d->ah_n > d->ah_peak) d->ah_peak = (uint64_t)d->ah_n;
+    d->ah_n++; if ((uint64_t)d->ah_n > d->ah_peak) d->ah_peak = (uint64_t)d->ah_n; atomic_fetch_add(&g_cv_ahead_in, 1);
     pthread_cond_broadcast(&d->cv);
     pthread_mutex_unlock(&d->mu);
     return 1;
@@ -796,7 +796,7 @@ static int cv_emit_take(cvdec *d, struct cv_ahead *x, int gen) {
     struct cv_ahead *a = &d->ah[(d->ah_h + d->ah_n) % CV_AHEAD_MAX];
     uint8_t *p = a->p; size_t c = a->cap;
     *a = *x; a->gen = gen; x->p = p; x->cap = c;
-    d->ah_n++; if ((uint64_t)d->ah_n > d->ah_peak) d->ah_peak = (uint64_t)d->ah_n;
+    d->ah_n++; if ((uint64_t)d->ah_n > d->ah_peak) d->ah_peak = (uint64_t)d->ah_n; atomic_fetch_add(&g_cv_ahead_in, 1);
     pthread_cond_broadcast(&d->cv);
     pthread_mutex_unlock(&d->mu);
     return 1;
@@ -835,10 +835,17 @@ static void *cv_emitter(void *arg) {
     cv_thread_name("s2a video emit");
     pthread_mutex_lock(&d->mu);
     for (;;) {
-        if (!d->ah_n && !d->quit) d->ah_low++;
+        int starved = !d->ah_n && !d->quit; if (starved) d->ah_low++;
         while (!d->quit && !d->ah_n) pthread_cond_wait(&d->cv, &d->mu);
         if (d->quit) break;
         struct cv_ahead *a = &d->ah[d->ah_h]; int ep = d->ah_epoch;
+        // 片源晚到：队列空着、等来的这一帧已过了该交的时刻——落后在片源（游戏按自己的时钟送包、开局卡顿后它的时钟比 Start 晚），不在游戏取帧。锚点挪到现在，不丢。
+        //   按 Start 锚着丢，丢掉的帧追不回落后（后面的帧同样晚到），游戏拿到的时间戳一跳十几帧、它按自己的时钟压着这一帧不取，越压越丢（#3278 一款 Switch 2 游戏：
+        //   开局首遇现编卡 2.4 s，2560x1440 60 帧开场影片解出 7101 帧丢 6193、观感 7 帧/秒；关追帧丢 0）。游戏取帧慢时先解队列是满的，不走这里，追帧照旧
+        if (starved && d->cu_on && d->cu_t0 && d->cu_gen == a->gen && a->gen == d->gen && a->has && !a->eos && a->pts >= d->cu_p0) {
+            int64_t now = (int64_t)now_ns(), due = (int64_t)d->cu_t0 + (a->pts - d->cu_p0);
+            if (now > due) { d->cu_t0 += (uint64_t)(now - due); d->cu_late_n++; d->cu_late_ns += (uint64_t)(now - due); }
+        }
         if (d->cu_on && a->gen == d->gen && a->has && !a->eos && d->ah_n >= 2 && d->cu_t0 && d->cu_gen == a->gen) {
             const struct cv_ahead *nx = &d->ah[(d->ah_h + 1) % CV_AHEAD_MAX];
             int64_t now = (int64_t)now_ns(), due_next = (int64_t)d->cu_t0 + (nx->pts - d->cu_p0);
@@ -1387,8 +1394,7 @@ static void *cv_worker(void *arg) {
         while (!d->quit && !(d->started && d->qn)) {
             if (!d->ro_n) { pthread_cond_wait(&d->cv, &d->mu); continue; }
             // 重排压着帧、又没有下一包：等 CV_RO_IDLE_MS 还没来就全交（片子不带结束标记就停、游戏送一包等一帧，都不能把帧压死在这里）
-            struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += CV_RO_IDLE_MS * 1000000L; if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
-            if (pthread_cond_timedwait(&d->cv, &d->mu, &dl) == ETIMEDOUT && !d->quit && !d->qn && d->started && d->gen == d->dgen) {
+            if (mono_cond_wait_until(&d->cv, &d->mu, mono_now_ns() + CV_RO_IDLE_MS * 1000000ull) == ETIMEDOUT && !d->quit && !d->qn && d->started && d->gen == d->dgen) {
                 int gen = d->gen; pthread_mutex_unlock(&d->mu);
                 if (!cv_ro_flush(d, gen)) d->ro_n = 0;
                 pthread_mutex_lock(&d->mu);
@@ -1467,7 +1473,8 @@ static void cv_teardown(cvdec *d, int guest_event) {
         destroy((uint8_t *)t + 8);   // 托管句柄随之关掉
     }
     s2a_event_release(d->ready_ev);
-    if (d->cu_on) LOG("视频解码：追帧（游戏取帧跟不上片源时间）丢 %llu 帧", (unsigned long long)d->cu_drop);
+    if (d->cu_on) LOG("视频解码：追帧（游戏取帧跟不上片源时间）丢 %llu 帧；片源晚到把锚点后挪 %llu 次、合计 %.0f ms（不丢）", (unsigned long long)d->cu_drop,
+                      (unsigned long long)d->cu_late_n, d->cu_late_ns / 1e6);
     if (d->av1_mt) LOG("视频解码：dav1d 帧并行，没包可解时取完在解帧 %llu 次（解 %llu 包）", (unsigned long long)d->av1_drain_n, (unsigned long long)d->dec_n);
     LOG("视频解码：先解队列 %d 格（%.1f MB）、最深 %llu 帧，出帧线程取到空队列 %llu 次；游戏取帧属性时那格还没帧 %llu 次、合计等 %.1f ms", d->ah_cap, d->ah_cap * (double)d->ah_frame / 1048576.0, (unsigned long long)d->ah_peak,
         (unsigned long long)d->ah_low, (unsigned long long)d->props_wait_n, d->props_wait_ns / 1e6);
@@ -1572,10 +1579,10 @@ static Result cv_props(uint16_t *w, uint16_t *h, uint16_t *w2, uint16_t *h2, int
     if (i >= CV_BUFS) { LOG("【红】Switch 2 视频：取缓冲 %u 的帧属性，越界（宿主 %d 格）", i, CV_BUFS); return RES_FAIL; }
     pthread_mutex_lock(&d->mu);
     // SDK 也等服务的下一帧（一般已经在了）
-    struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 1;
+    const uint64_t dl = mono_now_ns() + 1000000000ull;
     uint64_t w0 = d->buf[i].reg && !d->buf[i].filled && !d->quit ? (d->props_wait_n++, now_ns()) : 0;
     while (d->buf[i].reg && !d->buf[i].filled && !d->quit) {
-        DM_BLOCK_BEGIN(); int r = pthread_cond_timedwait(&d->cv, &d->mu, &dl); DM_BLOCK_END();
+        DM_BLOCK_BEGIN(); int r = mono_cond_wait_until(&d->cv, &d->mu, dl); DM_BLOCK_END();
         if (r == ETIMEDOUT) break;
     }
     if (w0) d->props_wait_ns += now_ns() - w0;

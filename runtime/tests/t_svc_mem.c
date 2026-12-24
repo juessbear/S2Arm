@@ -102,11 +102,16 @@ static int old_mapped(uint64_t va, uint64_t size) {
     while (va < end) { s2a_meminfo m; if (s2a_mem_query(va, &m) != 0 || m.perm == 0 || m.size == 0) return 0; va = m.base + m.size; }
     return 1;
 }
-// 诊断关闭 fatal 用例的并发查询线程：等 die 进入 write 后查询，完成即往管道写一字节。
-static void *query_after_delay(void *fd) {
-    usleep(200000); s2a_meminfo m; s2a_mem_query(0x1000, &m);
-    if (write(*(int *)fd, "Q", 1) != 1) {}
-    return NULL;
+// 诊断关闭 fatal 用例：die 走到 abort 前（native.h s2a_native_fatal 按 dlsym 调 s2a_session_abort_boot）另起线程探 g_mu，
+//   还被持着写 'H'、已放开写 'F'。12-20 前是「塞满日志管道让 die 卡在 write、200 ms 后另一线程查询、等 30 秒看它没完成」：
+//   绿的那一次永远要等满 30 秒（门禁 svc_mem 组 33 秒里的 30 秒）；现在直接在终止前那一刻判锁，判据同（fatal 持 g_mu 终止），不等时间
+static int g_fatal_probe_fd = -1;
+static void *mu_probe(void *x) { int s2a_mem_test_mu_busy(void); *(int *)x = s2a_mem_test_mu_busy(); return NULL; }
+void s2a_session_abort_boot(void);
+void s2a_session_abort_boot(void) {
+    if (g_fatal_probe_fd < 0) return;
+    int busy = -1; pthread_t t; if (!pthread_create(&t, NULL, mu_probe, &busy)) pthread_join(t, NULL);
+    char c = busy == 1 ? 'H' : 'F'; if (write(g_fatal_probe_fd, &c, 1) != 1) {}
 }
 // 诊断日志里「源账本=…/state=X」的 X；找不到回 UINT32_MAX。
 static uint32_t log_src_state(FILE *log) {
@@ -549,28 +554,26 @@ int main(void) {
                   strstr(out, "原因=host-mprotect-fatal result=none") && strstr(out, expected_errno) &&
                   strstr(out, "账本可用=1 采样=failure") && strstr(out, "FATAL MapMemory mprotect"),
                   "宿主 mprotect 失败记录一次现场并保留 fatal");
-            // 诊断关闭时 fatal 照 main 持 g_mu 终止：日志管道塞满让 die 卡在 write，另一线程的查询 1 s 内不得完成。
+            // 诊断关闭时 fatal 照 main 持 g_mu 终止：die 走到 abort 前，另一线程探 g_mu 必须仍被持着（见 s2a_session_abort_boot）。
             unsetenv("S2A_MAP_DIAG"); s2a_mem_test_map_diag_reset();
             s2a_mem_test_stack(b + 0x28000, 0x4000);
-            int lp[2], qp[2];
-            if (pipe(lp) == 0 && pipe(qp) == 0) {
+            int qp[2];
+            if (pipe(qp) == 0) {
                 pid_t held = fork();
                 if (held == 0) {
                     struct rlimit no_core = {0, 0}; setrlimit(RLIMIT_CORE, &no_core);
-                    char junk[4096] = {0}; fcntl(lp[1], F_SETFL, O_NONBLOCK);
-                    while (write(lp[1], junk, sizeof junk) > 0) {}
-                    fcntl(lp[1], F_SETFL, 0); g_s2a_logfd = lp[1];
+                    close(qp[0]); g_fatal_probe_fd = qp[1];
                     if (munmap((void *)(b + 0x28000), 0x4000)) _exit(2);
-                    pthread_t qt; pthread_create(&qt, NULL, query_after_delay, &qp[1]);
                     SV(0x04, b + 0x28000, b + 0x1000, 0x3000, 0);
                     _exit(3);
                 }
-                close(qp[1]); close(lp[1]);
-                struct pollfd pf = {qp[0], POLLIN, 0};
-                int queried = held > 0 && poll(&pf, 1, 30000) > 0;   // 30 秒兜底（原 1.2 秒：负载高时查询线程慢一点就被当成卡在锁上）
-                if (held > 0) { kill(held, SIGKILL); waitpid(held, NULL, 0); }
-                CHECK(held > 0 && !queried, "诊断关闭时 mprotect fatal 持 g_mu 终止，并发查询 1 s 内不得完成");
-                close(qp[0]); close(lp[0]);
+                close(qp[1]);
+                char probe = 0; ssize_t pn = held > 0 ? read(qp[0], &probe, 1) : -1;   // 子进程 abort / 退出即 EOF，不靠时限
+                int hs = 0; if (held > 0) waitpid(held, &hs, 0);
+                CHECK(held > 0 && pn == 1 && probe == 'H' && WIFSIGNALED(hs) && WTERMSIG(hs) == SIGABRT,
+                      "诊断关闭时 mprotect fatal 持 g_mu 终止：期望 abort 前探锁 H（仍持着）、子进程按 SIGABRT 退 → 实 探锁 %c（读 %zd 字节）、信号 %d",
+                      probe ? probe : '-', pn, WIFSIGNALED(hs) ? WTERMSIG(hs) : 0);
+                close(qp[0]);
             } else CHECK(0, "诊断关闭 fatal 用例：建管道");
             unsetenv("S2A_MAP_DIAG"); g_s2a_logfd = saved_log; fclose(log);
         }
@@ -1340,6 +1343,62 @@ int main(void) {
         #undef SV3
         #undef PHYS
         g_gfile = 0; munmap(az, AZ);
+    }
+    {   // #258 懒清零不变式（#3266）：文件后备下随机跑还页与各种放出（堆增缩、MapMemory 对齐 / 拷贝、UnmapMemory、Map/UnmapPhysicalMemory、
+        //   共享内存 / 传输内存 / 代码内存映射进栈区和空闲区），每一步后核：带「待清零」标记的宿主页，内核保护必须是不可访问；客体能读写的页不再带标记。
+        //   标记还在、页却可访问 = 有放出路径没消费标记：旧内容原样放给游戏，之后同段再被 0x2C / 堆增长 / MapMemory 拷贝放出时 punch_zero 把正在用的页清零
+        const uint64_t MB = 1ull << 20, HP = 0x4000, RS = 32 * MB;
+        uint8_t *R = mmap(NULL, RS + 2 * MB, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        CHECK(R != MAP_FAILED, "#258 不变式：预留 32 MB");
+        uint64_t b = ((uint64_t)R + 2 * MB - 1) & ~(2 * MB - 1), hz = b, az = b + 8 * MB, st = b + 16 * MB, fr = b + 24 * MB;   // 堆 / 别名 / 栈区 / 空闲各 8 MB
+        g_gfile = 1; g_gfile_lo = b; g_gfile_hi = b + RS;
+        s2a_mem_test_setup(az, 8 * MB, b, RS, (void *)hz, 0); s2a_mem_test_sysres(0x2000000, 8 * MB); s2a_mem_test_stack(st, 8 * MB);
+        { void s2a_mem_test_vamm(uint64_t, uint64_t, uint64_t); s2a_mem_test_vamm(0x2000000, hz, 8 * MB); }
+        g_shm_n = 0x8000; g_shm = mmap(NULL, g_shm_n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+        uint64_t r[8];
+        #define IV(n, x0, x1, x2, x3, x4) (memset(r, 0, sizeof r), r[0] = (x0), r[1] = (x1), r[2] = (x2), r[3] = (x3), r[4] = (x4), svc_mem((n), r, 0), r[0])
+        IV(0x01, 0, 4 * MB, 0, 0, 0);   // 堆先 4 MB：低 4 MB 当 MapMemory / 传输内存 / 代码内存的源，之后只在 4–8 MB 之间增缩
+        IV(0x4b, 0, hz + MB, 0x8000, 0, 0);   // 代码内存（句柄 0x66）：源 hz+1 MB
+        g_tm_a = hz + MB + 0x10000; g_tm_n = 0x8000;   // 传输内存（句柄 0x55）
+        struct { uint64_t dst, src, n; int kind; } mp[8]; int nmp = 0;   // kind 0 MapMemory、1 共享、2 传输、3 代码
+        int shm_on = 0, tm_on = 0, cm_on = 0, bad_steps = 0, prev_bad = 0, nsteps = 4000, ok_ops = 0; const char *first_bad = NULL; uint64_t first_hp = 0; int first_step = -1;
+        uint64_t seed = 0x258c3266ull; uint64_t hcur = 4 * MB;
+        #define RND() (seed = seed * 6364136223846793005ull + 1442695040888963407ull, seed >> 33)
+        for (int s = 0; s < nsteps; s++) {
+            const char *op = "?"; uint64_t rc = 1; int k = (int)(RND() % 10);
+            if (k == 0) { uint64_t sz = 4 * MB + (RND() % 3) * 2 * MB; op = sz > hcur ? "SetHeapSize 增" : "SetHeapSize 缩"; rc = IV(0x01, 0, sz, 0, 0, 0); if (!rc) hcur = sz; }
+            else if (k <= 2) {   // 0x2C / 0x2D：别名区随机 4 KB 段
+                uint64_t a = az + (RND() % (8 * MB / 0x1000)) * 0x1000, n = (1 + RND() % 24) * 0x1000; if (a + n > az + 8 * MB) n = az + 8 * MB - a;
+                int m = (int)(RND() & 1); op = m ? "MapPhysicalMemory" : "UnmapPhysicalMemory"; rc = IV(m ? 0x2C : 0x2D, a, n, 0, 0, 0);
+            } else if (k <= 7 && nmp < 8) {   // 往栈区 / 空闲区放：随机种类、随机大小（对齐 / 不对齐）
+                int kind = (int)(RND() % 4); uint64_t base = (RND() & 1) ? st : fr, dst = base + (RND() % (8 * MB / HP - 4)) * HP;
+                uint64_t n = kind ? 0x8000 : (uint64_t[]){0x4000, 0x8000, 0x5000, 0x9000, 0xC000}[RND() % 5];
+                if (kind == 0) { uint64_t src = hz + 2 * MB + (uint64_t)(RND() % 8) * 0x40000; op = n & (HP - 1) ? "MapMemory 拷贝" : "MapMemory 对齐"; rc = IV(0x04, dst, src, n, 0, 0); if (!rc) { mp[nmp].dst = dst; mp[nmp].src = src; mp[nmp].n = n; mp[nmp++].kind = 0; } }
+                else if (kind == 1 && !shm_on && base == fr) { op = "MapSharedMemory"; rc = IV(0x13, 0x77, dst, 0x8000, 3, 0); if (!rc) { shm_on = 1; mp[nmp].dst = dst; mp[nmp].n = n; mp[nmp++].kind = 1; } }
+                else if (kind == 1 && !shm_on) { op = "MapSharedMemory 栈区"; rc = IV(0x13, 0x77, dst, 0x8000, 3, 0); if (!rc) { shm_on = 1; mp[nmp].dst = dst; mp[nmp].n = n; mp[nmp++].kind = 1; } }
+                else if (kind == 2 && !tm_on) { op = "MapTransferMemory"; rc = IV(0x51, 0x55, dst, 0x8000, 3, 0); if (!rc) { tm_on = 1; mp[nmp].dst = dst; mp[nmp].n = n; mp[nmp++].kind = 2; } }
+                else if (kind == 3 && !cm_on) { op = "ControlCodeMemory Map"; rc = IV(0x4c, 0x66, 0, dst, 0x8000, 3); if (!rc) { cm_on = 1; mp[nmp].dst = dst; mp[nmp].n = n; mp[nmp++].kind = 3; } }
+            } else if (nmp) {   // 解除一段
+                int i = (int)(RND() % (uint64_t)nmp);
+                if (mp[i].kind == 0) { op = "UnmapMemory"; rc = IV(0x05, mp[i].dst, mp[i].src, mp[i].n, 0, 0); }
+                else if (mp[i].kind == 1) { op = "UnmapSharedMemory"; rc = IV(0x14, 0x77, mp[i].dst, 0x8000, 0, 0); if (!rc) shm_on = 0; }
+                else if (mp[i].kind == 2) { op = "UnmapTransferMemory"; rc = IV(0x52, 0x55, mp[i].dst, 0x8000, 0, 0); if (!rc) tm_on = 0; }
+                else { op = "ControlCodeMemory Unmap"; rc = IV(0x4c, 0x66, 2, mp[i].dst, 0x8000, 0); if (!rc) cm_on = 0; }
+                if (!rc) mp[i] = mp[--nmp];
+            }
+            if (!rc) ok_ops++;
+            int nbad = 0;
+            for (uint64_t hp = b; hp < b + RS; hp += HP) if (s2a_snap_page_released(hp) && kprot(hp) != 0) nbad++;
+            if (nbad) { bad_steps++; if (!first_bad) { first_bad = op; first_hp = 0; first_step = s; } }
+            if (nbad > prev_bad && getenv("S2A_T258_TRACE")) printf("  [258 不变式] 第 %d 步「%s」rc %#llx：违反页 %d → %d\n", s, op, (unsigned long long)rc, prev_bad, nbad);
+            prev_bad = nbad;
+        }
+        CHECK(bad_steps == 0, "#258 不变式：待清零的页必须不可访问——期望 0 步违反，真结果 %d / %d 步违反（成功操作 %d 次）；首次在第 %d 步「%s」后，页 %#llx（区内 +%#llx）",
+              bad_steps, nsteps, ok_ops, first_step, first_bad ? first_bad : "-", (unsigned long long)first_hp, (unsigned long long)(first_hp - b));
+        CHECK(ok_ops > nsteps / 3, "#258 不变式：随机序列要真跑到（成功操作 %d / %d 步，期望 > 1/3）", ok_ops, nsteps);
+        #undef RND
+        #undef IV
+        g_shm = NULL; g_tm_a = 0; g_gfile = 0;
     }
     {   // 即时存档重放暂存区（s2a_snap_scratch_map）：取窗口顶下 n 字节。期望按布局手算——
         //   ① 别名区整段在窗口外（没有扩展寻址的机型，D-PYHB）：窗口顶落在堆区，堆没提交的部分 → 给出 窗口顶 − n；堆提交到那里 → 0（不崩）

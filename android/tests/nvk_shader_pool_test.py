@@ -12,6 +12,9 @@ sys.path.insert(0, str(ROOT / 'android/tests'))
 import host_link
 sys.path.insert(0, str(ROOT / 'android/core-link'))
 import link_symbols
+# Linux 上 TSan 程序关掉本进程地址随机化再跑：mmap_rnd_bits 调高的内核（WSL2 / Ubuntu 24.04 为 32）上
+# gcc 的 TSan 影子内存映射会撞上，起进程就 FATAL「unexpected memory mapping」，而且时好时坏；只改本进程，不动系统设置
+NORAND = ['setarch', os.uname().machine, '-R'] if sys.platform.startswith('linux') and shutil.which('setarch') else []
 
 def main():
     out = ROOT / 'build/nvk-shader-pool-test'
@@ -53,6 +56,9 @@ def main():
         # 新版 glibc 里 realpath 不算在 _POSIX_C_SOURCE 200809 的可见集里）。宏只加在测试侧、只加给非 macOS：
         # 这两个文件还要给 NDK 和苹果宿主编，在源文件里定义会改变 macOS 上的可见声明。
         base.append('-D_GNU_SOURCE')
+    if sys.argv[1:2] == ['--tsan']:
+        sys.argv.pop(1)
+        base += ['-fsanitize=thread', '-fno-omit-frame-pointer', '-g']
     base += ['-I'+str(p) for p in inc]
     original = native/'gfx_plat/nvk_shader.c'
 
@@ -60,7 +66,16 @@ def main():
         exe = out/name
         src = [ROOT/'android/tests/nvk_shader_pool_test.c', source, *(extra_libs if extra_libs is not None else libs)]
         host_link.run(base + list(extra_flags) + [str(p) for p in src] + [strip, '-lm', '-o', str(exe)], check=True, timeout=60)
-        return subprocess.run([str(exe), *args], capture_output=True, text=True, timeout=30, env=env)
+        tsan = '-fsanitize=thread' in base or '-fsanitize=thread' in extra_flags
+        return subprocess.run([*(NORAND if tsan else []), str(exe), *args], capture_output=True, text=True, timeout=30, env=env)
+
+    if sys.argv[1:] in ([], ['--peek-queue']):
+        result = run('peek-queue', ROOT/'android/tests/nvk_shader_peek_queue_test.c',
+                     args=('--peek-queue',), extra_flags=['-DS2A_TEST_PEEK_QUEUE'])
+        sys.stdout.write(result.stdout)
+        sys.stderr.write(result.stderr)
+        if result.returncode or sys.argv[1:]:
+            return result.returncode
 
     if len(sys.argv) >= 2 and sys.argv[1] == '--input-sig':
         mode = sys.argv[2:]
@@ -126,9 +141,9 @@ def main():
             ('collision-control', (collision,), None),
             ('digest-only', (collision, ('e->len != n || memcmp(e->bytes, bytes, n)', 'e->len != n')),
              'changed sampled texture format bypasses the warm identity'),
-            ('inactive-fs', (('if (!canon || (stages & 2u)) MIX(combined_fact_sig(1));', 'MIX(combined_fact_sig(1));'),),
+            ('inactive-fs', (('if (!canon || (stages & 2u)) MIX(combined_fact_sig(S, 1));', 'MIX(combined_fact_sig(S, 1));'),),
              'equivalent raw fields hit canonical L1'),
-            ('effective-writes', (('MIX(gfx_color_writes(q));', 'MIX(0);'),), 'effective colour writes split L1'),
+            ('effective-writes', (('MIX(gfx_color_writes(S, q));', 'MIX(0);'),), 'effective colour writes split L1'),
             ('native-rt', (('num_type_code(q->rt_format[i], 0) << (2 * i)', '(q->rt_format[i] & 0xffu) << (2 * i)'),),
              'equivalent raw fields hit canonical L1'),
             ('quad-topology', ((' | ((q->prim == 0x7u) << 4)', ''),), 'quad primitive ID rule keeps its own identity'),
@@ -229,6 +244,7 @@ def main():
 
     if sys.argv[1:] in (['--lp-prepared'], ['--lp-prepared-plain'], ['--lp-prepared-mutants']):
         cases = [('scalar', 'sampler2D tex', '', 'texture(tex, uv)'),
+                 ('fetch', 'sampler2D tex', '', 'texelFetch(tex, ivec2(uv), 0)'),
                  ('array', 'sampler2D tex[2]', '', 'texture(tex[int(gl_FragCoord.x) & 1], uv)'),
                  ('alias', 'sampler2D tex', 'layout(set=0,binding=10) uniform sampler2D aliasTex;',
                   'texture(tex, uv) + texture(aliasTex, uv)'),
@@ -271,6 +287,8 @@ void main() {{
 
         if sys.argv[1:] == ['--lp-prepared-mutants']:
             variants = [
+                ('warm-numeric', 'if (retry_warm || (outputs_ok && e->warm))', 'if (!outputs_ok && retry_warm)',
+                 'fetch', 'warm Float candidate retired before Uint re-fetch'),
                 ('empty-source', 'if (atomic_load_explicit(&g_lp_prep_v2, memory_order_relaxed) &&',
                  'if (0 && atomic_load_explicit(&g_lp_prep_v2, memory_order_relaxed) &&',
                  'scalar', 'empty resident table source acquires'),
@@ -303,7 +321,7 @@ void main() {{
         name = 'libpack-prepared' if sanitized else 'libpack-prepared-plain'
         first = build(name, shader_text, ('--lp-prepared',))
         results = [first]
-        arms = [('--lp-prepared-off',), ('--lp-prepared-facts',),
+        arms = [('--lp-prepared-off',), ('--lp-prepared-facts',), ('--lp-numeric',), ('--lp-numeric-fetch',),
                 *(('--lp-prepared', *fixture) for fixture in fixtures)]
         for args in arms:
             results.append(subprocess.run([str(out / name), *args],
@@ -322,6 +340,10 @@ void main() {{
             return 0
 
         variants = [
+            ('no-memo-numeric', 'if (gfx->sampled_numeric_count)', 'if (0 && gfx->sampled_numeric_count)',
+             'cold memo for numeric class 1'),
+            ('no-source-numeric', '    s2a_sha256_update(&h, q->memo_key + LP_MEMO_SNUM, 32);', '',
+             'source key separates 1 from 0'),
             ('one-class', '    return fi.kind == NVN_FMT_UINT ? 2 : fi.kind == NVN_FMT_SINT ? 3 : 1;',
              '    return 1;', 'prepared rejects cross-class R8Unorm -> R8Uint'),
             ('skip-class-comparison',
@@ -338,6 +360,48 @@ void main() {{
             print(f'{variant}: expected assertion failure: {assertion}')
         print('【负对照结束】', flush=True)
         print(f'PASS: {len(variants)} prepared numeric negative controls')
+        return 0
+
+    if sys.argv[1:] == ['--lib-mask-mutants']:
+        # 事实复用登记库程序的掩码 fact_cache_mask_lib：fact_mask_lib_test.c 逐类核拒收（真头文件全过）；
+        #   负对照：在 fact_cache_mask_lib 函数体里逐类撤掉拒收 / 收窄条件，对应那一行必红（别的函数里同样的文字不动）
+        cache_path = native/'gfx_plat/nvk_shader_fact_cache.h'
+        cache = cache_path.read_text()
+        base.append('-I'+str(native/'gfx_plat'))
+        test_c = ROOT/'android/tests/fact_mask_lib_test.c'
+        def build_run(tag, header_text):
+            d = out/('lib-mask-' + tag); d.mkdir(exist_ok=True)
+            (d/'nvk_shader.c').write_text(original.read_text())
+            (d/'nvk_shader_fact_cache.h').write_text(header_text)
+            src = d/'fact_mask_lib_test.c'
+            src.write_text(test_c.read_text().replace('#include "../native/gfx_plat/nvk_shader.c"', f'#include "{d/"nvk_shader.c"}"'))
+            exe = d/'test'
+            host_link.run(base + ['-I' + str(ROOT/'android/tests'), str(src), *map(str, libs), strip, '-lm', '-o', str(exe)], check=True, timeout=120)
+            return subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+        good = build_run('real', cache)
+        sys.stdout.write(good.stdout)
+        assert good.returncode == 0 and 'all checks passed' in good.stdout, (good.returncode, good.stdout, good.stderr)
+        lo = cache.index('static int fact_cache_mask_lib(')
+        hi = cache.index('\n}\n', lo) + 3
+        body = cache[lo:hi]
+        for name, before, after, expected in [
+            ('tbuf', 'e->src_kind == NVN_RB_TBUF ', '0 ', 'texture buffer (TBUF) refused'),
+            ('texu', 'e->src_kind == NVN_RB_TEXU ', '0 ', 'user-cbuf texture handle (TEXU) refused'),
+            ('tbufu', 'e->src_kind == NVN_RB_TBUFU ', '0 ', 'user-cbuf texture buffer handle (TBUFU) refused'),
+            ('texp', 'e->src_kind == NVN_RB_TEXP ', '0 ', 'whole texture pool (TEXP) refused'),
+            ('sampp', 'e->src_kind == NVN_RB_SAMPP ', '0 ', 'whole sampler pool (SAMPP) refused'),
+            ('image', 'e->cls == NVN_GPU_RES_IMAGE ', '0 ', 'storage image refused'),
+            ('image-tbuf', 'e->cls == NVN_GPU_RES_IMAGE_TBUF)', '0)', 'storage image buffer refused'),
+            ('array', 'e->count != 1 || ', '', 'combined texture array refused'),
+            ('high-slot', 'e->src_reg >= 32 || ', '', 'combined slot >= 32 refused'),
+            ('second-source', ' || e->src_reg2 != UINT16_MAX', '', 'separate sampler second source refused'),
+            ('live', '!pg->lib_sourced || ', '', 'live-compiled program refused'),
+            ('compute', ' || pg->is_compute', '', 'compute program refused'),
+        ]:
+            assert body.count(before) == 1, (name, 'mutation anchor')
+            r = build_run(name, cache[:lo] + body.replace(before, after) + cache[hi:])
+            assert r.returncode != 0 and ('FAIL: ' + expected) in r.stderr, (name, r.returncode, r.stdout, r.stderr)
+            print(f'NEGATIVE CONTROL PASS: lib mask {name} -> FAIL: {expected}', flush=True)
         return 0
 
     if sys.argv[1:] == ['--fu-reflection']:
@@ -378,6 +442,42 @@ void main() {{
         mut_res = subprocess.run([str(mut_exe), readonly_b64, '0'], capture_output=True, text=True, timeout=30)
         assert mut_res.returncode != 0 and 'FAIL: final module read-only proof' in mut_res.stderr, (mut_res.returncode, mut_res.stdout, mut_res.stderr)
         print('PASS: loaded image read, store, atomic across live and LibPack graphics programs (+ default negative control)')
+        return 0
+
+    if sys.argv[1:] == ['--rs-frag']:
+        # 内部分辨率：生产 build 给片元单项贴图记 rs_norm（graphics_image_layout_test.c rs_frag，真片元 SPIR-V 用 glslc 编）。
+        #   期望（手算，不跑被测实现）：只按归一化坐标采样、比例 50 → 1；同一份着色器比例 100（开关关）→ 0；
+        #   取纹素（没有 Ryujinx 倍率辅助函数）比例 50 → 0。负对照：撤掉「记 1」那一句 → 第一例必红
+        import base64
+        cmd = ['glslc', '--target-env=vulkan1.1'] if shutil.which('glslc') else ['glslangValidator', '-V', '--target-env', 'vulkan1.1']
+        encoded = {}
+        for name, body in [('sample', 'texture(t, vec2(0.5))'), ('fetch', 'texelFetch(t, ivec2(0), 0)')]:
+            frag = out/f'rs-{name}.frag'; spv = out/f'rs-{name}.spv'
+            frag.write_text(f'#version 450\nlayout(set=2,binding=0) uniform sampler2D t;\nlayout(location=0) out vec4 color;\nvoid main() {{ color = {body}; }}\n')
+            subprocess.run([*cmd, str(frag), '-o', str(spv)], check=True)
+            encoded[name] = base64.b64encode(spv.read_bytes()).decode()
+        test_src = (ROOT/'android/tests/graphics_image_layout_test.c').read_text()
+        inc_line = '#include "../native/gfx_plat/nvk_shader.c"'
+        assert test_src.count(inc_line) == 1, 'graphics_image_layout_test include anchor'
+        def build_exe(tag, shader):
+            src = out/f'graphics_image_layout_{tag}.c'
+            src.write_text(test_src.replace(inc_line, f'#include "{shader}"'))
+            exe = out/f'graphics-rs-{tag}'
+            host_link.run(base + ['-I' + str(ROOT/'android/tests'), str(src), *map(str, libs), strip, '-lm', '-o', str(exe)], check=True, timeout=120)
+            return exe
+        exe = build_exe('real', original)
+        for name, scale, want in [('sample', 50, 1), ('sample', 100, 0), ('fetch', 50, 0)]:
+            r = subprocess.run([str(exe), '--rs-frag', encoded[name], str(scale), str(want)], capture_output=True, text=True, timeout=30)
+            sys.stdout.write(r.stdout)
+            assert r.returncode == 0, (name, scale, want, r.stdout, r.stderr)
+        shader_src = original.read_text()
+        old = 'e->prog.rs_norm[ni] = 1;'
+        assert shader_src.count(old) == 1, 'rs_norm write anchor'
+        mut = out/'nvk_shader_rs_unwired.c'
+        mut.write_text(shader_src.replace(old, '(void)0;'))
+        r = subprocess.run([str(build_exe('unwired', mut)), '--rs-frag', encoded['sample'], '50', '1'], capture_output=True, text=True, timeout=30)
+        assert r.returncode != 0 and 'FAIL: rs_norm[0] = 0 (want 1' in r.stderr, (r.returncode, r.stdout, r.stderr)
+        print('NEGATIVE CONTROL PASS: rs_norm write removed -> normalized-only fragment texture reads 0')
         return 0
 
     if sys.argv[1:] in (['--warm-fout'], ['--warm-fout-mutants']):
@@ -483,8 +583,8 @@ void main() {{
             rc |= result.returncode
         return rc
 
-    live_modes = ('--tess-request', '--live-compile-default', '--live-compile-thread',
-                  '--cs-libpack', '--lp-gate', '--lp-numeric')
+    live_modes = ('--tess-request', '--live-compile-default', '--live-compile-thread', '--peek-live',
+                  '--cs-libpack', '--lp-gate', '--lp-numeric', '--lp-numeric-fetch', '--lp-ubo-peek')
     if len(sys.argv) == 2 and sys.argv[1] in live_modes:
         result = run(sys.argv[1][2:], original, args=(sys.argv[1],))
         sys.stdout.write(result.stdout)
@@ -566,6 +666,62 @@ void main() {{
         print(f'PASS: {len(mutants)} live compile negative controls')
         return 0
 
+    if sys.argv[1:] == ['--peek-live-mutants']:
+        # 首遇并行的负对照（--peek-live 的合同各自必须红在对应那条断言上）
+        text = original.read_text()
+        mutants = [
+            ('one-thread', 'const unsigned want = peek_threads_want();', 'const unsigned want = peek_threads_want() ? 1u : 1u;',
+             'three programs compile at the same time on three peek threads'),
+            ('no-cap', '        if (cap && mono_ms() - t0 >= cap) {', '        if (0) {',
+             'submit thread gives up F after the 300 ms cap'),
+            ('lib-only', '    struct entry *e = work_run(s, NVN_LF_CACHE_MISS, NULL, peek_live() ? WR_BG_LIVE : WR_BG_LIB);',
+             '    struct entry *e = work_run(s, NVN_LF_CACHE_MISS, NULL, WR_BG_LIB);',
+             'peek fetch B published a program from a background live compile'),
+            ('ubo-bytes-overread', '    memcpy(id->ubo_bytes, f->ubo_bytes, sizeof f->ubo_bytes);', '    memcpy(id->ubo_bytes, f->ubo_bytes, sizeof id->ubo_bytes);',
+             'replay of B hits the published program without compiling'),
+            ('bg-reject-published', '        if (status == LIVE_REJECTED && mode != WR_FG) {', '        if (0) {',
+             'background reject raises no compile_failed red'),
+            ('ubo-peek-no-seed', '    ubo_need_seed(st, stage_key_of(S, (unsigned)st));', '    if (S == &rp_S) ubo_need_seed(st, stage_key_of(S, (unsigned)st));',
+             'ubo peek fetch admits the library program with seeded UBO facts', '--lp-ubo-peek'),
+        ]
+        for name, old, new, expected, *more in mutants:
+            assert text.count(old) == 1, (name, 'mutation anchor')
+            mutant = out / ('peek-mutant-' + name + '.c')
+            mutant.write_text(text.replace(old, new))
+            result = run('peek-mutant-' + name, mutant, args=(more[0] if more else '--peek-live',))
+            assert result.returncode == 1 and expected in result.stderr, (name, f'returncode={result.returncode}', result.stdout, result.stderr[-2000:])
+            print(f'{name}: expected assertion failure: {expected}', flush=True)
+        print(f'PASS: {len(mutants)} peek live negative controls')
+        return 0
+
+    if sys.argv[1:] == ['--compute-peek-mutants']:
+        # 首遇推演·计算的负对照（--compute-peek 各自必须红在对应那条断言上）
+        text = original.read_text()
+        mutants = [
+            ('no-fetch', '    struct entry *e = warm_work_run(rec, 1);\n    if (!e && crq && crq->json) {',
+             '    struct entry *e = NULL; (void)warm_work_run;\n    if (0 && crq) {', 'compute peek publishes the prior session'),
+            ('wrong-identity', 'have_rq = 1; memcpy(ident, rq.identity, 32);', 'have_rq = 1; memcpy(ident, rq.canonical, 32);', 'compute peek publishes the prior session'),
+            ('lib-only', '    if (!e && crq && crq->json) {', '    if (0 && crq) {', 'the peek thread compiles it in the background'),
+            ('no-await', '        const int w = await_inflight(rq.identity, &win);', '        const int w = 0; (void)win;', 'replay waits for the in-flight background compile'),
+            ('reject-handback', '        else if (status == LIVE_REJECTED && (e = calloc(1, sizeof *e))) {', '        else if (status == LIVE_REJECTED && (atomic_fetch_add_explicit(&g_fu_bg_rejected, 1, memory_order_relaxed), 0)) {',
+             'a deterministic background reject is final'),
+            ('missing-fact-final', 'LIVE_REJECTED && strstr(oc.summary, "\\"code\\":\\"MISSING_FACT\\""))', 'LIVE_REJECTED && 0)',
+             'after a missing-fact background reject the submit thread compiles it itself'),
+        ]
+        for name, old, new, expected in mutants:
+            assert text.count(old) == 1, (name, 'mutation anchor')
+            path = out / ('cs-peek-mutant-' + name + '.c')
+            path.write_text(text.replace(old, new))
+            with tempfile.TemporaryDirectory(prefix='cs-peek-mutant-', dir=out) as td:
+                (Path(td) / 'manifest').mkdir(); (Path(td) / 'cache').mkdir()
+                env = dict(os.environ, S2A_PW_TEST_DIR=str(Path(td) / 'manifest'), S2A_DIRECT_CACHE_DIR=str(Path(td) / 'cache'))
+                env.pop('S2A_COMPUTE_WARM', None)
+                result = run('cs-peek-' + name, path, args=('--compute-peek',), env=env)
+                assert result.returncode != 0 and expected in result.stderr, (name, f'returncode={result.returncode}（负数 = 被信号杀）', result.stdout, result.stderr)
+                print(f'{name}: expected assertion failure: {expected}', flush=True)
+        print(f'PASS: {len(mutants)} compute peek negative controls')
+        return 0
+
     if sys.argv[1:] == ['--compute-warm-mutants']:
         text = original.read_text()
         mutants = [
@@ -602,7 +758,7 @@ void main() {{
 
     if sys.argv[1:] == ['--diag-mutants']:
         code = original.read_text()
-        old = 'const uint64_t trace = diag_begin(identity, stages, 1);'
+        old = 'const uint64_t trace = diag_begin(identity, stages, !bg);'
         assert code.count(old) == 1
         path = out / 'trace-mutant.c'
         path.write_text(code.replace(old, 'const uint64_t trace = 0; (void)identity; (void)stages; (void)diag_begin;'))
@@ -613,8 +769,8 @@ void main() {{
             print(f'PASS: {stage} event removal produces expected behavior failure')
         # 配对接口表诊断（nvk_link_map_diag）：不请求 / 不打印 / 请求不设上限，各撤一处，主用例对应断言必红
         for name, old, new, expected in (
-            ('link-map-no-request', 'in.link_map_diag = in.requires_linked_varying_interface && link_map_diag_want();',
-             'in.link_map_diag = 0 && link_map_diag_want();', 'link map diag on: paired request asks for the map'),
+            ('link-map-no-request', 'in.link_map_diag = mode == WR_FG && in.requires_linked_varying_interface && link_map_diag_want();',
+             'in.link_map_diag = 0 && mode == WR_FG && link_map_diag_want();', 'link map diag on: paired request asks for the map'),
             ('link-map-no-print', 'if (in.link_map_diag) link_map_note(', 'if (0 && in.link_map_diag) link_map_note(',
              'link map diag on: one line with program key and both sides'),
             ('link-map-level-ignored', 'if (level >= 2 && !link_map_interesting(vs, fs, level)) return;',
@@ -628,6 +784,69 @@ void main() {{
             result = run('trace-mutant-' + name, path)
             assert result.returncode and expected in result.stderr and 'error:' not in result.stderr, (result.stdout, result.stderr)
             print(f'PASS: {name} produces expected behavior failure')
+        return 0
+
+    if sys.argv[1:] == ['--lib-fact-mutants']:
+        # 负对照：撤掉库程序的事实复用登记，只差未读槽事实的第二个身份不再复用，--lib-fact 必红；
+        #   掩码不收组合表槽（漏掉反射出的贴图绑定）→ 读了该槽的库件被不同格式的身份复用，--lib-fact-read 必红
+        code = original.read_text()
+        print('【负对照开始】库程序事实复用', flush=True)
+        reg = 'if (fact_lib_on()) le->fact_ok = (uint8_t)fact_cache_mask_lib(&le->prog, le->fact_mask);'
+        assert code.count(reg) == 1, ('lib-fact-not-registered', 'mutation anchor')
+        path = out / 'lib-fact-mutant-not-registered.c'
+        path.write_text(code.replace(reg, reg.replace('if (fact_lib_on())', 'if (0 && fact_lib_on())')))
+        result = run('lib-fact-not-registered', path, args=('--lib-fact',))
+        expected = 'reuses the registered library program'
+        assert result.returncode != 0 and expected in result.stderr, ('lib-fact-not-registered', result.stdout[-2000:], result.stderr[-2000:])
+        print(f'lib-fact-not-registered: expected assertion failure: {expected}', flush=True)
+        print('【负对照结束】库程序事实复用', flush=True)
+        return 0
+
+    if sys.argv[1:] == ['--tally-line-mutants']:
+        # 负对照：「程序累计」行缓冲退回 640 字节（真机被截的那个大小），末段「库件准备复用」读不到，--lp-prepared 必红
+        code = original.read_text()
+        old, new = 'enum { NVK_TALLY_LINE = 1024 };', 'enum { NVK_TALLY_LINE = 640 };'
+        assert code.count(old) == 1, ('mutation anchor', old)
+        path = out / 'tally-line-mutant-640.c'
+        path.write_text(code.replace(old, new))
+        print('【负对照开始】程序累计行缓冲 640 字节', flush=True)
+        result = run('tally-line-640', path, args=('--lp-prepared',))
+        expected = 'tally line keeps its last field, prepared reuse'
+        assert result.returncode != 0 and expected in result.stderr, (f'returncode={result.returncode}', result.stdout[-2000:], result.stderr[-2000:])
+        print(f'640: expected assertion failure: {expected}', flush=True)
+        print('【负对照结束】程序累计行缓冲', flush=True)
+        return 0
+
+    if sys.argv[1:] == ['--spv-override-mutants']:
+        # 负对照：着色器替换的接线各撤一处，--spv-override 必红
+        code = original.read_text()
+        print('【负对照开始】着色器替换接线各撤一处', flush=True)
+        for name, old, new, expected in (
+            ('not-called', '        if (views[st].key) spv_override(views[st].key, st, &src);\n', '        (void)spv_override;\n',
+             'flag on, override present: fragment stage'),
+            ('flag-ignored', 'if (!v) return;\n    const char *dir = nvn_plat_dir(NVN_PLAT_DIR_CACHE);', 'const char *dir = nvn_plat_dir(NVN_PLAT_DIR_CACHE);',
+             'flag off, override present: fragment stage'),
+            ('no-magic-check', '&& b[0] == 0x07230203u', '',
+             'file is not SPIR-V: fragment stage'),
+        ):
+            mutant = code
+            if name == 'no-magic-check':
+                header = original.parent / 'nvk_spv_override.h'
+                htext = header.read_text()
+                assert htext.count(old) == 1, (name, 'mutation anchor', old)
+                mdir = out / 'spv-override-mutant-hdr'
+                mdir.mkdir(exist_ok=True)
+                (mdir / 'nvk_spv_override.h').write_text(htext.replace(old, new))
+                path = out / ('spv-override-mutant-' + name + '.c')
+                path.write_text(code.replace('#include "nvk_spv_override.h"', '#include "' + str(mdir / 'nvk_spv_override.h') + '"'))
+            else:
+                assert mutant.count(old) == 1, (name, 'mutation anchor', old)
+                path = out / ('spv-override-mutant-' + name + '.c')
+                path.write_text(mutant.replace(old, new))
+            result = run('spv-override-' + name, path, args=('--spv-override-off' if name == 'flag-ignored' else '--spv-override',))
+            assert result.returncode != 0 and expected in result.stderr, (name, f'returncode={result.returncode}', result.stdout, result.stderr)
+            print(f'{name}: expected assertion failure: {expected}', flush=True)
+        print('【负对照结束】着色器替换 3 处', flush=True)
         return 0
 
     if sys.argv[1:] == ['--gs-libpack-mutants']:
@@ -646,8 +865,11 @@ void main() {{
              'libpack VS-only: hit from the library, compiler not called'),
             # 库件结果备忘（11-26）：关掉备忘 = 同一组阶段键每次重读库件、重合成，必须红在「没重读库」那条
             # 变换反馈开着还取出包预编库：库里程序不声明 Xfb（真机崩），必须红在「bypasses the library」那条。
-            #   两道闸（取库处 !s->tf_on、状态闸 tf_on → 其他状态）各自都挡得住，单撤一道不红，所以两道一起撤
+            #   两道闸（取库处 !s->tf_on、状态闸 tf_on → 其他状态）各自都挡得住，单撤一道不红，所以两道一起撤；
+            #   取库要用的本笔绘制信息（draw）也只在 !s->tf_on 时算，一并撤——否则变异体拿未初始化的 draw 去取库，
+            #   红不红看栈上垃圾（12-17 #3290 把 draw.attr_types 送进库件准入后，垃圾类型被拒收，变异体漏网）
             ('tf-uses-lib', (('if (!bytes && !s->tf_on && libpack_fetch(', 'if (!bytes && libpack_fetch('),
+                             ('    if (!bytes && !s->tf_on) {\n        draw = libpack_draw(&s->f);', '    if (!bytes) {\n        draw = libpack_draw(&s->f);'),
                              ('    if (tf_on) return LIBPACK_OTHER_STATE;\n', '')), None,
              'transform feedback on bypasses the library'),
             ('memo-off', 'const int memo_ok = stages != 0x7u;', 'const int memo_ok = 0;',
@@ -728,7 +950,7 @@ void main() {{
              '{ un = 1; um[st] |= 1u << i; }', '{ un = 1; um[st] |= 1u << ((i + 1) & 15); }',
              "gate case 'unaligned storage, slot the program uses (fs)' #0: library not used"),
             ('ssbo-wrong-stage-read',
-             'sbu_stage_slots(stage_key((unsigned)st), (unsigned)st, q->prim, &used)', 'sbu_stage_slots(stage_key((unsigned)st), 0u, q->prim, &used)',
+             'sbu_stage_slots(stage_key_of(S, (unsigned)st), (unsigned)st, q->prim, &used)', 'sbu_stage_slots(stage_key_of(S, (unsigned)st), 0u, q->prim, &used)',
              "gate case 'unaligned storage, slot the program does not use': hit from the library"),   # 片元段（有非对齐绑定才会被问）当成顶点段去读：stage 对不上 → 说不准 → 被挡下
             ('ssbo-switch-ignored',
              '    if (un && nst <= RP_PROG_INLINE_STAGES && ssbo_used_slots_on()) {', '    if (un && nst <= RP_PROG_INLINE_STAGES && (ssbo_used_slots_on() || 1)) {',
@@ -876,10 +1098,34 @@ void main() {{
         print(f'PASS: {len(cases)} graphics image negative controls')
         return 0
 
+    if sys.argv[1:] == ['--ubo-len-mutants']:
+        # 负对照：句柄数组长度只给学过的槽（nvk_shader.c ubo_len_mask）。改回「所有槽都给」/ 不学 / 快路摘要不按学过的槽，各自必红
+        code = original.read_text()
+        variants = (
+            ('all-slots', '    if (!g_ubo_need_n) return 0;\n    const struct ubo_need *e = ubo_need_at(st, stage_key_of(S, (unsigned)st), 0);\n    return e ? e->len_mask : 0;\n',
+             '    (void)st; return 0xffff;\n', 'a shader that never asked for a buffer length gets no length in its request'),
+            ('no-learn', '    if (len_query) {', '    if (0 && len_query) {', 'missing cs c6 length is learned and compiled in the same dispatch'),
+            ('cs-sig-every-slot', '        if (lm >> i & 1u) MIX(ubo_len_bytes(S, 5, i));', '        (void)lm; MIX(ubo_len_bytes(S, 5, i));',
+             "an unlearned slot's binding size changes nothing"),
+            ('gfx-sig-every-slot', '            if (lm >> i & 1u) MIX(ubo_len_bytes(S, st, i));', '            (void)lm; MIX(ubo_len_bytes(S, st, i));',
+             'unlearned vs c3 size change reuses the program'),
+        )
+        print('【负对照开始】', flush=True)
+        for name, before, after, expected in variants:
+            assert code.count(before) == 1, (name, 'mutation anchor')
+            path = out / ('ubo-len-mutant-' + name + '.c')
+            path.write_text(code.replace(before, after))
+            result = run('ubo-len-' + name, path)
+            assert result.returncode != 0 and 'FAIL: ' + expected in result.stderr, (name, f'returncode={result.returncode}', result.stdout[-2000:], result.stderr[-4000:])
+            print(f'{name}: expected assertion failure: {expected}', flush=True)
+        print('【负对照结束】', flush=True)
+        print(f'PASS: {len(variants)} buffer-length learning negative controls')
+        return 0
+
     if sys.argv[1:] == ['--cs-ubo-sampler-mutants']:
         # 负对照（#1594 片 10）：计算程序装载时把游戏 UBO 形态的类型 3 句柄放进程序的 usrc 表（build_compute 的 usrc_put），撤掉 / 改成对所有项都放，默认流程里的用例必红
         code = original.read_text()
-        guard = '        if (le->src_kind == NVN_RB_TEXU && !usrc_put(&e->prog, b, le)) { red1("too_many_uniform_handles", "cs"); e->failed = 1; break; }\n'
+        guard = '        if (needs_usrc(le) && !usrc_put(&e->prog, b, le)) { red1("too_many_uniform_handles", "cs"); e->failed = 1; break; }\n'
         for name, new, expected in (
             ('no-usrc-put', '', 'compute UBO constant sampler layout entry'),
             ('usrc-put-for-all', '        if (!usrc_put(&e->prog, b, le)) { red1("too_many_uniform_handles", "cs"); e->failed = 1; break; }\n',
@@ -941,18 +1187,27 @@ void main() {{
         # guard; the compiler sees the copied producer and copied header.
         cache = (native/'gfx_plat/nvk_shader_fact_cache.h').read_text()
         base.append('-I'+str(native/'gfx_plat'))
-        for name, before, after in [
+        def scoped(text, scope):
+            # scope = 函数头前缀：变异只在这个函数体里找锚点、只改这一处；别的函数里出现同样的文字不影响
+            if scope is None:
+                return 0, len(text)
+            start = text.index(scope)
+            assert text.count(scope) == 1, (scope, 'scope anchor')
+            return start, text.index('\n}\n', start) + 3
+        for name, scope, before, after in [
             # 锚点取组合表那一行：事实复用放宽（#2166）后，表后高槽事实的检查里也有一模一样的尾巴（那处由 --fact-wide-mutants 的 tail-buffer-accepted 钉）
-            ('input', 't->handle != 8 + 2 * slot || t->cbuf_slot != -1 || t->separate || t->is_buffer) return 0;',
+            ('input', None, 't->handle != 8 + 2 * slot || t->cbuf_slot != -1 || t->separate || t->is_buffer) return 0;',
                       't->handle != 8 + 2 * slot || t->cbuf_slot != -1 || t->separate) return 0;'),
-            ('reflection', 'e->src_kind == NVN_RB_TBUF || ', ''),
+            # 反射段在 fact_cache_mask 里；库程序掩码 fact_cache_mask_lib 也有同样的拒收前缀，所以限定在函数体内找
+            ('reflection', 'static int fact_cache_mask(', 'e->src_kind == NVN_RB_TBUF || ', ''),
         ]:
-            assert cache.count(before) == 1, (name, 'mutation anchor')
+            lo, hi = scoped(cache, scope)
+            assert cache[lo:hi].count(before) == 1, (name, 'mutation anchor')
             directory = out/('tbuf-cache-' + name)
             directory.mkdir(exist_ok=True)
             shader = directory/'nvk_shader.c'
             shader.write_text(code)
-            (directory/'nvk_shader_fact_cache.h').write_text(cache.replace(before, after))
+            (directory/'nvk_shader_fact_cache.h').write_text(cache[:lo] + cache[lo:hi].replace(before, after) + cache[hi:])
             if name == 'input':
                 result = run('tbuf-cache-input-test', shader)
                 expected = 'TBUF input fact prevents dependency identity reuse'
@@ -1004,10 +1259,10 @@ void main() {{
             ('gs-key-omitted', 'for (uint32_t active = stages; active; active &= active - 1) MIX(stage_keys[__builtin_ctz(active)]);',
              'for (uint32_t active = stages & ~(1u << 2); active; active &= active - 1) MIX(stage_keys[__builtin_ctz(active)]);', 1,
              'changed GS key recompiles'),
-            ('gs-texture-omitted', 'MIX(rp_tex_fact_sig(rp_S.tex[st], 32, rp_S.tex_base, rp_S.tex_pool_n));',
-             'if (st != 2) MIX(rp_tex_fact_sig(rp_S.tex[st], 32, rp_S.tex_base, rp_S.tex_pool_n));', 1, 'changed GS texture fact recompiles'),
-            ('gs-separate-fast-omitted', 'MIX(sep_fact_sig(st));',
-             'if (st != 2) MIX(sep_fact_sig(st));', 1, 'GS separate texture fact reaches compiler'),
+            ('gs-texture-omitted', 'MIX(rp_tex_fact_sig(S->tex[st], 32, S->tex_base, S->tex_pool_n));',
+             'if (st != 2) MIX(rp_tex_fact_sig(S->tex[st], 32, S->tex_base, S->tex_pool_n));', 1, 'changed GS texture fact recompiles'),
+            ('gs-separate-fast-omitted', 'MIX(sep_fact_sig(S, st));',
+             'if (st != 2) MIX(sep_fact_sig(S, st));', 1, 'GS separate texture fact reaches compiler'),
             ('gs-separate-generation-omitted', 'const uint64_t sg = rp_tex_sep_gen[st], rg = rp_tex_reg_gen();',
              'const uint64_t sg = st == 2 ? 0 : rp_tex_sep_gen[st], rg = rp_tex_reg_gen();', 1, 'changed GS separate slot invalidates cached signature and recompiles'),
             ('gs-separate-stage-wrong', 'ubo_st_name(st), (uint32_t)(90',
@@ -1018,8 +1273,8 @@ void main() {{
              'if (0 && !shader_texture_pool_ready()) return -1;', 2, 'expected accounting=texture_pool_over_limit'),
             ('wrong-gfx-length', 'in.texture_array_length = s->tex_pool_n;',
              'in.texture_array_length = 1;', 1, 'gfx n=7 request retains exact capacity'),
-            ('wrong-cs-length', 'st.tex_pool_n = (uint32_t)rp_S.tex_pool_n;',
-             'st.tex_pool_n = 1;', 1, 'cs n=7 request retains exact capacity'),
+            ('wrong-cs-length', 'st_->tex_pool_n = (uint32_t)S->tex_pool_n;',
+             'st_->tex_pool_n = 1;', 1, 'cs n=7 request retains exact capacity'),
             ('wrong-identity', 'id.texture_array_length = (uint32_t)rp_S.tex_pool_n;',
              'id.texture_array_length = 1;', 1, 'rebind changes request and identity'),
             ('drop-debug-log', 'nvn_plat_flag("nvk_texpool_log", 0)',
@@ -1037,26 +1292,27 @@ void main() {{
              '(void)g_pool_request_rejected;', 1, 'request failure is counted separately'),
             ('drop-separate-vs', 'if (stages & (1u << st)) for (int slot = 0; slot < 128; slot++) {',
              'if (st != 0 && (stages & (1u << st))) for (int slot = 0; slot < 128; slot++) {', 1, 'separate VS registered view fact is sent'),
-            ('drop-separate-cs', 'for (int slot = 0; slot < 128; slot++) {\n        uint64_t h = rp_S.tex[5][128 + slot];',
-             'for (int slot = 0; slot < 0; slot++) {\n        uint64_t h = rp_S.tex[5][128 + slot];', 1, 'separate CS registered texture fact is sent'),
-            ('drop-separate-fast-identity', 'MIX(sep_fact_sig(0));',
-             '(void)rp_S.tex[0][128];', 1, 'separate texture rebind invalidates fast identity'),
+            ('drop-separate-cs', 'for (int slot = 0; slot < 128; slot++) {\n        uint64_t h = S->tex[5][128 + slot];',
+             'for (int slot = 0; slot < 0; slot++) {\n        uint64_t h = S->tex[5][128 + slot];', 1, 'separate CS registered texture fact is sent'),
+            ('drop-separate-fast-identity', 'MIX(sep_fact_sig(S, 0));',
+             '(void)S->tex[0][128];', 1, 'separate texture rebind invalidates fast identity'),
             # 计算程序快路：摘要里每一项各去掉一次，对应的负对照用例必须变红；快路本身关掉，「换地址仍复用」那条必须变红。
             ('cs-fast-path-disabled', 'const struct rp_prog *hit = fast ? last_find(key, pc.session, pc.generation, bad_gen) : NULL;',
              'const struct rp_prog *hit = (fast && 0) ? last_find(key, pc.session, pc.generation, bad_gen) : NULL;', 1,
              'CS new addresses and same-fact handles reuse the program without a request'),
             ('cs-epoch-omitted', 'MIX(0xC5C5C5C5C5C5C5C5ull); MIX(s2a_source_epoch());',
              'MIX(0xC5C5C5C5C5C5C5C5ull); (void)s2a_source_epoch();', 1, 'CS source poison advances the epoch'),
-            ('cs-source-key-omitted', '{ uint64_t k; memcpy(&k, rp_S.skey[5], 8); MIX(k); }',
-             '{ (void)rp_S.skey[5]; }', 1, 'changed CS source key recompiles'),
-            ('cs-ubo-use-omitted', '{ uint32_t m = 0; for (int i = 0; i < 16; i++) if (rp_S.ubo[5][i].size) m |= 1u << i; MIX(m); }',
-             '{ (void)rp_S.ubo[5]; }', 1, 'changed CS constant-buffer use recompiles'),
-            ('cs-unaligned-omitted', 'rp_S.ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un);',
-             'rp_S.ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un & 0);', 1, 'unaligned CS storage address recompiles'),
-            ('cs-pool-omitted', 'MIX(rp_S.tex_pool_n); MIX(rp_S.samp_pool_n); MIX(rp_S.tex_base);',
+            ('cs-source-key-omitted', '{ uint64_t k; memcpy(&k, S->skey[5], 8); MIX(k); }',
+             '{ (void)S->skey[5]; }', 1, 'changed CS source key recompiles'),
+            # 计算键里用户常量缓冲「有没有」的掩码不进摘要（学过长度的槽另 MIX 长度，见 cs-sig-every-slot）
+            ('cs-ubo-use-omitted', '        if (lm >> i & 1u) MIX(ubo_len_bytes(S, 5, i));   // 同图形：只有学过的槽（见 ubo_len_mask）\n    } MIX(m); }',
+             '        if (lm >> i & 1u) MIX(ubo_len_bytes(S, 5, i));   // 同图形：只有学过的槽（见 ubo_len_mask）\n    } MIX(m & 0); }', 1, 'changed CS constant-buffer use recompiles'),
+            ('cs-unaligned-omitted', 'S->ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un);',
+             'S->ssbo[5][i].addr % pc->storage_buffer_offset_alignment) un = 1; MIX(un & 0);', 1, 'unaligned CS storage address recompiles'),
+            ('cs-pool-omitted', 'MIX(S->tex_pool_n); MIX(S->samp_pool_n); MIX(S->tex_base);',
              'MIX(0);', 1, 'CS pool size update recompiles'),
-            ('cs-combined-omitted', 'MIX(combined_fact_sig(5));', '(void)0;', 1, 'changed CS texture fact recompiles'),
-            ('cs-separate-omitted', 'MIX(sep_fact_sig(5));', '(void)0;', 1, 'changed CS separate texture fact recompiles'),
+            ('cs-combined-omitted', 'MIX(combined_fact_sig(S, 5));', '(void)0;', 1, 'changed CS texture fact recompiles'),
+            ('cs-separate-omitted', 'MIX(sep_fact_sig(S, 5));', '(void)0;', 1, 'changed CS separate texture fact recompiles'),
             ('cs-separate-generation-omitted', 'const uint64_t sg = rp_tex_sep_gen[st], rg = rp_tex_reg_gen();',
              'const uint64_t sg = st == 5 ? 0 : rp_tex_sep_gen[st], rg = rp_tex_reg_gen();', 1, 'changed CS separate texture fact recompiles'),
             # 图形 / 计算共用的快表（#1146）：桶数退回 512，「同一旧桶里的 5 个键共存」必须变红；收尾不释放表，「会话收尾释放」必须变红；
@@ -1082,15 +1338,15 @@ void main() {{
             # 高槽（c2 字 72–86）事实、签名与图像优先：撤掉任一处，对应断言必须变红
             ('high-facts-withdraw', 'for (int slot = 0; slot < 8; slot++) {\n            long id = handles[slot]',
              'for (int slot = 0; slot < 0; slot++) {\n            long id = handles[slot]', 1, 'high-slot texture fact'),
-            ('high-signature-withdraw', 'MIX(graphics_high_fact_sig(st));', '(void)st; (void)graphics_high_fact_sig;', 1,
+            ('high-signature-withdraw', 'MIX(graphics_high_fact_sig(S, st));', '(void)st; (void)graphics_high_fact_sig;', 1,
              'high-slot image precedence invalidates identity'),
-            ('high-image-precedence-withdraw', 'rp_S.img[st][slot] ? rp_S.img[st][slot] : rp_S.tex[st][32 + slot]',
-             'rp_S.tex[st][32 + slot]', 1, 'high-slot image precedence invalidates identity'),
+            ('high-image-precedence-withdraw', 'S->img[st][slot] ? S->img[st][slot] : S->tex[st][32 + slot]',
+             'S->tex[st][32 + slot]', 1, 'high-slot image precedence invalidates identity'),
             # 会话重置清空事实复用的别名表与依赖索引（rp_shader_reset → fact_cache_reset）
             ('fact-reset-withdraw', '    fact_cache_reset();', '    (void)fact_cache_reset;', 1, 'reset clears aliases and dependency index'),
             # 只有活动阶段的 UBO 使用进图形请求事实（不活动阶段的 UBO 不改身份）
-            ('inactive-ubo-withdraw', 'for (int st = 0; st < nst; st++) if (stages & (1u << st)) { uint32_t m = 0;',
-             'for (int st = 0; st < 6; st++) { uint32_t m = 0;', 1,
+            ('inactive-ubo-withdraw', 'for (int st = 0; st < nst; st++) if (stages & (1u << st)) {\n        uint32_t m = 0;\n        const uint16_t lm = ubo_len_mask(S, st);',
+             'for (int st = 0; st < 6; st++) {\n        uint32_t m = 0;\n        const uint16_t lm = ubo_len_mask(S, st);', 1,
              'inactive stage UBO keeps graphics identity'),
             ('alias-bg-fact-mask-omitted', 'if (!compute && e && !e->failed && !(rec->stage_mask & 0x18u)) e->fact_ok = (uint8_t)fact_cache_mask(bytes, len, &e->prog, e->fact_mask, &e->fact_probes);',
              '(void)0;', 1, 'alias fact-bg[on] s2: identity differing only in an unread texture fact reuses the program'),
@@ -1141,6 +1397,20 @@ void main() {{
              'a texture-kind rejection prints only the program line'),
             ('image-counter-not-recorded', '    nvn_unimpl("shader", name, NULL);\n    g_img_reject_total++;',
              '    (void)0;\n    g_img_reject_total++;', 1, 'slot unbound, pool entry 0 not registered: counter image_fact_unbound'),
+            # c2 分离表采样事实缺失（#3457 sep_fact_reject）：分类、坐标换算、坐标过滤、接线各撤一次，对应用例必须变红
+            ('sep-unbound-as-no-texture', 'miss->why = h ? IMGF_NO_TEXTURE : IMGF_UNBOUND; continue;', 'miss->why = IMGF_NO_TEXTURE; continue;', 1,
+             'slot 18 unbound, pool entry 0 not registered: counter sep_fact_unbound'),
+            ('sep-no-fact-dropped', '{ miss->why = (uint8_t)IMGF_NO_FACT; continue; }', '{ continue; }', 1,
+             'slot 18 registered texture whose format has no fact: counter sep_fact_no_fact'),
+            ('sep-slot-offset', 'const int slot = (int)((word - 90) / 2);', 'const int slot = (int)((word - 88) / 2);', 1,
+             'constant handle 126, slot 18 handle names an unregistered texture: counter'),
+            ('sep-word-range-widened', 'word < 90 || word > 344', 'word < 90 || word > 346', 1, 'word 346 above the table: no separate-fact line'),
+            ('sep-cbuf-ignored', '(cbuf != -1 && cbuf != 2) || ', '', 1, 'cbuf slot 1: no separate-fact line'),
+            ('sep-odd-word-accepted', 'word > 344 || (word & 1)) return;', 'word > 344) return;', 1, 'odd word 127: no separate-fact line'),
+            ('sep-never-called', '    sep_reject_context(s, reason, message, key);\n', '    if (0) sep_reject_context(s, reason, message, key);\n', 1,
+             'constant handle 126, slot 18 handle names an unregistered texture: counter'),
+            ('sep-texture-not-printed', '" handle=0x%x texture=%d", m->handle, (int)m->id', '" handle=0x%x texture=%d", m->handle, 0', 1,
+             'constant handle 126, slot 18 handle names an unregistered texture: one separate-fact line that says why'),
         ]
         for name, before, after, count, expected, *more in changes:
             assert text.count(before) == count, (name, 'mutation anchor')
@@ -1243,7 +1513,7 @@ void main() {{
         print(f'PASS: {len(changes)} negative controls')
         return 0
     if sys.argv[1:]:
-        raise ValueError('usage: nvk_shader_pool_test.py [--withdraw | --fact-wide-mutants | --gs-libpack-mutants | --lp-prepared | --lp-prepared-plain | --cs-libpack-mutants | --lp-gate-mutants | --compute-warm-mutants | --diag-mutants | --live-compile-mutants | --graphics-image-mutants | --cs-ubo-sampler-mutants]'
+        raise ValueError('usage: nvk_shader_pool_test.py [--withdraw | --ubo-len-mutants | --rs-frag | --lib-mask-mutants | --fact-wide-mutants | --gs-libpack-mutants | --lp-prepared | --lp-prepared-plain | --cs-libpack-mutants | --lp-gate-mutants | --compute-warm-mutants | --diag-mutants | --live-compile-mutants | --graphics-image-mutants | --cs-ubo-sampler-mutants]'
                          '（其余参数是 gs_compiler_chain_test.py / tbuf_compiler_chain_test.py 的子命令）')
     # 存储图像的声明（数值类 + SPIR-V Image Format）落程序记录：生产 sampled_decl，手搭 SPIR-V
     exe = out/'image-decl'
@@ -1281,6 +1551,16 @@ void main() {{
     # 三段程序（vs + fs + gs）查出包预编库：环境变量与深度能力缓存是进程级的，单独起一个进程
     gsl = run('test-gs-libpack', original, args=('--gs-libpack',))
     sys.stdout.write(gsl.stdout); sys.stderr.write(gsl.stderr)
+    # 调试开关 nvk_spv_override：开关在进程内只读一次，开（替换 / 没文件 / 不是 SPIR-V）与关各起一个进程；负对照见 --spv-override-mutants
+    spo = run('test-spv-override', original, args=('--spv-override',))
+    sys.stdout.write(spo.stdout); sys.stderr.write(spo.stderr)
+    # 事实复用登记出包预编库程序（fact_cache_mask_lib）：开（生产缺省）/ 关（nvk_fact_lib=0）各一个进程，开关进程内只读一次
+    lfact = run('test-lib-fact', original, args=('--lib-fact',))
+    sys.stdout.write(lfact.stdout); sys.stderr.write(lfact.stderr)
+    lfact_off = subprocess.run([str(out/'test-lib-fact'), '--lib-fact-off'], capture_output=True, text=True, timeout=30)
+    sys.stdout.write(lfact_off.stdout); sys.stderr.write(lfact_off.stderr)
+    spo_off = subprocess.run([str(out/'test-spv-override'), '--spv-override-off'], capture_output=True, text=True, timeout=30)
+    sys.stdout.write(spo_off.stdout); sys.stderr.write(spo_off.stderr)
     # 计算程序查出包预编库的非对齐闸（#496085）：库根环境变量进程级，单独起一个进程
     csl2 = run('test-cs-libpack', original, args=('--cs-libpack',))
     sys.stdout.write(csl2.stdout); sys.stderr.write(csl2.stderr)
@@ -1307,8 +1587,14 @@ void main() {{
         env.update(S2A_COMPUTE_WARM='0', S2A_DIRECT_CACHE_DIR=str(cache_off))
         cs_off = run('test-compute-warm-off', original, args=('--compute-warm-off',), env=env)
         sys.stdout.write(cs_off.stdout); sys.stderr.write(cs_off.stderr)
-    return (result.returncode or live_rc or gsl.returncode or csl2.returncode or off.returncode or fact_off.returncode or
-            fact_default.returncode or on.returncode or cs_off.returncode)
+    with tempfile.TemporaryDirectory(prefix='compute-peek-', dir=out) as td:   # 首遇推演·计算：上一局存进跨局缓存，下一局推演后台取
+        (Path(td) / 'manifest').mkdir(); (Path(td) / 'cache').mkdir()
+        env = dict(os.environ, S2A_PW_TEST_DIR=str(Path(td) / 'manifest'), S2A_DIRECT_CACHE_DIR=str(Path(td) / 'cache'))
+        env.pop('S2A_COMPUTE_WARM', None)
+        cpeek = run('test-compute-peek', original, args=('--compute-peek',), env=env)
+        sys.stdout.write(cpeek.stdout); sys.stderr.write(cpeek.stderr)
+    return (result.returncode or live_rc or gsl.returncode or spo.returncode or spo_off.returncode or lfact.returncode or lfact_off.returncode or csl2.returncode or off.returncode or fact_off.returncode or
+            fact_default.returncode or on.returncode or cs_off.returncode or cpeek.returncode)
 
 if __name__ == '__main__':
     raise SystemExit(main())

@@ -3,7 +3,7 @@
 //   （命令记录区基址 / 虚拟池区长 / 切不切），并提供 LOG（native.h）、<pthread.h>、<sys/mman.h>。
 // 本文件定义 CMD_ARENA、g_ca_used / g_va_used / g_ca_mu 与下面 8 个 s2a_*_arena_* 函数。
 #define CMD_ARENA (1ull << 30)
-static uint64_t g_ca_used, g_va_used;   // g_ca_base / g_ca_cut / g_va_cap 由包含方在 include 之前定义（vawin.c：s2a_window_snap_late 要用）
+static uint64_t g_ca_used, g_va_used;   // g_ca_base / g_ca_cut / g_va_cap 由包含方在 include 之前定义
 static pthread_mutex_t g_ca_mu = PTHREAD_MUTEX_INITIALIZER;
 void *s2a_cmd_arena_map(uint64_t len) {   // 录的进程：切一段可读写的；没有区 / 放的进程 / 切满返回 NULL（调用方退回 mmap(NULL)）
     if (!g_ca_base || !g_ca_cut || !len) return NULL;

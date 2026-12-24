@@ -4,6 +4,7 @@
 #define main snapshot_fixture_main
 #define nvn_plat_flag snapshot_plat_flag
 #include "t_feedback.c"
+#include "vk_die.h"
 #undef main
 #undef nvn_plat_flag
 #include "nvn_unimpl.h"
@@ -19,7 +20,9 @@ static unsigned read_nlayout, read_npipe, read_bound_sets, read_bound_pipe, read
 extern __typeof__(vkCreatePipelineLayout) __real_vkCreatePipelineLayout;
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreatePipelineLayout(VkDevice d,const VkPipelineLayoutCreateInfo *p,
         const VkAllocationCallbacks *a,VkPipelineLayout *out) {
-    VkResult r=__real_vkCreatePipelineLayout(d,p,a,out);pthread_mutex_lock(&observed_mu);
+    VkResult r=__real_vkCreatePipelineLayout(d,p,a,out);
+    if (!atomic_load(&observed_active)) return r;
+    pthread_mutex_lock(&observed_mu);
     if(r==VK_SUCCESS){unsigned i=0;while(i<read_nlayout&&read_layouts[i].layout!=*out)i++;
         if(i==read_nlayout){REQUIRE(i<64);read_nlayout++;}read_layouts[i].layout=*out;read_layouts[i].nsets=p->setLayoutCount;}
     pthread_mutex_unlock(&observed_mu);return r;
@@ -27,7 +30,9 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreatePipelineLayout(VkDevice d,const Vk
 extern __typeof__(vkCreateGraphicsPipelines) __real_vkCreateGraphicsPipelines;
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDevice d,VkPipelineCache cache,uint32_t n,
         const VkGraphicsPipelineCreateInfo *p,const VkAllocationCallbacks *a,VkPipeline *out) {
-    VkResult r=__real_vkCreateGraphicsPipelines(d,cache,n,p,a,out);pthread_mutex_lock(&observed_mu);
+    VkResult r=__real_vkCreateGraphicsPipelines(d,cache,n,p,a,out);
+    if (!atomic_load(&observed_active)) return r;
+    pthread_mutex_lock(&observed_mu);
     for(uint32_t j=0;j<n;j++)if(out[j]){
         unsigned l=0;while(l<read_nlayout&&read_layouts[l].layout!=p[j].layout)l++;REQUIRE(l<read_nlayout);
         unsigned i=0;while(i<read_npipe&&read_pipes[i].pipe!=out[j])i++;
@@ -43,7 +48,7 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDevice d,VkPip
 }
 extern __typeof__(vkCmdBindPipeline) __real_vkCmdBindPipeline;
 VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdBindPipeline(VkCommandBuffer c,VkPipelineBindPoint b,VkPipeline p) {
-    if(b==VK_PIPELINE_BIND_POINT_GRAPHICS){pthread_mutex_lock(&observed_mu);
+    if(atomic_load(&observed_active) && b==VK_PIPELINE_BIND_POINT_GRAPHICS){pthread_mutex_lock(&observed_mu);
         unsigned i=0;while(i<read_npipe&&read_pipes[i].pipe!=p)i++;REQUIRE(i<read_npipe);
         read_bound_pipe=i;read_bound_sets=read_pipes[i].nsets;REQUIRE(read_bound_sets<=16);pthread_mutex_unlock(&observed_mu);}
     __real_vkCmdBindPipeline(c,b,p);
@@ -82,6 +87,7 @@ extern __typeof__(vkCreateRenderPass) __real_vkCreateRenderPass;
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateRenderPass(VkDevice d,const VkRenderPassCreateInfo *p,
         const VkAllocationCallbacks *a,VkRenderPass *out) {
     VkResult r=__real_vkCreateRenderPass(d,p,a,out);
+    if (!atomic_load(&observed_active)) return r;
     pthread_mutex_lock(&observed_mu);
     if(r==VK_SUCCESS){unsigned k=0;while(k<read_np&&read_passes[k].pass!=*out)k++;
         if(k==read_np){REQUIRE(read_np<256);read_np++;}REQUIRE(p->attachmentCount<=9);
@@ -155,8 +161,8 @@ static void read_draw(void) {
         read_pipes[read_bound_pipe].mask[0],read_bound_sets);
     for(unsigned s=0;s<read_bound_sets;s++)if(observed_bound[s]){
         unsigned set=observed_set(observed_bound[s]);
-        for(unsigned b=0;b<4;b++)for(unsigned e=0;e<8;e++){
-            VkImageView view=observed_sets[set].views[b][e];if(!view)continue;unsigned v=observed_view(view);
+        for(unsigned q=0;q<observed_sets[set].n;q++){
+            VkImageView view=observed_sets[set].e[q].view;if(!view)continue;unsigned v=observed_view(view);
             for(unsigned k=0;k<observed_fbs[f].n;k++){
                 unsigned a=observed_view(observed_fbs[f].views[k]);
                 if(observed_views[v].image!=observed_views[a].image||!observed_intersects(observed_views[v].range,observed_views[a].range))continue;
@@ -185,11 +191,12 @@ static const struct read_case read_matrix[]={
     {"color-released-attachment",0,0,9,0,0},{"depth-released-attachment",1,0,9,1,0},
 };
 static void read_case_run(struct s2a_vk_device *device,const char *dir,const struct read_case *test) {
+    observer_stop();
+    nvn_gpu_open_desc od={0};od.host_device=device;od.app_label="feedback-read";GPU(nvn_gpu_open(&od,&err));
     observer_reset();read_np=read_bad_pass=read_bad_write=read_live=0;read_active=VK_NULL_HANDLE;
     read_nlayout=read_npipe=read_bound_sets=0;
     read_bound_pipe=64;read_stencil_masks[0]=read_stencil_masks[1]=255;
     read_check_layout=test->sequence==8;read_bad_layout=read_next_clear=0;
-    nvn_gpu_open_desc od={0};od.host_device=device;od.app_label="feedback-read";GPU(nvn_gpu_open(&od,&err));
     nvn_gpu_layout_ent ent[2]={{0}};ent[0].cls=NVN_GPU_RES_TEX;ent[1].cls=NVN_GPU_RES_SAMP;ent[1].binding=1;
     for(unsigned i=0;i<2;i++){ent[i].count=1;ent[i].access=NVN_GPU_ACC_R;ent[i].stages=1u<<NVN_GPU_SH_FS;}
     nvn_gpu_layout layout={.ent=ent,.nent=2};
@@ -267,18 +274,19 @@ static void read_case_run(struct s2a_vk_device *device,const char *dir,const str
     unsigned bad=bad_pixels||observed_copies!=expected_copies||read_bad_pass||read_bad_write||read_bad_layout||(read_check_layout&&read_next_clear!=1);
     printf("feedback-read case=%s copies=%u expected=%u live=%u unsafe-pass=%u unsafe-write=%u pixel-bad=%u source-diff=%u/16 bad=%u layout-bad=%u next-clear=%u\n",test->name,observed_copies,expected_copies,read_live,read_bad_pass,read_bad_write,bad_pixels,source_diff,bad,read_bad_layout,read_next_clear);
     failures+=!!bad;read_cases++;nvn_gpu_buf_release(rb,NULL,NULL);nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs[0]);nvn_gpu_shader_release(fs[1]);
-    GPU(nvn_gpu_close(5000000000ull,&err));REQUIRE(!observed_early_destroy);
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));REQUIRE(!observed_early_destroy);
 }
 // 两个逻辑通道在同一命令段中；中间没有上传、读回或游戏屏障。
 // A 写每列不同的深度；B 保留深度测试并采列 2，把 3/8 编码到颜色目标。
 static void prefrag_case(struct s2a_vk_device *device, const char *dir, nvn_gpu_stage consumer, int detached) {
+    observer_stop();
+    nvn_gpu_open_desc od = {.host_device = device, .app_label = "prefrag-depth"};
+    GPU(nvn_gpu_open(&od, &err));
     observer_reset();
     read_np = read_nlayout = read_npipe = read_bound_sets = 0;
     read_bad_write = read_bad_pass = read_live = 0;
     read_active = VK_NULL_HANDLE;
     read_bound_pipe = 64;
-    nvn_gpu_open_desc od = {.host_device = device, .app_label = "prefrag-depth"};
-    GPU(nvn_gpu_open(&od, &err));
 
     nvn_gpu_layout_ent ent[2] = {
         {.cls = NVN_GPU_RES_TEX, .count = 1, .access = NVN_GPU_ACC_R, .stages = 1u << consumer},
@@ -374,7 +382,7 @@ static void prefrag_case(struct s2a_vk_device *device, const char *dir, nvn_gpu_
     if (vs) nvn_gpu_shader_release(read_vs);
     nvn_gpu_shader_release(ramp);
     nvn_gpu_shader_release(fullscreen);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 }
 
 struct pd_result {
@@ -467,7 +475,7 @@ static void pd_defer_xfer_case(struct s2a_vk_device *device, const char *dir) {
     nvn_gpu_tex_release(src);
     nvn_gpu_shader_release(green);
     nvn_gpu_shader_release(fullscreen);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 }
 
 // 第一遍写颜色附件，第二遍在同一个查询槽下画两笔：先画普通三角形，再从顶点着色器读第一遍的附件。
@@ -583,7 +591,7 @@ static void pd_occl_defer_case(struct s2a_vk_device *device, const char *dir, in
     nvn_gpu_shader_release(read_vs);
     nvn_gpu_shader_release(green);
     nvn_gpu_shader_release(fullscreen);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 }
 
 int main(int argc,char **argv) {

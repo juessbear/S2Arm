@@ -204,6 +204,10 @@ EXPLAIN = (
     #   11-20 定因（D-6NB2 / D-KRNJ）：这不是网络问题——苹果 GSA 边缘层拒收 X-Mme-Client-Info 系统名写 macOS; 的请求，一律 503，换网络、换 anisette 服务器都一样；
     #   随包 plumesign 补丁 0002 曾这样拼（s2a4 起改 Mac OS X;）。单列 apple_login_refused，不再叫玩家换网络 / 换 DNS
     (r'http request error 5\d\d attempting to connect to https?://[^\s]*\bapple\.com', 'apple_login_refused'),
+    # -29004「possible environment mismatch」(provisioning 层、核账号前被拒)：12-23 定因——发给苹果的 client-info 机型
+    #   ≠ 所用 anisette 源的机型(补丁 0011 (b) 已让 provisioning 跟随源机型、规整 OS token，消除此拒)。留这条分类兜底：
+    #   万一再现(如源换成 <10.13 机型)，按 apple_login_refused 给玩家普通提示，不把 SRP 英文原句上屏
+    (r'-29004|possible environment mismatch', 'apple_login_refused'),
     # Apple ID 在多个团队里、没定下用哪个（补丁 0007 的 plumesign 说清这一句；D-QH77）：和登录过期无关，叫玩家重新登录没用
     (r's2a_team_not_chosen', 'apple_team_not_chosen'),
     (r's2a_no_team', 'apple_no_team'),   # 账号一个团队都没有：旧 plumesign 也走那个选单、报同一句 not a terminal（dialoguer 先判没终端、再判列表空），新的说清
@@ -249,6 +253,46 @@ def explain(text):
     for pat, code in EXPLAIN:
         if re.search(pat, t): return code
     return 'device_install_failed'
+
+
+# 签名辅助（anisette）服务器坏了还是这台电脑的网络不通（12-19 D-BA48：mac-ani.jkcoxson.com 对所有人回 502，提示却叫玩家查网络）。
+#   Impactor 的原话分不清这两种（DNS 失败、超时、回来的不是 JSON 都有），所以失败后探一次：服务器回了正常的 client_info → 只是一时没连上（照旧说查网络、再试）；
+#   回错误 / 不是 JSON / 不回应、而苹果的服务器能连上 → 服务器故障（signing_server_down，不叫玩家查网络）；两头都连不上 → 这台电脑的网络（照旧）
+ANISETTE_V3 = 'https://mac-ani.jkcoxson.com'   # 随包 Impactor 的缺省服务器（omnisette DEFAULT_ANISETTE_URL_V3）；补丁 0001 换过备用服务器的，以报错原文里的地址为准
+NET_CONTROL = 'https://www.apple.com/library/test/success.html'   # 对照：苹果自家的连通性探测页，签名本来也要连苹果
+
+
+def _reach(url, timeout):
+    """→ (HTTP 状态码, 正文前 64 KB)；连不上 / 超时 → None"""
+    import urllib.error
+    import urllib.request
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'S2Arm'}), timeout=timeout) as r:
+            return r.status, r.read(65536)
+    except urllib.error.HTTPError as e:
+        return e.code, b''
+    except (OSError, ValueError):
+        return None
+
+
+def anisette_probe(text='', timeout=8, reach=_reach):
+    """→ 'ok'（服务器回了正常的 client_info）/ 'down'（回错误、不是 JSON，或不回应而苹果能连上）/ 'network'（两头都连不上）"""
+    m = re.search(r'(https://[a-z0-9.-]+)/v3/', text or '', re.I)
+    got = reach((m.group(1) if m else ANISETTE_V3) + '/v3/client_info', timeout)
+    if got is None:
+        return 'down' if reach(NET_CONTROL, timeout) is not None else 'network'
+    status, body = got
+    try:
+        ok = status == 200 and isinstance(json.loads(body), dict)
+    except ValueError:
+        ok = False
+    return 'ok' if ok else 'down'
+
+
+def refine_server(code, text='', probe=None):
+    """连不上签名辅助服务器（signing_server_unreachable）时探一次，服务器故障改报 signing_server_down；别的码原样（不探）。
+    probe 缺省在调用时取模块里的 anisette_probe（测试替换它就生效）"""
+    return 'signing_server_down' if code == 'signing_server_unreachable' and (probe or anisette_probe)(text) == 'down' else code
 
 
 def exe_version(path):

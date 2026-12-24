@@ -17,6 +17,8 @@
 #include <string.h>
 #include <stdio.h>
 #ifndef S2A_ADPF_TEST
+#include <stdbool.h>
+#include "debug_gate.h"
 #include <dirent.h>
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -338,8 +340,9 @@ static int enabled = 1;
 //   members = 会话里现在的成员。threads_dirty：pinned 变了，下一帧补进会话。session_gen：扫描在锁外读 /proc，回来时会话换过就作废
 static int32_t pinned[ADPF_MAX_PINNED], extra[ADPF_MAX_THREADS], members[ADPF_MAX_THREADS];
 #ifndef S2A_ADPF_TEST
-static clockid_t pinned_clock[ADPF_MAX_PINNED];
+static clockid_t pinned_clock[ADPF_MAX_PINNED], completion_clock;
 #endif
+static int32_t completion_tid;
 static int npinned, nextra, nmembers, threads_dirty, scan_frames;
 static uint64_t session_gen, members_gen;
 static int thread_logs;
@@ -368,8 +371,32 @@ static uint64_t scan_prev_ns;
 int s2a_adpf_session_active(void) {
     return atomic_load_explicit(&session_active, memory_order_relaxed);
 }
+// mu 内维护近 5 秒的递增候选队列，相同周期只留最新一帧。最小值过期后次小值接替。
+static int target_win;
+enum { WIN_CAP = 1024 };
+static struct { uint64_t at; int64_t period; } win[WIN_CAP];
+static unsigned win_head, win_len;
+static int64_t target_min_locked(uint64_t now, int64_t period) {
+    while (win_len && now - win[win_head].at >= 5000000000ULL) {
+        win_head = (win_head + 1) % WIN_CAP; win_len--;
+    }
+    while (win_len && win[(win_head + win_len - 1) % WIN_CAP].period >= period) win_len--;
+    if (win_len == WIN_CAP) { win_head = (win_head + 1) % WIN_CAP; win_len--; }
+    unsigned tail = (win_head + win_len++) % WIN_CAP;
+    win[tail].at = now; win[tail].period = period;
+    return win[win_head].period;
+}
 static int enabled_locked(uint64_t now) {
     if (!property_checked || now < property_checked || now - property_checked >= 1000000000ULL) {
+#ifdef S2A_ADPF_TEST
+        extern const char *s2a_adpf_test_target_win(void);
+        const char *v = s2a_adpf_test_target_win();
+#else
+        char v[PROP_VALUE_MAX] = {0};
+        if (s2a_debug_entries_open()) __system_property_get("debug.s2a.adpf_target_win", v);
+#endif
+        target_win = strcmp(v, "0") != 0;
+        if (!target_win || now < property_checked) win_len = 0;
         int was = enabled;
         enabled = platform_enabled(); property_checked = now;
         if (was != enabled) ADPF_LOG("[s2a-adpf] enabled=%d (debug.s2a.adpf)", enabled);
@@ -385,6 +412,7 @@ static void log_stats_locked(void) {
              session_tid, session_max_cap, nmembers, stats.report2, stats.report2_fail);
 }
 static void close_locked(void) {
+    win_len = 0;
     if (s2a_adpf_gpu_session()) {
         pthread_mutex_lock(&gpu_mu);
         atomic_store_explicit(&gpu_session, 0, memory_order_release);
@@ -414,6 +442,8 @@ static int build_members_locked(int32_t presenter, int32_t *out, int max_cap) {
     if (presenter > 0) out[n++] = presenter;
     for (int i = 0; i < npinned && n < limit; i++) if (!tid_in(out, n, pinned[i])) out[n++] = pinned[i];
     for (int i = 0; i < nextra && n < limit; i++) if (!tid_in(out, n, extra[i])) out[n++] = extra[i];
+    // 完成线程可能先于录制线程启动。仅补末位，图形会话降额时也先舍弃它。
+    if (completion_tid && n < limit && !tid_in(out, n, completion_tid)) out[n++] = completion_tid;
     return n;
 }
 static void apply_members_locked(void) {
@@ -428,6 +458,8 @@ static void apply_members_locked(void) {
         if (thread_logs++ < 3) ADPF_LOG("[s2a-adpf] setThreads refused (threads=%d) max_cap=%d actual_threads=%d", n, session_max_cap, nmembers);
         // 超额度时 Android 可能已改成员，继续用这个图形会话的结果未定义。
         if (result == EBUSY && session_max_cap) fail_locked(monotonic_ns());
+        // 拒绝让位时沿用旧名单会一直挤掉后到的录制或忙线程，下一帧重新建会。
+        else if (completion_tid && tid_in(members, nmembers, completion_tid) && !tid_in(list, n, completion_tid)) close_locked();
         return;
     }
     memcpy(members, list, sizeof list[0] * (size_t)n); nmembers = n;
@@ -452,6 +484,26 @@ void s2a_adpf_pin_self(void) {
     }
     pthread_mutex_unlock(&mu);
 }
+void s2a_adpf_completion_self(int active) {
+    const int32_t tid = current_tid();
+    if (tid <= 0) return;
+    pthread_mutex_lock(&mu);
+    if (active && !completion_tid) {
+#ifndef S2A_ADPF_TEST
+        if (pthread_getcpuclockid(pthread_self(), &completion_clock)) {
+            pthread_mutex_unlock(&mu);
+            return;
+        }
+#endif
+        completion_tid = tid;
+        threads_dirty = 1;
+    } else if (!active && completion_tid == tid) {
+        // 在 worker 退出前撤销旧会话，避免下次打开沿用已失效的 TID 和 CPU 时钟。
+        completion_tid = 0;
+        if (tid_in(members, nmembers, tid)) close_locked();
+    }
+    pthread_mutex_unlock(&mu);
+}
 // 图形会话的 CPU 分项是成员线程的实际运行时间，可以与 GPU 执行重叠。
 static uint64_t graphics_cpu_now_locked(void) {
     uint64_t total = 0;
@@ -460,7 +512,8 @@ static uint64_t graphics_cpu_now_locked(void) {
         uint64_t ns = s2a_adpf_test_cpu_now(members[i]);
 #else
         clockid_t clock = CLOCK_THREAD_CPUTIME_ID;
-        if (members[i] != session_tid) {
+        if (members[i] == completion_tid) clock = completion_clock;
+        else if (members[i] != session_tid) {
             int p = 0;
             while (p < npinned && pinned[p] != members[i]) p++;
             if (p == npinned || !pinned_clock[p]) return 0;
@@ -531,9 +584,11 @@ void s2a_adpf_present_result(uint64_t seq, int accepted) {
     pthread_mutex_unlock(&mu);
 }
 // 每 ADPF_SCAN_FRAMES 帧一次，在呈现线程上、mu 外读 /proc；第一次只记基线
-static void threads_scan(uint64_t now, uint64_t gen, const int32_t *must, int nmust) {
+static void threads_scan(uint64_t now, uint64_t gen, const int32_t *must, int nmust, int32_t done) {
     if (pthread_mutex_trylock(&scan_mu)) return;
     const int n = read_tasks(scan_cur, ADPF_MAX_TASKS);
+    // 在选出前几名之前排除完成线程，避免它同时占用忙扫名额。
+    if (done) for (int i = 0; i < n; i++) if (scan_cur[i].tid == done) scan_cur[i].tid = 0;
     int32_t pick[ADPF_MAX_THREADS]; int np = 0;
     if (n > 0 && scan_nprev > 0 && now > scan_prev_ns)
         np = s2a_adpf_pick_threads(scan_cur, n, scan_prev, scan_nprev, now - scan_prev_ns, clk_tck(), must, nmust, pick, ADPF_MAX_THREADS);
@@ -541,7 +596,7 @@ static void threads_scan(uint64_t now, uint64_t gen, const int32_t *must, int nm
     pthread_mutex_unlock(&scan_mu);
     if (np <= 0) return;
     pthread_mutex_lock(&mu);
-    if (session && session_gen == gen) {
+    if (session && session_gen == gen && completion_tid == done) {
         nextra = 0;
         for (int i = 0; i < np; i++) if (!tid_in(must, nmust, pick[i])) extra[nextra++] = pick[i];
         apply_members_locked();
@@ -676,6 +731,7 @@ void s2a_adpf_frame_end(int64_t target_ns, uint64_t seq) {
         if (!force_pipeline) cap &= ~CAP_PIPELINE;
     }
 #endif
+    if (target_win) target_ns = target_min_locked(now, target_ns);
     const int64_t tight_target = s2a_adpf_target_ns(target_ns);
     int64_t adpf_target = tight_target;
     // Adaptive headroom for 60 FPS (<=20ms period): ignore harmless 1-2ms Choreographer vsync jitter
@@ -765,8 +821,9 @@ void s2a_adpf_frame_end(int64_t target_ns, uint64_t seq) {
         memcpy(members, list, sizeof list[0] * (size_t)n); nmembers = n;
         session_gen++; members_gen++; threads_dirty = 0; scan_frames = ADPF_SCAN_FRAMES - 1;
         memset(&stats, 0, sizeof stats);
-        ADPF_LOG("[s2a-adpf] session tid=%d threads=%d api=%d pipeline=%d target_ns=%lld max_cap=%d actual_threads=%d",
-                 tid, n, api_level(cap), max_cap > 0, (long long)adpf_target, max_cap, n);
+        ADPF_LOG("[s2a-adpf] session tid=%d threads=%d api=%d pipeline=%d target_ns=%lld max_cap=%d actual_threads=%d done_tid=%d",
+                 tid, n, api_level(cap), max_cap > 0, (long long)adpf_target, max_cap, n,
+                 tid_in(members, nmembers, completion_tid) ? completion_tid : 0);
         if (max_cap > 0) {
             atomic_store_explicit(&gpu_session, session_gen, memory_order_release);
             atomic_store_explicit(&session_active, 1, memory_order_relaxed);
@@ -807,8 +864,9 @@ void s2a_adpf_frame_end(int64_t target_ns, uint64_t seq) {
             for (int i = 0; i < npinned && nmust < ADPF_MAX_THREADS; i++) if (!tid_in(must, nmust, pinned[i])) must[nmust++] = pinned[i];
         }
     }
+    const int32_t done = completion_tid;
     pthread_mutex_unlock(&mu);
-    if (scan) threads_scan(now, gen, must, nmust);
+    if (scan) threads_scan(now, gen, must, nmust, done);
 }
 void s2a_adpf_discard(void) {
     pthread_mutex_lock(&mu);
@@ -826,6 +884,7 @@ void s2a_adpf_stop(void) { pthread_mutex_lock(&mu); stopping = 1; foreground = s
 #ifdef S2A_ADPF_TEST
 void s2a_adpf_test_reset(void) {
     pthread_mutex_lock(&mu); close_locked(); foreground = surface = stopping = 0; retry_at = property_checked = 0; create_failures = 0; enabled = 1;
+    completion_tid = 0;
     npinned = threads_dirty = scan_frames = thread_logs = logged_legacy_report2 = pipeline_ebusy_streak = 0;
     atomic_store(&legacy_gpu_acc, 0);
     atomic_store(&legacy_gpu_last, 0);

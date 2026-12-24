@@ -11,7 +11,6 @@
 #include "host/dm.h"
 #include <sys/mman.h>
 #include <unistd.h>
-void rp_draw_stats(uint64_t *draws, uint64_t *skips) { if (draws) *draws = 0; if (skips) *skips = 0; }   // rp_res.c 的写时间戳读它（rp_exec.c 不进本夹具）
 
 static void (*prepare_write)(void *, size_t);
 void dm_fault_hook_register(int (*fn)(void *, int, void *)) { CHECK(fn != NULL, "dirty fault hook"); }
@@ -19,11 +18,6 @@ void dm_guest_write_prep_register(void (*fn)(void *, size_t)) { prepare_write = 
 
 int rp_tm_on;
 static nvn_gpu_cmd active;
-void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
-uint64_t rp_seg_serial(void) { return 1; }
-uint64_t rp_sub_serial(void) { return 1; }
-uint64_t rp_frame(void) { return 0; }   // rp_entry.c 的当前帧号（rp_res.c 贴图 GPU 落回记帧）；本夹具不链 rp_entry.c
-int rp_buf_gpu_pending(uint64_t addr, uint64_t size) { (void)addr; (void)size; return 0; }
 nvn_gpu_cmd rp_xfer_cmd(uint64_t *last_sub) {
     *last_sub = rp_sub_serial();
     return active;
@@ -258,6 +252,11 @@ int main(int argc, char **argv) {
     v.target = NVN_TEXTURE_TARGET_2D_ARRAY;
     v.nlayers = 5;
     nvn_be_reg_tex(7, &cube, &v);
+    // NVN 视图 nlayers = 0 表示从 min_layer 起全部剩余层（火纹的立方体视图是 set_layers=1 / min=0 / nlayers=0）
+    view_t all = {.set_target = 1, .target = NVN_TEXTURE_TARGET_CUBEMAP, .set_layers = 1, .min_layer = 0, .nlayers = 0};
+    nvn_be_reg_tex(9, &cube, &all);
+    all.target = NVN_TEXTURE_TARGET_CUBEMAP_ARRAY;
+    nvn_be_reg_tex(10, &array, &all);
 
     rp_decl_probe_begin();
     const nvn_gpu_view probed = rp_view_by_id_decl(8, NVN_TEXTURE_TARGET_CUBEMAP + 1, 0, 0, NULL, NULL);
@@ -272,6 +271,10 @@ int main(int argc, char **argv) {
                  VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0, 6, -1);
     check_sample(argv[1], "complete cube array", 5, NVN_TEXTURE_TARGET_CUBEMAP_ARRAY, "cubearr.frag",
                  VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0, 12, 0);
+    check_sample(argv[1], "zero-layer cube", 9, NVN_TEXTURE_TARGET_CUBEMAP, "cube.frag",
+                 VK_IMAGE_VIEW_TYPE_CUBE, 0, 6, 0);
+    check_sample(argv[1], "zero-layer cube array", 10, NVN_TEXTURE_TARGET_CUBEMAP_ARRAY, "cubearr.frag",
+                 VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0, 12, 0);
     check_sample(argv[1], "single cube array", 6, NVN_TEXTURE_TARGET_CUBEMAP_ARRAY, "cubearr.frag",
                  VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 0, 6, 0);
     check_sample(argv[1], "five-layer 2D array control", 7, NVN_TEXTURE_TARGET_2D_ARRAY, "arr.frag",
@@ -279,7 +282,7 @@ int main(int argc, char **argv) {
     sample_mixed_pool(argv[1]);
     rp_res_reset();
     nvn_gpu_err err = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close: %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close: %s", err.why);
     s2a_vk_device_destroy(&g_dev, 1);
     printf("replay cube view failures=%d\n", g_fail);
     return g_fail ? 1 : 0;

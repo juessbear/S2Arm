@@ -36,9 +36,11 @@ rule	link-compiler	android/tests/w2_compute_request_test.py
 rule	link-compiler	android/tests/direct_compute_identity_test.py
 rule	link-compiler	android/tests/direct_input_identity_
 rule	link-compiler	android/tests/direct_compile_request_host_test.py
+rule	link-compiler	android/tools/direct_c2_control_check.sh
 rule	link-compiler	android/tests/compile_inflight_test.py
 rule	link-compiler	android/tests/t_spv_
 rule	link-compiler	$out/spv
+rule	link-compiler	$out/pool-set-remap
 rule	link-compiler	android/tests/generic_compile_events_test.py
 rule	link-compiler	android/tests/compile_events_reader_test.py
 
@@ -50,6 +52,9 @@ rule	shader-misc	android/tests/nvk_session_budget_test.py
 rule	shader-misc	android/tests/nvk_game_profile_test.py
 rule	shader-misc	android/tests/nvk_shown_timing_test.sh
 rule	shader-misc	android/tests/nvk_wsi_prerot_test.sh
+rule	shader-misc	android/tools/nvk_wsi_easu_select_test.sh
+rule	shader-misc	android/tests/spirv_lit_word_test.c
+rule	shader-misc	$out/spirv-lit-word-test
 rule	shader-misc	android/tests/nvk_flag_cache_test.sh
 rule	shader-misc	android/tests/nvk_border_nearest_test.sh
 rule	shader-misc	android/tests/nvk_pass_dep_test.sh
@@ -61,6 +66,8 @@ rule	shader-misc	android/tools/nvk_warm_modules_test.sh
 rule	shader-misc	android/tools/nvk_pipe_
 rule	shader-misc	android/tools/nvn_vk_pipe_demand_test.sh
 rule	shader-misc	android/tools/nvk_shader_lease_test.sh
+rule	shader-misc	android/tools/nvk_shader_peek_test.sh
+rule	shader-misc	android/tools/pipeprobe.py build
 rule	shader-misc	android/tests/direct_batch_test.py
 rule	shader-misc	android/tests/direct_prepare_test.py
 rule	shader-misc	android/tests/shader_pack_test.py
@@ -75,6 +82,11 @@ rule	runtime-host	android/tests/threaded_host_suites.sh
 rule	runtime-host	android/tools/nvn_vk_
 rule	runtime-host	android/tests/aaudio_power_save_test.sh
 rule	runtime-host	android/tools/vk_poolahb_alias_test.sh
+rule	runtime-host	android/tools/nvn_dirty_consume_probe.sh
+rule	runtime-host	android/tools/nvn_host_hooks_probe.sh
+rule	runtime-host	android/tools/vk_interlock_probe.sh
+rule	runtime-host	android/tools/vk_surface_probe.sh
+rule	runtime-host	android/tools/vk_timestamp_probe.sh
 rule	runtime-host	android/tests/vk_dev_ext_test.sh
 rule	runtime-host	android/tests/vk_api_floor_test.sh
 rule	runtime-host	android/tests/caps_shape/run.sh
@@ -83,8 +95,16 @@ rule	runtime-host	android/tests/vulkan_modules_test.py
 rule	runtime-host	android/../graphics/vulkan/wsi/tests/startup_surface_test.py
 rule	runtime-host	android/tests/host_fields_test.c
 rule	runtime-host	$out/host-fields-test
+rule	runtime-host	android/tests/s2a_test_log_test.c
+rule	runtime-host	$out/s2a-test-log-test
+rule	runtime-host	$out/s2a-test-log-neg
 rule	runtime-host	android/tests/nvn_vk_format_test.c
 rule	runtime-host	$out/nvn-vk-format-test
+rule	runtime-host	android/tests/vk_gpl_stats_test.c
+rule	runtime-host	$out/vk-gpl-stats-test
+rule	runtime-host	android/tests/nvk_gpl_warm_test.c
+rule	runtime-host	$out/nvk-gpl-warm-test
+rule	runtime-host	android/tests/run_gpl_warm_tsan.sh
 rule	runtime-host	android/tests/ts_queue_test.c
 rule	runtime-host	$out/ts-queue-test
 rule	runtime-host	android/tests/report_ts_test.c
@@ -119,6 +139,12 @@ rule	runtime-core	android/tests/save_atomic_
 rule	runtime-core	android/tests/stage_a0_test.sh
 rule	runtime-core	android/tests/diagnostics/run.sh
 rule	runtime-core	android/tests/cf_dictionary_test.sh
+rule	runtime-core	android/tests/guest_gl_test.c
+rule	runtime-core	$out/guest-gl-test
+rule	runtime-core	graphics/nvn/gfx/gles/tests/t_gles_entry.c
+rule	runtime-core	$out/gles-entry-test
+rule	runtime-core	graphics/nvn/gfx/gles/tests/t_gles_egl.c
+rule	runtime-core	$out/gles-egl-test
 rule	runtime-core	android/cs/
 rule	runtime-core	android/core-runtime/
 rule	runtime-core	graphics/track/tests/drain_readflush/
@@ -130,6 +156,8 @@ rule	runtime-core	android/tools/power_state_test.sh
 rule	runtime-core	android/tests/direct_framelog_test.py
 rule	runtime-core	android/tests/direct_trace_test.py
 rule	runtime-core	android/tests/direct_game_mode_test.py
+rule	runtime-core	android/tests/nvn_wide_builder_test.py
+rule	runtime-core	android/tests/pair_prefetch_signal_test.py
 rule	runtime-core	android/tests/device_lock_test.py
 rule	runtime-core	android/tests/device_round_test.py
 rule	runtime-core	android/tests/run_manifest_test.py

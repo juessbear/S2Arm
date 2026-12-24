@@ -27,6 +27,8 @@
 "cheats.shared.warn.title" = "Truco compartido por otro jugador";
 "cheats.shared.warn.message" = "Este truco lo compartió otro jugador y S2Arm no lo ha comprobado. Podría hacer que el juego falle o dañar tu partida guardada. ¿Activarlo de todos modos?";
 "cheats.shared.warn.on" = "Activar de todos modos";
+"cheats.memw.warn.title" = "Este truco escribe en la memoria del juego";
+"cheats.memw.warn.message" = "Este truco escribe datos en la memoria del juego. Podría dañar tu partida guardada, y una partida dañada no se puede reparar. ¿Activarlo de todos modos?";
 "cheats.import.badItem" = "%@ (%@)";
 "cheats.import.failed" = "Algunos archivos no se importaron";
 "cheats.import.failed.message" = "%@";
@@ -172,6 +174,15 @@
 "vpad.layout.2d" = "Diseño 2D";
 "vpad.layout.2d.note" = "Cruceta ampliada con diagonales, sin sticks; para juegos de desplazamiento lateral y píxeles";
 "vpad.layout.err.builtin" = "default / touch son diseños integrados; guarda como un diseño nuevo en su lugar";
+"vpad.layout.err.global" = "Esta app solo tiene un juego, así que no hay diseño predeterminado para todos los juegos";
+"vpad.global.following" = "Este juego: usa el diseño predeterminado de todos los juegos";
+"vpad.global.following.note" = "Cambiar botones aquí solo cambia este juego";
+"vpad.global.own" = "Este juego: su propio diseño";
+"vpad.global.make" = "Predeterminado para todos los juegos";
+"vpad.global.make.note" = "Los juegos sin personalizar lo usan; los personalizados conservan el suyo";
+"vpad.global.follow" = "Restaurar predeterminado";
+"vpad.global.follow.note" = "Este juego vuelve al predeterminado de todos los juegos; su propio diseño se guarda como copia";
+"vpad.error.globalNotSaved" = "No se guardó el diseño predeterminado";
 "vpad.layout.err.buttonCount" = "Se requieren los 14 botones; LS/RS pueden añadirse";
 "vpad.layout.err.buttonFields" = "Campos, rangos o identificadores de botones no válidos; los identificadores deben ser únicos";
 "vpad.layout.err.buttonMissing" = "Faltan botones requeridos";
@@ -385,6 +396,7 @@
 "diag.export" = "Exportar diagnóstico";
 "diag.prompt.abnormalExit" = "S2Arm no se cerró normalmente la última vez (se bloqueó, se congeló o fue cerrado por el sistema)";
 "diag.prompt.imlLost" = "S2Arm no se cerró normalmente la última vez. Esta instalación perdió el permiso «Límite de memoria ampliado», así que si un juego grande se cierra, lo más probable es que se haya quedado sin memoria. Arréglalo según cómo instalaste S2Arm:\n· S2Arm en tu ordenador (Apple ID gratuito o de pago): pulsa «Renovar S2Arm» en la ficha «S2Arm» (la primera de la biblioteca) para reinstalar. Si después sigues viendo este aviso, añade el permiso con GetMoreRam (abajo) y vuelve a pulsar «Renovar S2Arm».\n· Tu propio certificado de desarrollador (.p12 + perfil de aprovisionamiento): en el sitio web de Apple Developer, activa «Increased Memory Limit» para el App ID de S2Arm (la identidad que Apple registra para cada app), vuelve a generar el perfil y firma e instala de nuevo con el perfil nuevo.\n· AltStore: reinstala (no actualices) con AltStore Classic 2.2 o posterior.\n· SideStore 0.7.0: su firma elimina este permiso; añádelo con GetMoreRam (abajo) y luego reinstala en SideStore.\n· Sideloadly: no compatible por ahora; no indica que conserve este permiso con un Apple ID gratuito y los permisos personalizados requieren una cuenta de Apple Developer de pago.\n· Herramientas de firma de terceros / certificados comprados (ESign y similares): no pueden dar este permiso (el perfil es del vendedor y no puede activarlo para S2Arm). Instala con S2Arm en tu ordenador o con AltStore usando tu propio Apple ID.\n· GetMoreRam: instálalo firmándolo con el mismo Apple ID que usaste para S2Arm (ocupa una de las plazas de apps de una cuenta gratuita; bórralo después), inicia sesión, abre App IDs, toca Actualizar, elige S2Arm, toca «Add Increased Memory Limit» y reinstala S2Arm como lo hiciste antes.";
+"diag.prompt.imlLost.app" = "Este juego no se cerró bien la última vez. Esta app se firmó sin el permiso «Límite de memoria ampliado», así que los cierres en juegos grandes casi siempre son por falta de memoria. Pide a quien te dio el certificado que lo active en el App ID de este juego (un perfil comodín * no puede tenerlo, así que el juego necesita su propio App ID), o cambia a la firma con Apple ID en S2Arm en tu ordenador y vuelve a pulsar «Enviar al iPhone» para este juego.";
 "diag.prompt.imlLost.thirdParty" = "S2Arm no se cerró correctamente la última vez. Volviste a firmar S2Arm con una herramienta de firma de terceros o un certificado comprado (ESign y similares, con un perfil comodín o de otra persona). Esa firma no puede dar el permiso «Límite de memoria ampliado»: el perfil es del vendedor y no puede activarlo solo para S2Arm, así que los juegos grandes pueden quedarse sin memoria y cerrarse o ralentizarse. Cambia a uno de estos métodos de instalación:\n· S2Arm en tu ordenador (Apple ID gratuito o de pago): instala S2Arm en el ordenador, inicia sesión con tu propio Apple ID y pulsa «Renovar S2Arm» en la primera casilla «S2Arm» de la biblioteca para instalarlo en el teléfono; el permiso se añade solo.\n· AltStore Classic 2.2 o posterior: instala con tu propio Apple ID.\n· Tu propia cuenta de desarrollador de pago: activa «Increased Memory Limit» para el App ID de S2Arm en el sitio de Apple Developer, genera un perfil y firma con él.\nAntes de cambiar, exporta una copia de tus partidas desde la página de partidas.";
 "diag.prompt.crash" = "El sistema informó que S2Arm se bloqueó o congeló la última vez";
 "diag.prompt.message" = "%@. Esto sube registros de ejecución, informes de bloqueo y la lista de canales gráficos que usaron los juegos (solo ID de sombreadores), sin partidas guardadas, claves ni archivos de juego, y te da un código corto.";
@@ -443,10 +455,12 @@
 "gfx.brightness" = "Brillo";
 "gfx.brightness.system" = "Seguir el sistema";
 "iml.lost.body" = "Los juegos grandes pueden quedarse sin memoria y cerrarse o ralentizarse. Arréglalo según cómo instalaste S2Arm:\n· S2Arm en tu ordenador (Apple ID gratuito o de pago): pulsa «Renovar S2Arm» en la ficha «S2Arm» (la primera de la biblioteca) para reinstalar. Si después sigues viendo este aviso, añade el permiso con GetMoreRam (abajo) y vuelve a pulsar «Renovar S2Arm».\n· Tu propio certificado de desarrollador (.p12 + perfil de aprovisionamiento): en el sitio web de Apple Developer, activa «Increased Memory Limit» para el App ID de S2Arm (la identidad que Apple registra para cada app), vuelve a generar el perfil y firma e instala de nuevo con el perfil nuevo.\n· AltStore: reinstala (no actualices) con AltStore Classic 2.2 o posterior.\n· SideStore 0.7.0: su firma elimina este permiso; añádelo con GetMoreRam (abajo) y luego reinstala en SideStore.\n· Sideloadly: no compatible por ahora; no indica que conserve este permiso con un Apple ID gratuito y los permisos personalizados requieren una cuenta de Apple Developer de pago.\n· Herramientas de firma de terceros / certificados comprados (ESign y similares): no pueden dar este permiso (el perfil es del vendedor y no puede activarlo para S2Arm). Instala con S2Arm en tu ordenador o con AltStore usando tu propio Apple ID.\n· GetMoreRam: instálalo firmándolo con el mismo Apple ID que usaste para S2Arm (ocupa una de las plazas de apps de una cuenta gratuita; bórralo después), inicia sesión, abre App IDs, toca Actualizar, elige S2Arm, toca «Add Increased Memory Limit» y reinstala S2Arm como lo hiciste antes.";
+"iml.lost.body.app" = "Los juegos grandes pueden quedarse sin memoria, cerrarse o ir lentos. Esta vez puedes jugar igual. Las herramientas de firma de terceros y los certificados comprados no pueden dar este permiso. Para arreglarlo del todo: Pide a quien te dio el certificado que lo active en el App ID de este juego (un perfil comodín * no puede tenerlo, así que el juego necesita su propio App ID), o cambia a la firma con Apple ID en S2Arm en tu ordenador y vuelve a pulsar «Enviar al iPhone» para este juego.";
 "iml.lost.body.thirdParty" = "Volviste a firmar S2Arm con una herramienta de firma de terceros o un certificado comprado (ESign y similares, con un perfil comodín o de otra persona). Esa firma no puede dar el permiso «Límite de memoria ampliado»: el perfil es del vendedor y no puede activarlo solo para S2Arm, así que los juegos grandes pueden quedarse sin memoria y cerrarse o ralentizarse. Cambia a uno de estos métodos de instalación:\n· S2Arm en tu ordenador (Apple ID gratuito o de pago): instala S2Arm en el ordenador, inicia sesión con tu propio Apple ID y pulsa «Renovar S2Arm» en la primera casilla «S2Arm» de la biblioteca para instalarlo en el teléfono; el permiso se añade solo.\n· AltStore Classic 2.2 o posterior: instala con tu propio Apple ID.\n· Tu propia cuenta de desarrollador de pago: activa «Increased Memory Limit» para el App ID de S2Arm en el sitio de Apple Developer, genera un perfil y firma con él.\nAntes de cambiar, exporta una copia de tus partidas desde la página de partidas.";
 "iml.lost.short" = "Los juegos grandes pueden quedarse sin memoria y cerrarse. Toca «Más información» para ver cómo volver a firmar S2Arm con este permiso.";
 "iml.lost.short.thirdParty" = "Volviste a firmar S2Arm con una herramienta de terceros o un certificado comprado (perfil comodín o de otra persona). Esa firma no puede dar «Límite de memoria ampliado» y los juegos grandes pueden cerrarse por falta de memoria. Toca «Más información» para ver qué método de instalación usar.";
 "iml.lost.title" = "Esta instalación perdió el permiso «Límite de memoria ampliado»";
+"iml.lost.title.app" = "Esta app de juego se firmó sin el permiso «Límite de memoria ampliado»";
 "iml.lost.title.thirdParty" = "S2Arm firmado con una herramienta de terceros / certificado comprado no tiene «Límite de memoria ampliado»";
 "lan.denied.later" = "Ahora no";
 "lan.denied.message" = "El sistema no ha permitido que «%@» detecte dispositivos en tu red local, por lo que el modo multijugador no puede encontrar a otros jugadores.\n\nVe a Ajustes › Privacidad y seguridad › Red local, activa «%@» y vuelve a unirte al multijugador.";
@@ -842,8 +856,10 @@
 "initFail.reason.device.numbers" = "El sistema de este dispositivo solo puede dar a la app %1$@ MB de rango de direcciones, y este juego necesita %2$@ MB (no tiene nada que ver con el espacio de almacenamiento; liberar espacio no sirve). Prueba con un iPhone o iPad con más memoria.";
 "initFail.reason.device.numbers.tv" = "El sistema de este dispositivo solo puede dar a la app %1$@ MB de rango de direcciones, y este juego necesita %2$@ MB (no tiene nada que ver con el espacio de almacenamiento; liberar espacio no sirve). Prueba con un dispositivo con más memoria.";
 "initFail.reason.deviceIml" = "Falta el permiso «Increased Memory Limit»: la app tiene muy pocas direcciones para este juego. En S2Arm en tu ordenador, haz clic en «Renovar S2Arm» en la tarjeta S2Arm para reinstalar (el permiso se añade solo), o reinstala con AltStore Classic 2.2+ / un equipo personal de Xcode, o actívalo con GetMoreRam. Las herramientas de firma de terceros / certificados comprados no pueden dar este permiso.";
+"initFail.reason.deviceIml.app" = "Esta app se firmó sin el permiso «Límite de memoria ampliado», así que iOS le da muy pocas direcciones para este juego. Pide a quien te dio el certificado que lo active en el App ID de este juego (un perfil comodín * no puede tenerlo, así que el juego necesita su propio App ID), o cambia a la firma con Apple ID en S2Arm en tu ordenador y vuelve a pulsar «Enviar al iPhone» para este juego.";
 "initFail.reason.deviceIml.thirdParty" = "Volviste a firmar S2Arm con una herramienta de terceros o un certificado comprado (perfil comodín o de otra persona). Esa firma no puede dar el permiso «Increased Memory Limit»: la app tiene muy pocas direcciones para este juego. Reinstala con S2Arm en tu ordenador (pulsa «Renovar S2Arm» con tu propio Apple ID) o con AltStore Classic 2.2+.";
 "initFail.reason.deviceIml.numbers" = "Falta el permiso «Increased Memory Limit»: la app solo tiene %1$@ MB de direcciones y este juego necesita %2$@ MB. En S2Arm en tu ordenador, haz clic en «Renovar S2Arm» en la tarjeta S2Arm para reinstalar (el permiso se añade solo), o reinstala con AltStore Classic 2.2+ / un equipo personal de Xcode, o actívalo con GetMoreRam. Las herramientas de firma de terceros / certificados comprados no pueden dar este permiso.";
+"initFail.reason.deviceIml.numbers.app" = "Esta app se firmó sin el permiso «Límite de memoria ampliado», así que iOS solo le da %1$@ MB de direcciones; este juego necesita %2$@ MB. Pide a quien te dio el certificado que lo active en el App ID de este juego (un perfil comodín * no puede tenerlo, así que el juego necesita su propio App ID), o cambia a la firma con Apple ID en S2Arm en tu ordenador y vuelve a pulsar «Enviar al iPhone» para este juego.";
 "initFail.reason.deviceIml.numbers.thirdParty" = "Volviste a firmar S2Arm con una herramienta de terceros o un certificado comprado (perfil comodín o de otra persona). Esa firma no puede dar el permiso «Increased Memory Limit»: la app solo tiene %1$@ MB de direcciones y este juego necesita %2$@ MB. Reinstala con S2Arm en tu ordenador (pulsa «Renovar S2Arm» con tu propio Apple ID) o con AltStore Classic 2.2+.";
 
 /* 手机出包（ios/onphone_pack.m、ios/onphone_pack_ui.m） */
@@ -865,6 +881,7 @@
 "onphonePack.status.done" = "Hecho";
 "onphonePack.status.todo" = "Pendiente";
 "onphonePack.status.skipped" = "Aún no conectado, omitido";
+"onphonePack.status.notBuilt" = "No se compiló (motivo en amarillo abajo)";
 "onphonePack.status.failed" = "Error";
 "onphonePack.state.running" = "Empaquetando…";
 "onphonePack.state.pausing" = "Pausando cuando el paso actual llegue a un punto seguro…";
@@ -915,7 +932,11 @@
 "onphonePack.fail.detail" = "no se pudo leer ni escribir %s";
 "onphonePack.fail.python" = "las herramientas de empaquetado de esta app no pudieron iniciarse (los detalles están en el informe de diagnóstico)";
 "onphonePack.note.noCert" = "Aún no hay certificado de firma en este iPhone. Antes de empezar el juego, importa uno en Ajustes → Certificado de firma.";
+"onphonePack.note.noSeed" = "Sin conexión a internet: no se descargó la semilla de pipelines de la nube. El juego puede ir a tirones la primera vez; volver a empaquetar con conexión lo mejora.";
+"onphonePack.note.seedSlow" = "La red era demasiado lenta para descargar la semilla de pipelines de la nube. El juego puede ir a tirones la primera vez; volver a empaquetar con mejor conexión lo mejora.";
 "onphonePack.note.signFailed" = "Aún sin firmar: %s. S2Arm lo intentará de nuevo al empezar el juego.";
 "onphonePack.note.noPrecompile" = "Esta vez no se precompilaron los sombreadores; la primera partida irá a tirones. Motivo: %s";
 "onphonePack.bg.title" = "Empaquetando «%@»";
 "onphonePack.bg.subtitle" = "%@ · %d%% en total";
+"library.importWait.title" = "Importando archivos nuevos";
+"library.importWait.body" = "Se están importando los archivos de juego que acabas de añadir. El juego empezará automáticamente con la nueva versión al terminar.";

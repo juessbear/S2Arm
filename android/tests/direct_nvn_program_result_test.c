@@ -10,10 +10,95 @@
 #include <stdlib.h>
 #include <time.h>
 #include "direct/jv.h"
+#include "direct/spirv_gmem.h"
 
 #include "nvn/nvn_vk_program_result.h"
+// warp_lanes 按复杂度判、不计时（墙钟上限负载一高就误红）：它是头内 static inline，这里把它调的 jv 入口换成计数壳。
+//   入参覆盖大半个文档的调用（整份 / 整个依赖数组）每次都从头扫一遍：线性实现是常数次，按下标逐项取（12-11 塌陷的平方写法）是 N 次
+static size_t g_jv_big;      // 入参长度 ≥ 它才算一次「整份扫」；0 = 不计
+static int g_jv_big_calls;
+static void jv_count(struct s2a_jv v) { if (g_jv_big && v.n >= g_jv_big) g_jv_big_calls++; }
+static int counted_obj_find(struct s2a_jv o, const char *k, struct s2a_jv *out) { jv_count(o); return s2a_jv_obj_find(o, k, out); }
+static int counted_is_array(struct s2a_jv v) { jv_count(v); return s2a_jv_is_array(v); }
+static int counted_arr_count(struct s2a_jv v) { jv_count(v); return s2a_jv_arr_count(v); }
+__attribute__((unused)) static int counted_arr_item(struct s2a_jv v, int i, struct s2a_jv *out) { jv_count(v); return s2a_jv_arr_item(v, i, out); }
+static int counted_arr_begin(struct s2a_jv v, struct s2a_jv_it *it) { jv_count(v); return s2a_jv_arr_begin(v, it); }
+#define s2a_jv_obj_find counted_obj_find
+#define s2a_jv_is_array counted_is_array
+#define s2a_jv_arr_count counted_arr_count
+#define s2a_jv_arr_item counted_arr_item
+#define s2a_jv_arr_begin counted_arr_begin
 #include "nvn/nvn_vk_warp_lanes.h"
+#undef s2a_jv_obj_find
+#undef s2a_jv_is_array
+#undef s2a_jv_arr_count
+#undef s2a_jv_arr_item
+#undef s2a_jv_arr_begin
 #include "tbuf_spirv_fixtures.h"
+
+
+// 编译器给「地址追不到存储缓冲」的全局访存出的物理指针模块：池表绑定 set0/binding0，表后数据区由
+// OpCompositeConstruct + OpBitcast + OpConvertUToPtr 访问；另外两条固定的访问位图记位（AtomicOr）形状。
+static uint32_t gmem_w[512];
+static size_t gmem_nw;
+static void gm_op(uint32_t opc, const uint32_t *a, uint32_t n) {
+    gmem_w[gmem_nw++] = ((n + 1) << 16) | opc;
+    for (uint32_t i = 0; i < n; i++) gmem_w[gmem_nw++] = a[i];
+}
+static size_t gmem_write_module(int notes_n) {
+    const uint32_t hdr[5] = {0x07230203u, 0x00010500u, 0, 256, 0};
+    memcpy(gmem_w, hdr, sizeof hdr); gmem_nw = 5;
+    uint32_t a[8];
+    a[0] = SpvCapabilityInt64; gm_op(SpvOpCapability, a, 1);
+    a[0] = SpvCapabilityPhysicalStorageBufferAddresses; gm_op(SpvOpCapability, a, 1);
+    a[0] = SpvAddressingModelPhysicalStorageBuffer64; a[1] = SpvMemoryModelGLSL450; gm_op(SpvOpMemoryModel, a, 2);
+    a[0] = 10; a[1] = 32; a[2] = 0; gm_op(SpvOpTypeInt, a, 3);                          // u32
+    a[0] = 14; a[1] = 64; a[2] = 0; gm_op(SpvOpTypeInt, a, 3);                          // u64（id 避开能力枚举值 11）
+    a[0] = 12; a[1] = 10; a[2] = 2; gm_op(SpvOpTypeVector, a, 3);                       // v2u32
+    a[0] = 15; a[1] = SpvStorageClassPhysicalStorageBuffer; a[2] = 10; gm_op(SpvOpTypePointer, a, 3);
+    a[0] = 30; a[1] = 10; gm_op(SpvOpTypeRuntimeArray, a, 2);
+    a[0] = 31; a[1] = 30; gm_op(SpvOpTypeStruct, a, 2);
+    a[0] = 32; a[1] = SpvStorageClassStorageBuffer; a[2] = 31; gm_op(SpvOpTypePointer, a, 3);
+    a[0] = 33; a[1] = SpvStorageClassStorageBuffer; a[2] = 10; gm_op(SpvOpTypePointer, a, 3);
+    a[0] = 20; a[1] = SpvDecorationDescriptorSet; a[2] = 0; gm_op(SpvOpDecorate, a, 3);
+    a[0] = 20; a[1] = SpvDecorationBinding; a[2] = 0; gm_op(SpvOpDecorate, a, 3);
+    a[0] = 20; a[1] = SpvDecorationNonWritable; gm_op(SpvOpDecorate, a, 2);
+    a[0] = 31; a[1] = SpvDecorationBlock; gm_op(SpvOpDecorate, a, 2);
+    a[0] = 31; a[1] = 0; a[2] = SpvDecorationOffset; a[3] = 0; gm_op(SpvOpMemberDecorate, a, 4);
+    a[0] = 30; a[1] = SpvDecorationArrayStride; a[2] = 4; gm_op(SpvOpDecorate, a, 3);
+    a[0] = 32; a[1] = 20; a[2] = SpvStorageClassStorageBuffer; gm_op(SpvOpVariable, a, 3);
+    a[0] = 10; a[1] = 40; a[2] = 0; gm_op(SpvOpConstant, a, 3);                         // 常量 0
+    a[0] = 33; a[1] = 50; a[2] = 20; a[3] = 40; a[4] = 40; gm_op(SpvOpAccessChain, a, 5);
+    uint32_t nxt = 100;
+    uint32_t cc[4] = {12, 0, 40, 40}, bc[3] = {14, 0, 0}, cv[3] = {15, 0, 0};
+    // 一组物理指针访问：读、写、原子各一。
+    cc[1] = nxt; gm_op(SpvOpCompositeConstruct, cc, 4); uint32_t comp = nxt++;
+    bc[1] = nxt; bc[2] = comp; gm_op(SpvOpBitcast, bc, 3); uint32_t b64 = nxt++;
+    cv[1] = nxt; cv[2] = b64; gm_op(SpvOpConvertUToPtr, cv, 3); uint32_t ptr = nxt++;
+    a[0] = 10; a[1] = nxt++; a[2] = ptr; a[3] = SpvMemoryAccessAlignedMask; a[4] = 4; gm_op(SpvOpLoad, a, 5);
+    cc[1] = nxt; gm_op(SpvOpCompositeConstruct, cc, 4); comp = nxt++;
+    bc[1] = nxt; bc[2] = comp; gm_op(SpvOpBitcast, bc, 3); b64 = nxt++;
+    cv[1] = nxt; cv[2] = b64; gm_op(SpvOpConvertUToPtr, cv, 3); ptr = nxt++;
+    // 真实翻译器先算地址再算值：Store / 原子前可以夹值表达式指令（局部读、位运算），指针结果不紧跟 Convert。
+    a[0] = 10; a[1] = nxt++; a[2] = 40; a[3] = 40; gm_op(SpvOpIAdd, a, 4);
+    a[0] = ptr; a[1] = 40; a[2] = SpvMemoryAccessAlignedMask; a[3] = 4; gm_op(SpvOpStore, a, 4);
+    cc[1] = nxt; gm_op(SpvOpCompositeConstruct, cc, 4); comp = nxt++;
+    bc[1] = nxt; bc[2] = comp; gm_op(SpvOpBitcast, bc, 3); b64 = nxt++;
+    cv[1] = nxt; cv[2] = b64; gm_op(SpvOpConvertUToPtr, cv, 3); ptr = nxt++;
+    a[0] = 10; a[1] = nxt++; a[2] = 40; a[3] = 40; gm_op(SpvOpIAdd, a, 4);
+    a[0] = 10; a[1] = nxt++; a[2] = ptr; a[3] = 40; a[4] = 40; a[5] = 40; gm_op(SpvOpAtomicIAdd, a, 6);
+    for (int k = 0; k < notes_n; k++) {   // 访问位图记位的固定形状（Load + Bitcast + AtomicOr）
+        cc[1] = nxt; gm_op(SpvOpCompositeConstruct, cc, 4); comp = nxt++;
+        bc[1] = nxt; bc[2] = comp; gm_op(SpvOpBitcast, bc, 3); b64 = nxt++;
+        cv[1] = nxt; cv[2] = b64; gm_op(SpvOpConvertUToPtr, cv, 3); ptr = nxt++;
+        uint32_t lid = nxt++;
+        a[0] = 10; a[1] = lid; a[2] = ptr; gm_op(SpvOpLoad, a, 3);
+        uint32_t bid = nxt++;
+        a[0] = 10; a[1] = bid; a[2] = lid; gm_op(SpvOpBitcast, a, 3);
+        a[0] = 10; a[1] = nxt++; a[2] = ptr; a[3] = 40; a[4] = 40; a[5] = bid; gm_op(SpvOpAtomicOr, a, 6);
+    }
+    return gmem_nw;
+}
 
 static int fails;
 #define CHECK(cond, what) do { if (!(cond)) { printf("FAIL: %s\n", what); fails++; } } while (0)
@@ -190,7 +275,7 @@ static void t_vertex_compute(void) {
         {"ok", "1", "0", "0", "16", NULL, NULL, "bindings are missing", "missing bindings"},
         {"ok", "0", "0", "0", "16", VC_BINDINGS, NULL, "vertexInfoBinding outside", "vb_info on the support binding 0"},
         {"ok", "19", "0", "0", "16", VC_BINDINGS, NULL, "vertexInfoBinding outside", "vb_info binding past 18"},
-        {"ok", "1", "16", "0", "16", VC_BINDINGS, NULL, "vertexOutputBinding outside", "vertex_output binding 16"},
+        {"ok", "1", "32", "0", "16", VC_BINDINGS, NULL, "vertexOutputBinding outside", "vertex_output binding 32"},
         {"ok", "1", "0", "64", "16", VC_BINDINGS, NULL, "indexBufferTextureBinding outside", "index buffer texture binding 64"},
         {"ok", "1", "0", "0", "18", VC_BINDINGS, NULL, "outputBytesPerVertex is zero", "bytes per vertex not word aligned"},
         {"ok", "1", "0", "0", "0", VC_BINDINGS, NULL, "outputBytesPerVertex is zero", "bytes per vertex zero"},
@@ -278,13 +363,13 @@ int main(void) {
     CHECK(strstr(why, "524288") && strstr(why, "fs"), "large texture array reports exact count and stage");
     nvn_vk_program_free(&p);
     {
-        const unsigned lengths[] = {1, 64, 65, 65535, 65536, 1048576};
+        const unsigned lengths[] = {1, 256, 257, 65535, 65536, 1048576};
         for (unsigned i = 0; i < sizeof lengths / sizeof lengths[0]; ++i) {
             char binding[192], number[24];
             snprintf(binding, sizeof binding, "{\"stage\":\"vs\",\"kind\":\"texture\",\"set\":2,\"binding\":0,\"slot\":0,\"count\":%u}", lengths[i]);
             snprintf(number, sizeof number, "%u", lengths[i]); why[0] = 0;
             int parsed = parse_json(binding, &p, why, sizeof why);
-            if (lengths[i] <= 64) CHECK(parsed == 0 && p.bindings[0].count == lengths[i], "array at or below limit retains count");
+            if (lengths[i] <= 256) CHECK(parsed == 0 && p.bindings[0].count == lengths[i], "array at or below limit retains count");
             else CHECK(parsed != 0 && strstr(why, number) && strstr(why, "vs"), "oversized array retains count and stage in rejection");
             nvn_vk_program_free(&p);
         }
@@ -682,18 +767,59 @@ int main(void) {
         struct s2a_jv obj = {"{}", 2}; struct s2a_jv_it it;
         CHECK(s2a_jv_arr_begin(obj, &it) == -1, "jv 顺序遍历：不是数组 -1");
     }
-    {   // warp_lanes 依赖表很长（12-11 塌陷：建一个程序要扫几秒，按下标取是平方）：3 万项、子组宽度那项在最后，取对且 1 秒内
+    {   // warp_lanes 依赖表很长（12-11 塌陷：建一个程序要扫几秒，按下标取是平方）：3 万项、子组宽度那项在最后，取对且整份扫常数次
         const int n = 30000; const char *item = "{\"method\":\"GetCode\",\"arguments\":\"\",\"value\":\"1\",\"source\":\"x\"},";
         size_t cap = (size_t)n * strlen(item) + 512, o = 0; char *json = malloc(cap);
         o += (size_t)snprintf(json + o, cap - o, "{\"schema\":\"s2a-direct-program-v1\",\"content\":{\"bindings\":[],\"dependencies\":[");
         for (int i = 0; i < n; i++) { memcpy(json + o, item, strlen(item)); o += strlen(item); }
         o += (size_t)snprintf(json + o, cap - o, "{\"method\":\"QueryHostSubgroupSize\",\"arguments\":\"\",\"value\":\"16\",\"source\":\"x\"}]}}");
+        g_jv_big = o / 2; g_jv_big_calls = 0;   // 依赖数组占文档 > 99%：整份 / 整个数组都算
         struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
         int got = nvn_vk_program_warp_lanes((const uint8_t *)json, o);
         clock_gettime(CLOCK_MONOTONIC, &t1);
-        double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6; char msg[160];
-        snprintf(msg, sizeof msg, "warp_lanes 3 万项依赖：期望 16 且 1 秒内，得 %d、%.1f ms", got, ms);
-        printf("%s\n", msg); CHECK(got == 16 && ms < 1000.0, msg); free(json);
+        const int big = g_jv_big_calls; g_jv_big = 0;
+        double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6; char msg[200];
+        // 期望手算：找 content、找 dependencies、判数组、数项数、开始遍历 = 5 次整份扫（用时 ms 只打印不判）
+        snprintf(msg, sizeof msg, "warp_lanes 3 万项依赖：期望 16、整份扫 ≤ 5 次，得 %d、%d 次（%.1f ms）", got, big, ms);
+        printf("%s\n", msg); CHECK(got == 16 && big <= 5, msg); free(json);
+    }
+
+
+    {   // 物理指针的读 / 写 / 原子都能降到池表 SSBO 的逻辑访问；缺访问位图记位仍拒收；解析器收池表 + 写日志绑定
+        uint32_t *mod = malloc(sizeof gmem_w); char msg[384];
+        size_t words = gmem_write_module(2); memcpy(mod, gmem_w, words * 4); size_t bytes = words * 4;
+        int rc = s2a_spv_gmem((uint8_t *)mod, &bytes, 0, 0, 0);
+        CHECK(rc == 0 && bytes < words * 4, "gmem 写模块降级成功（读 / 写 / 原子）");
+        size_t lb = bytes;
+        CHECK(s2a_spv_gmem((uint8_t *)mod, &lb, 0, 0, 1) == 0 && lb == bytes, "降级后的逻辑模块再核通过");
+        // 负对照：少一个访问位图记位 → 拒收
+        words = gmem_write_module(1); bytes = words * 4;
+        CHECK(s2a_spv_gmem((uint8_t *)gmem_w, &bytes, 0, 0, 0) != 0, "负对照：少一条位图记位 → 拒");
+        bytes = lb;
+        // 用降级后的逻辑模块做 parser JSON（vs / fs 共用；map 在 set0/binding0，写日志在 binding1、cbOffset=4）
+        static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        char *text = malloc(bytes / 3 * 4 + 8); size_t o = 0;
+        const uint8_t *mb = (const uint8_t *)mod;
+        for (size_t i = 0; i < bytes; i += 3) {
+            uint32_t v = (uint32_t)mb[i] << 16 | (i + 1 < bytes ? (uint32_t)mb[i + 1] << 8 : 0) | (i + 2 < bytes ? mb[i + 2] : 0);
+            text[o++] = b64[(v >> 18) & 63]; text[o++] = b64[(v >> 12) & 63];
+            text[o++] = i + 1 < bytes ? b64[(v >> 6) & 63] : '='; text[o++] = i + 2 < bytes ? b64[v & 63] : '=';
+        }
+        text[o] = 0;
+        char *json = malloc(o * 2 + 1200);
+        int jn = snprintf(json, o * 2 + 1200,
+            "{\"schema\":\"s2a-direct-program-v1\",\"content\":{\"stages\":["
+            "{\"stage\":\"vs\",\"spirv\":\"%s\"},{\"stage\":\"fs\",\"spirv\":\"%s\"}],\"bindings\":["
+            "{\"stage\":\"vs\",\"kind\":\"storage\",\"set\":0,\"binding\":0,\"count\":1,\"rw\":false,\"cbSlot\":255,\"cbOffset\":0},"
+            "{\"stage\":\"vs\",\"kind\":\"storage\",\"set\":0,\"binding\":1,\"count\":1,\"rw\":true,\"cbSlot\":255,\"cbOffset\":4}]}}", text, text);
+        struct fd_program pg; memset(&pg, 0, sizeof pg); char why[256] = "";
+        rc = nvn_vk_program_parse_graphics((const uint8_t *)json, (size_t)jn, &pg, why, sizeof why);
+        snprintf(msg, sizeof msg, "parser 收池表 + 写日志（rc=%d why=%s）", rc, why);
+        CHECK(rc == 0 && pg.binding_count == 2 && pg.bindings[0].storage_kind == NVK_STORAGE_GMEM &&
+              pg.bindings[1].storage_kind == NVK_STORAGE_GMEM_LOG && pg.bindings[1].storage_writable,
+              msg);
+        if (!rc) nvn_vk_program_free(&pg);
+        free(json); free(text); free(mod);
     }
 
     t_link();

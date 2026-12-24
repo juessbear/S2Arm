@@ -25,6 +25,7 @@ void __wrap_nvn_gpu_pass_begin(nvn_gpu_cmd cmd, const nvn_gpu_pass_desc *pass) {
     __real_nvn_gpu_pass_begin(cmd, pass);
 }
 void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
+int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）
 uint64_t rp_seg_serial(void) { return 1; }
 uint64_t rp_sub_serial(void) { return 1; }
 // Every recorded command is submitted once with the next value in rp_side_commit.
@@ -286,7 +287,7 @@ int main(int argc, char **argv) {
     rp_pass_reset();
     rp_res_reset();
     nvn_gpu_err err = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close: %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close: %s", err.why);
     CHECK(!s2a_vk_device_destroy(&g_dev, 1), "destroy device");
     printf("replay 1D failures=%d\n", g_fail);
     return g_fail ? 1 : 0;

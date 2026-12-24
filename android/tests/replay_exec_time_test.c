@@ -90,6 +90,7 @@ int rp_pass_draws(void) { return 0; }
 int rp_pass_split_ok(void) { return 0; }
 void rp_pass_end(nvn_gpu_cmd c) { (void)c; }
 void rp_pass_flush(nvn_gpu_cmd c) { (void)c; }
+void rp_pass_flush_for(nvn_gpu_cmd c,const tex_t*const*texs,int ntex,const uint64_t*spans,int nspan,const rp_pass_read*reads,int nread){(void)texs;(void)ntex;(void)spans;(void)nspan;(void)reads;(void)nread;rp_pass_flush(c);}   // 替身：按资源落地不在这里测，一律整体落地（同旧行为）
 void rp_pass_flush_copy(nvn_gpu_cmd c) { rp_pass_flush(c); }
 int rp_tex_clear_active;   // 本隔离夹具没有待清除的附件
 void rp_pass_land_tex_clear(nvn_gpu_cmd c, enum rp_tex_fold_result reason) { (void)c; (void)reason; abort(); }
@@ -101,6 +102,7 @@ void rp_op_copy_b2t(nvn_gpu_cmd c, const p_copy_b2t *o, const void *rec) { (void
 void rp_op_copy_t2t(nvn_gpu_cmd c, const p_copy_t2t *o, const void *rec) { (void)c; (void)o; (void)rec; }
 void rp_op_clear_tex(nvn_gpu_cmd c, const p_clear_tex *o, const void *rec) { (void)c; (void)o; (void)rec; }
 void rp_op_draw_tex(nvn_gpu_cmd c, const p_draw_tex *o, const void *rec) { (void)c; (void)o; (void)rec; }
+void rp_op_dlss(nvn_gpu_cmd c, const p_dlss *d, const void *rec) { (void)c; (void)d; (void)rec; }
 void rp_op_copy_b2b(const void *a, const void *rec) { (void)a; (void)rec; }
 void rp_op_clear_buf(const p_clear_buf *cb, const void *rec) { (void)cb; (void)rec; }
 int rp_op_update_ub_gpu(nvn_gpu_cmd c, const void *a, const void *rec) { (void)c; (void)a; (void)rec; return 0; }   // 没有还没落地的 GPU 写：照旧走 CPU 版（计时口径不变）
@@ -130,6 +132,7 @@ void rp_buf_hold_begin(void) {}   // 本测试只测计时：回放窗口（池�
 void rp_buf_hold_end(void) {}
 // 回放核心与 S2Harmony 合成一份后 rp_exec.c 多引用的外部件（本测试只测计时，全给空实现）
 void rp_tex_hold_begin(void) {}
+void rp_res_tex_evict(nvn_gpu_cmd c) { (void)c; }   // rp_res.c 段开头的贴图副本回收：本测试只测计时，不链 rp_res.c
 void rp_tex_hold_end(void) {}
 void rp_pass_flags_refresh(void) {}
 void rp_buf_gpu_write_land_ex2(uint64_t pool_key, uint64_t id, int ok, const uint8_t *staged, int late) { (void)pool_key; (void)id; (void)ok; (void)staged; (void)late; }

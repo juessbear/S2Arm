@@ -38,7 +38,7 @@ fresh_src() {   # 被测源的临时副本（负对照只改副本）
 fresh_src
 # vk_device.c 的两个弱引用（平台表面扩展表 / 自定义驱动）本测试不提供，保持「没有」：macOS 链接器要显式放行弱的未定义符号
 weak=()
-[ "$(uname -s)" = Darwin ] && read -r -a weak <<< "$(python3 "$repo/tools/weak_link_decl.py" flags capshape)"   # 放行清单唯一来源：vk_device.c 里的「弱链接[capshape]」登记
+[ "$(uname -s)" = Darwin ] && read -r -a weak <<< "$(python3 "$repo/tools/weak_link_decl.py" flags capshape)"   # 放行集由 tools/weak_link_decl.py 按源码弱声明推出
 build() {   # $1 输出名 [$2 假驱动头所在目录] [$3 用例源]：用 $out/src 里可能被改坏的副本
   "${CC:-cc}" ${weak[@]+"${weak[@]}"} -std=gnu11 -O1 -Wall -Wextra -Werror -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 -DS2A_DEV_FACTS_TEST=1 \
     -I "${2:-$out}" -I "$out/src" -I "$here" -I "$repo/android/native/direct" -I "$repo/android/native/nvn" -I "$repo/graphics/nvn/gfx/nvn" \
@@ -191,6 +191,8 @@ neg 'BC 原生采样位不查' vk_device.c \
 neg '裁剪距离不看支持就开' vk_device.c \
   'enabled_features.shaderClipDistance = features.shaderClipDistance;' 'enabled_features.shaderClipDistance = VK_TRUE;' 'mali-g710-r32p1 minimal-1.1' 'shaderClipDistance'
 # #3033 起几何着色器按设备支持启用（vk_device.c hw_gs），gs_path.c 只判「几何 + 遮挡查询」组合：变异点跟着挪到 vk_device.c
+# D-BYB9：depthClamp 不再是必需项，minimal-1.1 档没有它；不看支持就开 → 假驱动拒建设备
+neg '深度夹取不看支持就开' vk_device.c '    enabled_features.depthClamp = features.depthClamp;' '    enabled_features.depthClamp = VK_TRUE;' minimal-1.1 'depthClamp'
 neg '几何着色器不看设备支持就开' vk_device.c '    enabled_features.geometryShader = hw_gs;' '    enabled_features.geometryShader = VK_TRUE;' minimal-1.1 'geometryShader'
 neg '数组层夹取缺省对谁都开' array_query_default.inc \
   'return g.dev->properties.vendorID == 0x19E5u && !strncmp(g.dev->driver_name, "Maleoon", 7);' 'return 1;' 'adreno-8xx-qcom mali-g710-r32p1 minimal-1.1' 'array_query_default'
@@ -204,7 +206,7 @@ neg '摘要行不按代去重' dev_facts.c 'if (!digest[0] || strncmp(g_logged_d
 # 后端在应用 1.1 下的两处入口：驱动属性（1.2 核心 / VK_KHR_driver_properties）、能力表里的 A4B4G4R4 格式（1.3 核心 / VK_EXT_4444_formats）
 neg '驱动属性不看有效版本和扩展就查' vk_device.c 'if (s2a_vk_effective_api(out->properties.apiVersion) >= VK_API_VERSION_1_2 ||' 'if (1 || s2a_vk_effective_api(out->properties.apiVersion) >= VK_API_VERSION_1_2 ||' minimal-1.1 'driver properties'
 neg '能力表不看 4444 启用就查 A4B4G4R4' device_caps.c 'js_bool(d->formats_4444_enabled && optimal_all(d, k_r4g4b4a4,' 'js_bool(optimal_all(d, k_r4g4b4a4,' minimal-1.1 'A4B4G4R4 格式查询'
-echo "PASS: 负对照 11 种改法、$neg_n 档次全部按预期变红"
+echo "PASS: 负对照 12 种改法、$neg_n 档次全部按预期变红"
 
 # 设备事实负对照：dev_facts.c 漏记一组扩展特性（只改副本）→ 生成的档案和档案文件逐字段比必须红在那一项上；
 #   漏查一个格式 → 建设备时 vk_device.c 查到的格式不在事实里，比对红在该格式上
@@ -227,3 +229,49 @@ neg_profile '漏记时间线信号量特性' 'if ((f->have_timeline = listed(f, 
 neg_profile '漏查 BC7 格式' 'if (k_formats[i].f == VK_FORMAT_A4B4G4R4_UNORM_PACK16 && !f->have_4444_fmt) continue;' \
   'if ((k_formats[i].f == VK_FORMAT_A4B4G4R4_UNORM_PACK16 && !f->have_4444_fmt) || k_formats[i].f == VK_FORMAT_BC7_UNORM_BLOCK) continue;' mali-g710-r32p1 'VK_FORMAT_BC7_UNORM_BLOCK'
 echo "PASS: 设备事实负对照 2 种改法全部按预期变红"
+
+# 诊断开关读法（direct/debug_prop.h）：鸿蒙宏下读 DEBUG_S2A_*、宿主读同名环境变量；负对照：头里去掉 __OHOS__ → 鸿蒙例必须红
+dp_build() {   # $1 输出名 $2 debug_prop.h 所在目录 $3.. 额外编译参数
+  local o="$1" d="$2"; shift 2
+  "${CC:-cc}" -std=gnu11 -O1 -Wall -Wextra -Werror "$@" -I "$d" "$here/t_debug_prop.c" -o "$out/$o"
+}
+dp_build dp_host "$repo/android/native/direct"
+dp_build dp_ohos "$repo/android/native/direct" -D__OHOS__ -I "$repo/ohos/native/compat_android"
+"$out/dp_host" | tee "$out/dp_host.log"; grep -qx 'debug-prop host: ok (2 checks)' "$out/dp_host.log" || { echo '【红】诊断开关读法：宿主例'; exit 1; }
+"$out/dp_ohos" | tee "$out/dp_ohos.log"; grep -qx 'debug-prop ohos: ok (4 checks)' "$out/dp_ohos.log" || { echo '【红】诊断开关读法：鸿蒙例'; exit 1; }
+mkdir -p "$out/dp_mut.h"
+"${PY:-python3}" - "$repo/android/native/direct/debug_prop.h" "$out/dp_mut.h/debug_prop.h" <<'PY'
+import sys
+s = open(sys.argv[1], encoding='utf-8').read()
+a = '#if defined(__ANDROID__) || defined(__OHOS__)'
+assert s.count(a) == 2, s.count(a)
+open(sys.argv[2], 'w', encoding='utf-8').write(s.replace(a, '#if defined(__ANDROID__)'))
+PY
+dp_build dp_mut "$out/dp_mut.h" -D__OHOS__ -I "$repo/ohos/native/compat_android"
+if "$out/dp_mut" > "$out/dp_mut.log"; then echo '【红】诊断开关读法负对照漏抓：头里只认 __ANDROID__ 时鸿蒙例仍绿'; cat "$out/dp_mut.log"; exit 1; fi
+grep -q 'DEBUG_S2A_T_ZERO=0：期望 0，读到 7' "$out/dp_mut.log" || { echo '【红】诊断开关读法负对照红错了地方'; cat "$out/dp_mut.log"; exit 1; }
+echo "PASS: 诊断开关读法 宿主 2 项 + 鸿蒙 4 项；负对照（只认 __ANDROID__）鸿蒙例按预期变红"
+
+# 导入驱动建不成设备 → 撤掉、回落系统驱动重建一次（D-36XT）：生产 vk_device.c 原样 + 假驱动按用例让 vkCreateDevice 失败
+fresh_src
+build fallback "$out" "$here/vk_device_fallback_test.c"
+mkdir -p "$out/fallback.files"
+S2A_TEST_FILES_DIR="$out/fallback.files" S2A_CAPS_SHAPE=mali-g710-r32p1 "$out/fallback" > "$out/fallback.log" 2>&1 || { cat "$out/fallback.log"; echo '【红】导入驱动建设备回落'; exit 1; }
+cat "$out/fallback.log"
+# 负对照：副本里去掉回落（失败即返回，同改前行为）→「导入驱动失败回落」那例必须红在「撤导入驱动次数」上
+echo '【负对照开始】'
+"${PY:-python3}" - "$out/src/vk_device.c" <<'PY'
+import sys; p = sys.argv[1]; s = open(p).read()
+a = '    if (device_create_once(out, why, why_size) == 0) return 0;\n    if (!out || !s2a_android_vk_custom_driver_prepare'
+assert s.count(a) == 1, '负对照原文找不到'
+open(p, 'w').write(s.replace(a, '    if (device_create_once(out, why, why_size) == 0) return 0;\n    return -1;\n    if (!out || !s2a_android_vk_custom_driver_prepare'))
+PY
+build fallback_mut "$out" "$here/vk_device_fallback_test.c"
+mkdir -p "$out/fallback_mut.files"
+if S2A_TEST_FILES_DIR="$out/fallback_mut.files" S2A_CAPS_SHAPE=mali-g710-r32p1 "$out/fallback_mut" > "$out/fallback_mut.log" 2>&1; then
+  echo '【负对照结束】'; cat "$out/fallback_mut.log"; echo '【红】导入驱动回落负对照漏抓：去掉回落仍绿'; exit 1
+fi
+grep -q 'FAIL: \[导入驱动失败回落\] 撤导入驱动次数 期望 1 → 实得 0' "$out/fallback_mut.log" || { echo '【负对照结束】'; cat "$out/fallback_mut.log"; echo '【红】导入驱动回落负对照红错了地方'; exit 1; }
+echo '【负对照结束】'
+echo "PASS: 导入驱动回落负对照（去掉回落）按预期红在「撤导入驱动次数 期望 1 → 实得 0」"
+fresh_src

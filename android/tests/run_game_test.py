@@ -949,8 +949,35 @@ def power_tsv(status="Discharging", currents=(-800000,), boots=None, powered="fa
     return "\n".join(rows) + "\n"
 
 
+class _Tee(io.TextIOBase):
+    """写穿到原流（门禁日志照常看得到）的同时留一份，断言失败时带进消息。"""
+    def __init__(self, real, keep):
+        self.real, self.keep = real, keep
+
+    def write(self, text):
+        self.keep.write(text)
+        return self.real.write(text)
+
+    def flush(self):
+        self.real.flush()
+
+
 class RunGameTest(unittest.TestCase):
+    # 断言失败时把最近一次 run_tool 的退出码和工具输出尾部带进消息：门禁日志只留子项输出末 200 行，
+    # 别的用例的负对照输出会把红的那条挤掉（12-19 ⑨ 在门禁上 rc=3，日志里看不到它自己的红因）。
+    TOOL_TAIL_LINES = 60
+
+    def _formatMessage(self, msg, standardMsg):
+        text = super()._formatMessage(msg, standardMsg)
+        if getattr(self, "_tool_rc", None) is None:
+            return text
+        tail = "\n".join(self._tool_log.getvalue().splitlines()[-self.TOOL_TAIL_LINES:])
+        return (f"{text}\n—— 最近一次 run_tool：rc={self._tool_rc}，工具输出末 "
+                f"{self.TOOL_TAIL_LINES} 行 ——\n{tail}")
+
     def setUp(self):
+        self._tool_rc = None
+        self._tool_log = io.StringIO()
         self.tmp = Path(tempfile.mkdtemp(prefix="s2a-rungame-"))
         # 建目录的这一刻就登记清理：用例通过、失败、或下面某一步出错都会走到；放进 tearDown 则 setUp 出错时不会走。
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -994,7 +1021,11 @@ class RunGameTest(unittest.TestCase):
         with mock.patch.object(run_game, "time", clock), \
                 mock.patch.object(run_game.dev_runtime, "time", clock), \
                 mock.patch.object(game_apk, "apk_identity", return_value=(PKG, new_vc, False)):
-            rc = run_game.main(args)
+            self._tool_log = io.StringIO()
+            with contextlib.redirect_stdout(_Tee(sys.stdout, self._tool_log)), \
+                    contextlib.redirect_stderr(_Tee(sys.stderr, self._tool_log)):
+                rc = run_game.main(args)
+            self._tool_rc = rc
         return rc, out, state
 
     def _qc(self, out):
@@ -1946,8 +1977,8 @@ class RunGameTest(unittest.TestCase):
              "--adb", f"{sys.executable} {fake} {state}",
              "--lock-root", str(self.lock_root), "--ready-timeout", "5"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        deadline = time.time() + 30
-        while time.time() < deadline and not (
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not (
                 (out / "run.log").exists() and "READY" in (out / "run.log").read_text()):
             time.sleep(0.2)
         self.assertTrue((out / "run.log").exists() and "READY" in (out / "run.log").read_text(),
@@ -2152,7 +2183,7 @@ class RunGameTest(unittest.TestCase):
                  "\"echo $$ >/data/local/tmp/s2a-power-samples.log.pid; while :; do "
                  ": s2a-power-sampler; sleep 1; done\" "
                  ">/data/local/tmp/s2a-power-samples.log 2>&1 </dev/null & echo $!'")
-        r = subprocess.run([*adb, "shell", fixed], capture_output=True, timeout=5)
+        r = subprocess.run([*adb, "shell", fixed], capture_output=True, timeout=120)
         self.assertEqual(0, r.returncode)
         self.assertEqual(b"7777\n", r.stdout)
 

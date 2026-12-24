@@ -75,6 +75,7 @@ nvn_gpu_view rp_view_by_id_decl(int id, uint8_t tt, uint8_t cls, int elem, nvn_g
 nvn_gpu_view rp_view_by_ubo_handle_decl(int i,uint8_t t,uint8_t k,nvn_gpu_cmd c,tex_t *o){return rp_view_by_id_decl(i,t,k,0,c,o);}   // 夹具不另判「没登记」：同 rp_view_by_id_decl 替身
 void rp_decl_probe_begin(void){} int rp_decl_probe_end(void){return 0;}
 nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c,int samp,int base,uint32_t n,uint8_t dtt,uint8_t dcls,const char **why){(void)c;(void)samp;(void)base;(void)n;(void)dtt;(void)dcls;if(why)*why="pool_table_unresolved";return NULL;}   // 本夹具不出整池数组
+nvn_gpu_buf rp_pool_mark_buf(void){return NULL;} void rp_pool_unmarked_note(void){}   // 本夹具不出整池数组：已读标记缓冲没有
 // 此夹具未提供查询采样器证明，不使用内部查询对象。
 nvn_gpu_samp rp_sampler_for_query(void) { return NULL; }
 nvn_gpu_samp rp_samp_by_id(int id) { (void)id; return NULL; }
@@ -112,6 +113,7 @@ int rp_pass_begin(nvn_gpu_cmd c) {
 }
 int rp_pass_is_open(void) { return pass_began; }
 void rp_pass_flush(nvn_gpu_cmd c) { if (pass_began) nvn_gpu_pass_end(c); pass_began = 0; }
+void rp_pass_flush_for(nvn_gpu_cmd c,const tex_t*const*texs,int ntex,const uint64_t*spans,int nspan,const rp_pass_read*reads,int nread){(void)texs;(void)ntex;(void)spans;(void)nspan;(void)reads;(void)nread;rp_pass_flush(c);}   // 替身：按资源落地不在这里测，一律整体落地（同旧行为）
 static const char profile_json[] = "{\"schema\":\"s2a-direct-profile-v1\",\"profileHash\":\"sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"capabilities\":{\"storageBufferOffsetAlignment\":16}}";
 int s2a_direct_provider_compile_context(struct s2a_direct_compile_context *c) {
     memset(c, 0, sizeof *c); c->session = 4; c->generation = 6; c->direct_abi = 1;
@@ -289,7 +291,7 @@ int main(int argc, char **argv) {
     nvn_gpu_buf_release(indirect_buffer, NULL, NULL);
     nvn_gpu_err e = {0};
     nvn_gpu_view_release(target_view); nvn_gpu_tex_release(tex);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close session"); s2a_vk_device_destroy(&g_dev, 1);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "close session"); s2a_vk_device_destroy(&g_dev, 1);
     free(vs_spv); free(fs_spv);
     printf("libpack FS c0 drvcb: failures=%d\n", g_fail); return g_fail ? 1 : 0;
 }

@@ -5,7 +5,6 @@
 import pathlib
 import subprocess
 import sys
-import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / 'tools'))
 import cc_cache  # noqa: E402
 
@@ -19,7 +18,7 @@ FLAGS = ['-O1', '-g', '-std=c11', '-D_DEFAULT_SOURCE', '-DS2A_TEST_TS_ALLOC', '-
          '-Wall', '-Wextra', '-Wno-unused-parameter',
          '-I.', '-Igraphics/nvn/gfx/nvn', '-Igraphics/nvn/gfx/nvn/include', '-Igraphics/nvn/gfx/tex', '-Igraphics/nvn/replay']
 
-# Darwin 的 ld64 不接受未定义弱引用：按源码登记（弱链接[replay]）逐个放行（与 native-test-nvn_* 同款）
+# Darwin 的 ld64 不接受未定义弱引用：按源码弱声明推出的放行集逐个放行（与 native-test-nvn_* 同款）
 WEAK = subprocess.run([sys.executable, str(REPO / 'tools/weak_link_decl.py'), 'flags', 'replay'],
                       check=True, capture_output=True, text=True).stdout.split() if sys.platform == 'darwin' else []
 
@@ -39,7 +38,7 @@ def build(exec_src, out):
 
 def main() -> int:
     fails = []
-    with tempfile.TemporaryDirectory(prefix='rp_state_mut_') as td:
+    with cc_cache.fixed_src_dir('rp_state_mut') as td:
         work = pathlib.Path(td)
         base_src = REPO / 'graphics/nvn/replay/rp_exec.c'
         bin_base = work / 't_base'

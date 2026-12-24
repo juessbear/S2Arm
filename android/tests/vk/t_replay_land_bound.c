@@ -4,6 +4,7 @@
 #define nvn_plat_flag barrier_fixture_flag
 #define S2A_REPLAY_GUEST_BYTES (512 * 1024)
 #include "t_replay_dispatch_barrier.c"
+#include "vk_die.h"
 #undef nvn_plat_flag
 #undef main
 
@@ -17,6 +18,18 @@ static nvn_gpu_readback_span dirty_span;
 void nvn_gpu_vk_test_dirty_max_pages(uint32_t);
 void nvn_gpu_vk_test_dirty_ref_fault(int);
 int nvn_gpu_vk_test_dirty_ref_faults(void);
+uint64_t nvn_vk_dbg_dvb(int which);   // 建脏页变体：0/1 前台 / 后台个数，2/3 纳秒
+int nvn_gpu_vk_test_dirty_builds(void);
+void nvn_gpu_vk_test_dirty_state(nvn_gpu_pipe, int);
+void nvn_gpu_cpipe_prepare_dirty(nvn_gpu_pipe);
+void nvn_gpu_vk_test_dirty_prepare_gate(void (*gate)(int));
+static int prepare_entries;
+// 在已准入、还未访问变体时同步触发关闭，避免依赖线程调度或驱动编译耗时。
+static void close_during_prepare(int active_calls) {
+  REQUIRE(active_calls > 0);
+  REQUIRE(++prepare_entries == 1);
+  REQUIRE(nvn_gpu_close(100000000, &err).code == NVN_GPU_E_TIMEOUT);
+}
 #ifdef S2A_LAND_READBACK_TEST
 void nvn_gpu_vk_test_land_gate(VkResult (*gate)(uint64_t));
 void nvn_gpu_vk_test_land_invalidate(int on);
@@ -125,7 +138,10 @@ static void run_arm(const char* shaders, const char* arm) {
   const int tail = !strncmp(arm, "dirty-tail", 10);
   static_bound = !strncmp(arm, "dirty-static", 12);
   const int cas = !strncmp(arm, "dirty-atomic", 12);
-  full_fallback = force_bitmap_off || cap || uncovered || ref_oom;
+  // 12-17：脏页记录变体挪后台。prepared = 先在别处备好（推演后台 pk_cs_done 的同一入口），真派发不再建、直接用；
+  //   building = 别的线程认领了还没建完，真派发不等、不建，本笔不测（这批写者整段回写），正确性不变
+  const int prepared = !strcmp(arm, "dirty-prepared"), building = !strcmp(arm, "dirty-building");
+  full_fallback = force_bitmap_off || cap || uncovered || ref_oom || building;
   nvn_gpu_vk_test_dirty_ref_fault(ref_oom);
   nvn_gpu_vk_test_dirty_max_pages(cap ? 64 : 0);
   struct s2a_vk_device dev;
@@ -219,6 +235,29 @@ static void run_arm(const char* shaders, const char* arm) {
     rp_S.ssbo[5][1].addr = (uintptr_t)(guest + extra_base * 4);
     rp_S.ssbo[5][1].size = 256 * 1024;
   }
+  const int builds0 = nvn_gpu_vk_test_dirty_builds();
+  const int closing = !strcmp(arm, "dirty-close");
+  if (prepared || building || closing) {
+    nvn_gpu_stage_desc cs = {.sh = prog.sh[0]};
+    nvn_gpu_pipe cp = NULL;
+    GPU(nvn_gpu_cpipe_get(&cs, NVN_GPU_PIPE_SYNC, &cp, &err));
+    if (closing) {
+      nvn_gpu_vk_test_dirty_prepare_gate(close_during_prepare);
+      nvn_gpu_cpipe_prepare_dirty(cp);
+      REQUIRE(prepare_entries == 1 && nvn_gpu_vk_test_dirty_builds() == builds0 + 1);
+      nvn_gpu_cpipe_prepare_dirty(cp);  // close 已封入口，不得再进
+      REQUIRE(prepare_entries == 1);
+      nvn_gpu_vk_test_dirty_prepare_gate(NULL);
+      nvn_gpu_shader_release(prog.sh[0]);
+      GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
+      REQUIRE(!s2a_vk_device_destroy(&dev, 1));
+      puts("dirty-close: admitted build retained, late prepare rejected, retry closed");
+      return;
+    }
+    if (prepared) nvn_gpu_cpipe_prepare_dirty(cp);
+    else nvn_gpu_vk_test_dirty_state(cp, 1);
+    REQUIRE(nvn_gpu_vk_test_dirty_builds() - builds0 == prepared);
+  }
   GPU(nvn_gpu_cmd_begin(NULL, &active, &err));
   p_dispatch dp = {.x = 2, .y = 1, .z = 1};
   if (indirect)
@@ -235,6 +274,9 @@ static void run_arm(const char* shaders, const char* arm) {
     rp_dispatch(active, &dp, NULL);
   }
   REQUIRE(nw == 1 && nvn_unimpl_kinds() == 0);
+  // 备好的：派发不再建（总共 1 次，在 prepare 里）；在建的：派发不建（0 次）；其余 dirty 照原行为派发时建 1 次
+  // 整段回写的臂（off / cap / uncovered / arena-oom）没有可测写者，派发不建变体，不核；building 也算整段回写但要核「没建」
+  if (dirty && (!full_fallback || building)) REQUIRE(nvn_gpu_vk_test_dirty_builds() - builds0 == (building ? 0 : 1));
   if (dirty) {
     dirty_span = (nvn_gpu_readback_span){0};
     const struct rp_gpu_write_ref ref = {wkey[0], wid[0], 0};
@@ -252,7 +294,7 @@ static void run_arm(const char* shaders, const char* arm) {
   const nvn_gpu_rc wait = nvn_gpu_fence_wait(signal, S2A_TEST_FENCE_NS, &err);
   if (fail_invalidate) {
     REQUIRE(wait.code == NVN_GPU_E_FAILED);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     REQUIRE(failed_callbacks == 1 && invalidate_calls == 1 && copied_bytes == 0 && invalidated_runs == 0);
     REQUIRE(nvn_gpu_vk_test_land_busy(0) == 0 && nvn_gpu_vk_test_land_busy(1) == 0);
     REQUIRE(!memcmp(guest, expected, sizeof guest));
@@ -281,7 +323,7 @@ static void run_arm(const char* shaders, const char* arm) {
   rp_draw_reset();
   rp_buf_reset();
   nvn_gpu_shader_release(prog.sh[0]);
-  GPU(nvn_gpu_close(5000000000ull, &err));
+  GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
   if (ref_oom) {
     REQUIRE(nvn_gpu_vk_test_dirty_ref_faults() == 1 && nvn_gpu_vk_test_land_busy(1) == 0);
     puts("land-bound optional arena OOM original_dispatch=1 fence_done=1 slot_released=1");
@@ -289,6 +331,11 @@ static void run_arm(const char* shaders, const char* arm) {
   REQUIRE(!s2a_vk_device_destroy(&dev, 1));
   REQUIRE(copied_bytes == want);
   if (dirty) REQUIRE(copied_runs == (full_fallback ? 1 : clean ? 0 : static_bound ? 32 : multi || split ? 4 : 2));
+  // 用上了变体：它是派发录制里当场建的，记进「前台」个数与耗时，后台 0（拆账 / tick 的「建脏页变体」读数来源）
+  //   备好的（prepared）在派发录制之外建，记进「后台」，前台 0
+  if (dirty && !full_fallback)
+    REQUIRE(prepared ? nvn_vk_dbg_dvb(1) >= 1 && nvn_vk_dbg_dvb(3) > 0 && nvn_vk_dbg_dvb(0) == 0
+                     : nvn_vk_dbg_dvb(0) >= 1 && nvn_vk_dbg_dvb(2) > 0 && nvn_vk_dbg_dvb(1) == 0);
 }
 
 enum { INFLIGHT_BYTES = 384 * 1024, INFLIGHT_NARROW = 4096 };
@@ -365,7 +412,7 @@ static void run_inflight(const char *shaders) {
   GPU(nvn_gpu_fence_wait(2, S2A_TEST_FENCE_NS, &err));
   for (unsigned i = 0; i < 2; i++) nvn_gpu_buf_release(mirror[i], NULL, NULL);
   nvn_gpu_shader_release(sh);
-  GPU(nvn_gpu_close(5000000000ull, &err));
+  GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
   REQUIRE(!s2a_vk_device_destroy(&dev, 1));
   puts("land-bound dirty-inflight two_fences=2 dirty_then_clean=1");
 }

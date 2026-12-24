@@ -415,12 +415,10 @@ int plat_vm_alias(void *dst, const void *src, size_t size, uint32_t prot) {
 #if defined(MREMAP_FIXED)
     // Linux/Bionic: old_size == 0 duplicates the mapping.  FIXED requires a
     // shared-backed src and a reserved dst; both are part of the contract.
-    // 只在 Linux 上编的宿主单测（plat / guest_page / fps_write_integration …）缺的弱引用，登记在这一处：
-    //   弱链接[androiddraw]：s2a_backing_alias_remap
-    //   弱链接[androiddraw]：s2a_alias_note
-    //   弱链接[androiddraw]：s2a_alias_drop（runtime/src/svc_mem.c 引用）
-    //   弱链接[androiddraw]：s2a_android_mem_owner_window（同上）
-    //   弱链接[androiddraw]：s2a_android_gpu_driver_files_dir（App 的 bridge.cpp 提供）
+    // 只在 Linux 上编的宿主单测（plat / guest_page / fps_write_integration …）缺的弱引用：
+    //   弱引用 s2a_alias_drop（runtime/src/svc_mem.c 引用）
+    //   弱引用 s2a_android_mem_owner_window（同上）
+    //   弱引用 s2a_android_gpu_driver_files_dir（App 的 bridge.cpp 提供）
     extern void *s2a_backing_alias_remap(void *, const void *, size_t) __attribute__((weak));
     void *r = s2a_backing_alias_remap ? s2a_backing_alias_remap(dst, src, size) :
         mremap((void *)src, 0, size, MREMAP_MAYMOVE | MREMAP_FIXED, dst);
@@ -457,8 +455,9 @@ int plat_layout_override(const char *npdm, uint32_t as_type, uint64_t sysres,
     if (s2a_android_layout_requirements_read(path, program_id, &req, &why) < 0) {
         snprintf(detail, detail_size, "%s", why ? why : "读取地址需求失败"); return EINVAL;
     }
-    if (s2a_android_layout_split(&req, 0, &why, detail, detail_size) < 0) {
-        snprintf(detail, detail_size, "%s", why ? why : "地址预算无效"); return EINVAL;
+    if (s2a_android_layout_split(&req, 0, &why, detail, detail_size) < 0) {   // 失败时 detail 里是具体数字，接在原因后面
+        char nums[256]; snprintf(nums, sizeof nums, "%s", detail);
+        snprintf(detail, detail_size, "%s%s%s", why ? why : "地址预算无效", nums[0] ? "：" : "", nums); return EINVAL;
     }
     *need = s2a_android_layout_need(as_type, sysres, &req);
     int rc = s2a_android_layout_compute(as_type, sysres, &req, window_base, window_size, out);
@@ -556,6 +555,7 @@ int plat_thread_self(plat_thread_t *out) {
 #if !defined(S2A_ANDROID_GAME_RUNTIME)
 int s2a_gfx_mode(void) { return 0; }  // Diagnostic only; game choice is frozen by direct_session.c.
 uint64_t s2a_direct_lookup(const char *name) { (void)name; return 0; }
+uint64_t s2a_direct_stub(const char *name) { (void)name; return 0; }   // 没有直连就没有 GL 直通
 #endif
 void *s2a_tail_map(uint64_t len, int user, int prot) { (void)len; (void)user; (void)prot; return NULL; }
 void s2a_tail_unmap(void *p, uint64_t len, int user) { (void)user; if (p) munmap(p, len); }

@@ -5,9 +5,11 @@
 #include "replay_view_track_fixture.h"
 
 uint64_t rp_sub_serial(void) { return 1; }
+int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）
 uint64_t nvn_dirty_now(void) { return 1; }
 uint64_t nvn_dirty_mapping_generation(void) { return 1; }
 int nvn_dirty_tracking_unreliable(void) { return 1; }
+size_t nvn_dirty_page_size(void) { return 4096; }   // 池表同步按页判（rp_gmem.h gm_sync）引用；写跟踪报不可靠，实际不走按页
 uint64_t rp_buf_epoch(void) { return 1; }
 int rp_buf_reuse_ok(void) { return 0; }
 uint64_t rp_buf_thread_syncs(uint64_t *last_addr) { if (last_addr) *last_addr = 0; return 0; }

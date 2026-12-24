@@ -50,10 +50,17 @@
 #endif
 
 // ---- 平台桩 ----
+static _Atomic int g_flag_dedup = 1;
 static _Atomic int g_flag_dq = 1, g_flag_spin = 200, g_flag_poll = 0, g_flag_wake_kb = 0;
 uint32_t g_nvn_diag = NVN_DIAG_GPUTIME;
 static _Atomic int g_red_logs, g_drain_slow;   // g_drain_slow：「清空等了超过 1 秒」的自报次数。只计数不判红：它按墙钟报，机器被饿住时没有缺陷也会报；清空真卡死由看门狗收场（M14 负控证明），清空完成后的条数 / 哈希才是对错判据
+static int batch_default = -1;
 int nvn_plat_flag(const char *name, int dflt) {
+    if (!strcmp(name, "nvk_dq_pub_batch")) {
+        batch_default = dflt;
+        const char *e = getenv("S2A_TEST_DQ_BATCH");
+        return e ? atoi(e) : dflt;
+    }
     if (!strcmp(name, "nvk_dq")) return atomic_load(&g_flag_dq);
     if (!strcmp(name, "nvk_dq_spin")) return atomic_load(&g_flag_spin);
     if (!strcmp(name, "nvk_dq_poll_us")) return atomic_load(&g_flag_poll);
@@ -61,13 +68,18 @@ int nvn_plat_flag(const char *name, int dflt) {
         const int value = atomic_load(&g_flag_wake_kb);
         return value >= 0 ? value : dflt;
     }
+    if (!strcmp(name, "nvk_barrier_dedup")) {
+        if (dflt != 0) { fprintf(stderr, "非安卓去重默认值应为 0，实为 %d\n", dflt); abort(); }
+        return atomic_load(&g_flag_dedup);
+    }
     return dflt;
 }
+#include "s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
 void nvn_plat_log(int level, const char *cls, const char *text) {
     (void)cls;
     if (level == NVN_PLAT_LOG_RED || strstr(text, "RED") || strstr(text, "【红】")) {
         if (strstr(text, "a drain waits over 1 s")) { atomic_fetch_add(&g_drain_slow, 1); return; }
-        atomic_fetch_add(&g_red_logs, 1); fprintf(stderr, "队列自报红：%s\n", text);
+        atomic_fetch_add(&g_red_logs, 1); s2a_test_logf("队列自报红：%s\n", text);
     }
 }
 
@@ -104,7 +116,7 @@ STUB_DESTROY(vkDestroyDescriptorSetLayout, VkDescriptorSetLayout)
 STUB_DESTROY(vkDestroyShaderModule, VkShaderModule)
 
 // ---- 录制这一侧：记录桩（队列开着时在录制线程上跑，关着时在生产者线程上跑）----
-enum { MAXCB = 8, CB_BASE = 0x1000 };
+enum { MAXCB = 8, CB_BASE = 0x1000, CB_COLLISION = CB_BASE + (1 << 22) };
 static uint64_t g_hash[MAXCB], g_cnt[MAXCB];   // 同一个 cb 同一时刻只有一侧在写（直调前先清空）；主线程在清空之后读（清空返回对录制线程的 release 写有 acquire）
 static _Atomic uint64_t g_executed[MAXCB];      // 每做完一条加一（release）
 static _Atomic int g_unexpected;                // 桩被调到没登记的调用
@@ -120,7 +132,7 @@ static int g_slow_ns;                           // 录制每条额外耗时（�
 static uint64_t mix(uint64_t h, uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); h *= 0xff51afd7ed558ccdull; return h ^ (h >> 29); }
 static uint64_t fold(uint64_t h, uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d) { return mix(mix(mix(mix(mix(h, op), a), b), c), d); }
 static uint64_t hash_bytes(const void *p, size_t n) { const uint8_t *s = p; uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < n; i++) { h ^= s[i]; h *= 1099511628211ull; } return h; }
-static unsigned cb_index(VkCommandBuffer cb) { return (unsigned)((uintptr_t)cb - CB_BASE); }
+static unsigned cb_index(VkCommandBuffer cb) { return (uintptr_t)cb == CB_COLLISION ? 2 : (unsigned)((uintptr_t)cb - CB_BASE); }
 static VkCommandBuffer cb_of(unsigned i) { return (VkCommandBuffer)(uintptr_t)(CB_BASE + i); }
 static void spin_ns(int ns) { struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a); do { clock_gettime(CLOCK_MONOTONIC, &b); } while ((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec) < ns); }
 
@@ -176,6 +188,21 @@ static VKAPI_ATTR void VKAPI_CALL rec_dispatch(VkCommandBuffer cb, uint32_t x, u
     }
     rec_note(cb, 5, x, y, z, 0);
 }
+static VKAPI_ATTR void VKAPI_CALL rec_timestamp(VkCommandBuffer cb, VkPipelineStageFlagBits st, VkQueryPool pool, uint32_t slot) {
+    (void)pool;
+    rec_note(cb, 6, st, slot, 0, 0);
+}
+static VKAPI_ATTR void VKAPI_CALL rec_copy(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_t n, const VkBufferCopy *regions) {
+    (void)src; (void)dst;
+    rec_note(cb, 7, n, regions[0].size, 0, 0);
+}
+static VKAPI_ATTR void VKAPI_CALL rec_pass(VkCommandBuffer cb, const VkRenderPassBeginInfo *info, VkSubpassContents contents) {
+    rec_note(cb, 8, info->sType, contents, 0, 0);
+}
+static VKAPI_ATTR void VKAPI_CALL rec_rendering(VkCommandBuffer cb, const VkRenderingInfo *info) {
+    rec_note(cb, 9, info->sType, 0, 0, 0);
+}
+static VKAPI_ATTR void VKAPI_CALL rec_end(VkCommandBuffer cb) { rec_note(cb, 10, 0, 0, 0, 0); }
 static void rec_nop(void) { atomic_store(&g_unexpected, 1); }
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice d, const char *name) {
     (void)d;
@@ -183,7 +210,12 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice d, const c
     if (!strcmp(name, "vkCmdBindPipeline")) return (PFN_vkVoidFunction)rec_bindpipe;
     if (!strcmp(name, "vkCmdSetViewport")) return (PFN_vkVoidFunction)rec_viewport;
     if (!strcmp(name, "vkCmdPipelineBarrier")) return (PFN_vkVoidFunction)rec_barrier;
+    if (!strcmp(name, "vkCmdWriteTimestamp")) return (PFN_vkVoidFunction)rec_timestamp;
     if (!strcmp(name, "vkCmdDispatch")) return (PFN_vkVoidFunction)rec_dispatch;
+    if (!strcmp(name, "vkCmdCopyBuffer")) return (PFN_vkVoidFunction)rec_copy;
+    if (!strcmp(name, "vkCmdBeginRenderPass")) return (PFN_vkVoidFunction)rec_pass;
+    if (!strcmp(name, "vkCmdBeginRendering")) return (PFN_vkVoidFunction)rec_rendering;
+    if (!strcmp(name, "vkCmdEndRenderPass") || !strcmp(name, "vkCmdEndRendering")) return (PFN_vkVoidFunction)rec_end;
     return (PFN_vkVoidFunction)rec_nop;
 }
 
@@ -191,6 +223,9 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice d, const c
 // Production pd_note_cb ignores an unregistered buffer.
 static _Thread_local int g_pd_replay_dispatch;
 static void pd_note_cb(VkCommandBuffer cb, uint32_t writes) { (void)cb; (void)writes; }
+// 后端的命令池放回规则按每条命令计数（pd_count_cb）、描述符池余量在池重置时清零（dpool_refill）：本夹具不建池、不登记命令缓冲，桩为空
+static void pd_count_cb(VkCommandBuffer cb) { (void)cb; }
+static void dpool_refill(VkDescriptorPool p) { (void)p; }
 
 // ---- 被测：队列本体（包含之后，vkCmd* / vkEndCommandBuffer 等名字走它的包装）----
 // 只观察真实条件等待的进入，不伪造返回或唤醒，也不读取被测计数作期望。
@@ -472,6 +507,36 @@ static void run_drain_window(void) {
     vkQueueSubmit(NULL, 0, NULL, VK_NULL_HANDLE);
     CHECK(drain_yields == 0 && first_wait_yields == -1, "C10: empty queue yielded or entered cond_wait");
     observe_drain = 0;
+}
+
+static _Atomic int call_count;
+static void on_call(void *ctx, VkCommandBuffer cb) {
+    (void)ctx;
+    (void)cb;
+    atomic_fetch_add(&call_count, 1);
+}
+
+static void run_call_wake(void) {
+    phase("C15 异步提交不等后续记录");
+    set_wait(0, 0, 64);
+    reset_sinks();
+    uint64_t start = now_ns();
+    while (!atomic_load(&g_dq_sleeping) && now_ns() - start < 500000000ull) usleep(100);
+    // Acquire the sleep mutex after the recorder set sleeping and dropped it in cond_wait.
+    pthread_mutex_lock(&g_dq_mu);
+    int parked = atomic_load(&g_dq_sleeping);
+    pthread_mutex_unlock(&g_dq_mu);
+    CHECK(parked, "C15：录制线程未入睡");
+    atomic_store(&call_count, 0);
+    uint64_t before = nvn_vk_dbg_dq_stat(DQS_WAKE);
+    CHECK(vk_dq_call(cb_of(0), on_call, NULL), "C15：回调未入队");
+    start = now_ns();
+    while (!atomic_load(&call_count) && now_ns() - start < 200000000ull) usleep(100);
+    CHECK(atomic_load(&call_count) == 1 && nvn_vk_dbg_dq_stat(DQS_WAKE) == before + 1,
+          "C15：小于阈值的异步提交未独立唤醒并完成");
+    vkDeviceWaitIdle(NULL);
+    CHECK(atomic_load(&call_count) == 1, "C15：回调执行次数错误");
+    set_wait(200, 0, 0);
 }
 
 static void run_default_wake(void) {
@@ -800,6 +865,69 @@ static void run_fill_steal_phase(void) {
     printf("  %-38s 代拷 %d 笔、撞上录制线程正在拷 %d 次、录制线程已拷完 %d 次（共 %d 笔，每笔恰好拷一次）\n", "C8 暂存填充代拷", n1, n2, n0, C8F_N);
 }
 
+static void run_barriers(void) {
+    phase("C14 同一命令缓冲只去掉紧邻、相同的单条全局内存屏障");
+    VkCommandBuffer a = cb_of(0), b = cb_of(1);
+    const VkPipelineStageFlags all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, x = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkMemoryBarrier m[2] = {{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                             .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT}};
+    m[1] = m[0];
+    VkImageMemoryBarrier im = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    VkBufferMemoryBarrier buf = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    VkViewport vp = {0};
+#define BAR(c) vkCmdPipelineBarrier(c, all, all, 0, 1, m, 0, NULL, 0, NULL)
+#define GAP(cmd, delta) do { uint64_t start = g_cnt[0]; cmd; BAR(a); vk_dq_drain(); \
+    CHECK(g_cnt[0] == start + (delta), "C14：%s 后屏障被误删或多发", #cmd); } while (0)
+    for (int queued = 0; queued <= 1; queued++) {
+        vk_dq_drain();
+        atomic_store(&g_dq_on, queued);
+        vkBeginCommandBuffer(a, NULL); vkBeginCommandBuffer(b, NULL);
+        uint64_t na = g_cnt[0], nb = g_cnt[1];
+        for (int j = 0; j < 8; j++) { BAR(a); BAR(b); }
+        vk_dq_drain();
+        CHECK(g_cnt[0] == na + 1 && g_cnt[1] == nb + 1,
+              "C14：DQ=%d 8 道相同屏障期望各 1，实收 %llu / %llu", queued,
+              (unsigned long long)(g_cnt[0] - na), (unsigned long long)(g_cnt[1] - nb));
+        // 不同句柄争同一槽时允许多发，但不能互相消掉对方的屏障。
+        VkCommandBuffer other = (VkCommandBuffer)(uintptr_t)CB_COLLISION;
+        CHECK(dq_barrier_slot(a) == dq_barrier_slot(other), "C14：未构造哈希冲突");
+        uint64_t nc = g_cnt[2];
+        BAR(other); BAR(a); BAR(other); BAR(a); vk_dq_drain();
+        CHECK(g_cnt[2] == nc + 2 && g_cnt[0] == na + 3, "C14：DQ=%d 同槽不同句柄丢屏障", queued);
+        VkBufferCopy copy = {.size = 4};
+        VkRenderPassBeginInfo pass = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        VkRenderingInfo rendering = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO};
+        GAP(vkCmdDispatch(a, 1, 1, 1), 2);
+        GAP(vkCmdCopyBuffer(a, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &copy), 2);
+        GAP(vkCmdBeginRenderPass(a, &pass, VK_SUBPASS_CONTENTS_INLINE), 2);
+        GAP(vkCmdEndRenderPass(a), 2);
+        GAP(vkCmdBeginRendering(a, &rendering), 2);
+        GAP(vkCmdEndRendering(a), 2);
+        GAP(vkCmdSetViewport(a, 0, 1, &vp), 2);
+        GAP(vkCmdDraw(a, 3, 1, 0, 0), 2);
+        GAP(vkCmdWriteTimestamp(a, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_NULL_HANDLE, 0), 2);
+        GAP(vkCmdPipelineBarrier(a, x, all, 0, 1, m, 0, NULL, 0, NULL), 2);
+        GAP(vkCmdPipelineBarrier(a, all, x, 0, 1, m, 0, NULL, 0, NULL), 2);
+        GAP(vkCmdPipelineBarrier(a, all, all, 1, 1, m, 0, NULL, 0, NULL), 2);
+        GAP(vkCmdPipelineBarrier(a, all, all, 0, 2, m, 0, NULL, 0, NULL), 2);
+        GAP(vkCmdPipelineBarrier(a, all, all, 0, 1, m, 1, &buf, 0, NULL), 2);
+        GAP(vkCmdPipelineBarrier(a, all, all, 0, 1, m, 0, NULL, 1, &im), 2);
+        GAP({ m->srcAccessMask = 0; BAR(a); *m = m[1]; }, 2);
+        GAP({ m->dstAccessMask = 0; BAR(a); *m = m[1]; }, 2);
+        GAP({ m->pNext = &vp; BAR(a); BAR(a); *m = m[1]; }, 3);
+        GAP(vkEndCommandBuffer(a), 1);
+        GAP(vkBeginCommandBuffer(a, NULL), 1);
+        GAP(vkResetCommandBuffer(a, 0), 1);
+        GAP(vkResetCommandPool(NULL, VK_NULL_HANDLE, 0), 1);
+        atomic_store(&g_flag_dedup, 0); dq_tune();
+        GAP(BAR(a), 2);
+        atomic_store(&g_flag_dedup, 1); dq_tune();
+        vkEndCommandBuffer(a); vkEndCommandBuffer(b); vk_dq_drain();
+    }
+#undef GAP
+#undef BAR
+}
+
 static void run_hotpath_checks(void) {
     phase("C12 热字段分行与诊断计数");
 #define LINE(field) ((uintptr_t)&(field) / 64u)
@@ -836,6 +964,49 @@ static void run_hotpath_checks(void) {
     CHECK(deltas[0] == 0 && deltas[1] == DRAWS, "C12b：诊断开关未按预期控制调用计数");
 }
 
+static void *batch_bind(void *unused) {
+    (void)unused;
+    vkCmdBindPipeline(cb_of(0), VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)(uintptr_t)1);
+    return NULL;
+}
+
+static void run_batch_phase(void) {
+    const char *value = getenv("S2A_TEST_DQ_BATCH");
+    const int batch = value && atoi(value);
+    CHECK(batch_default == 0, "C13：非安卓缺省应逐条发布");
+    CHECK(atomic_load(&g_dq_config.batch) == batch, "C13：会话未采用指定发布模式");
+    phase("C13 发布边界与尾批交接");
+    vk_dq_drain();
+    set_wait(0, 0, 0);
+    reset_sinks();
+    atomic_store(&g_c8_pause, atomic_load(&g_fill_seq) + 1);
+    vk_dq_fill(g_c8_dst[0], g_c8_src[0], 256);
+    c8_wait_paused();   // 不让录制线程睡前收走尾批
+    const uint64_t start = atomic_load(&g_dq_pub);
+    const uint64_t pending = nvn_vk_dbg_dq_pending();
+    for (int i = 0; i < 31; ++i) batch_bind(NULL);
+    CHECK(nvn_vk_dbg_dq_pending() == pending + g_dq_w - start && nvn_vk_dbg_dq_pending() > 0,
+          "C13：队列读数漏掉未发布的尾批");
+    CHECK((atomic_load(&g_dq_pub) == start) == batch, "C13：前 31 条发布时机错误");
+    batch_bind(NULL);
+    CHECK(atomic_load(&g_dq_pub) == g_dq_w, "C13：第 32 条没有发布");
+    batch_bind(NULL);
+    issue_draws(0, 1);
+    CHECK(atomic_load(&g_dq_pub) == g_dq_w, "C13：draw 没有发布");
+    batch_bind(NULL);
+    const uint64_t first = g_dq_w;
+    pthread_t other;
+    pthread_create(&other, NULL, batch_bind, NULL);
+    pthread_join(other, NULL);
+    CHECK(atomic_load(&g_dq_pub) == (batch ? first : g_dq_w), "C13：切换线程未按边界交接");
+    c8_release();
+    CHECK(wait_executed(0, 36, 500) >= 0, "C13：录制线程睡前丢了退出线程的尾批");
+    vk_dq_drain();
+    CHECK(nvn_vk_dbg_dq_pending() == 0, "C13：清空后仍报积压");
+    CHECK(g_cnt[0] == 36, "C13：尾批重复或丢失");
+    printf("C13 nvk_dq_pub_batch=%d\n", batch);
+}
+
 int main(int argc, char **argv) {
     const char *only = argc > 1 ? argv[1] : NULL;
 #define WANT(id) (!only || !strcmp(only, id))
@@ -857,12 +1028,15 @@ int main(int argc, char **argv) {
     if (WANT("C6")) run_wait_phase();
     if (WANT("C9")) run_idle_window();
     if (WANT("C10")) run_drain_window();
+    if (WANT("C14")) run_barriers();
     if (WANT("C11")) run_default_wake();
+    if (WANT("C15")) run_call_wake();
     if (WANT("C7")) run_latency_phase();
     if (WANT("C1b")) { set_wait(0, 100, 4); run_seq_phase("C1b 多生产者序列（定时醒 + 按批叫，无清空噪声）", 4, 160000, 0, 0); set_wait(200, 0, 0); }
     if (WANT("C8")) run_fill_steal_phase();
     if (WANT("C1c")) { set_wait(0, 0, 16); run_seq_phase("C1c 多生产者序列（只按批叫 + 清空噪声）", 4, 160000, 1, 0); set_wait(200, 0, 0); }
     if (WANT("C12")) run_hotpath_checks();
+    if (WANT("C13")) run_batch_phase();
     CHECK(atomic_load(&g_red_logs) == 0, "队列自己报过 %d 次红", atomic_load(&g_red_logs));
     printf("dq_queue_test：%d 项检查，%d 项红（交给录制线程 %llu 条，直调 %llu 次；清空等超过 1 秒的自报 %d 次，只计数）\n", g_checks, g_bad, (unsigned long long)nvn_vk_dbg_dq_recs(), (unsigned long long)g_dq_direct, atomic_load(&g_drain_slow));
     return g_bad ? 1 : 0;

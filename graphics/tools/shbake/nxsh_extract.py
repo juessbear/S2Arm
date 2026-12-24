@@ -12,13 +12,21 @@ import nxfmt
 sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', 'translator'))); import nvn_key   # Switch 1 键规则（宿主 nvn_key.h 同一口径）
 # 仓库里唯一的 RomFS 遍历（graphics/nvn/tools/romfs_list.py：walk 同 os.walk，heads 给清单里的文件头，同一份 RomFS 只读一次）
 sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'nvn', 'tools'))); import romfs_list
-sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', 'tools'))); from pool_workers import process_pool_size; from progress import Ticker   # 进程池路数（Windows 至多 61，#1332）
+sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', 'tools'))); from pool_workers import process_pool_size; from progress import Ticker; import onepass   # 进程池路数（Windows 至多 61，#1332）
 sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', 'translator'))); import mdb1   # Media.Vision 的 MVGL（MDB1）归档逐条目解出（时空异客等）
 _NXFMT_SRC = 'graphics/tools/nxfmt.py'  # 字面路径给 pack/stage_inputs.py 收进抽取 / 直连库的源码键
 if os.path.basename(nxfmt.__file__) != os.path.basename(_NXFMT_SRC):
     raise ImportError(_NXFMT_SRC)
 STAGES = ['vs', 'hs', 'ds', 'gs', 'ps', 'cs']
 RAW = '--raw' in sys.argv   # 同文件内两两配对的裸扫描：噪声大（配出来的多数不成对），缺省关；扫不到的着色器靠运行时落盘（--miss）
+CTL_MAGIC, CODE_HDR = bytes.fromhex('3412769801000000'), bytes.fromhex('78563412') + bytes(12)   # 控制段魔数、图形机器码头（78563412 + 12 个 0）
+def _big_where():
+    """大文件上各扫描要逐个位置读的标记（scan_adj / scan_raw / scan_spch / _scan_blob）：work 里大文件按 onepass.map_big 映射，这些标记的全部位置在
+    按块读的那一遍里记下（onepass.at 取），不再各自对整份映射 re.finditer（#3323 Pura X：13.6 GB 单文件 CPK 在这里对整份映射扫四五遍，
+    手机内存装不下整份、换页换出又读回，第 3 步「抽取·S2Arm 147/147」之后没有输出；MateBook 压到可用 8 GB 时工作进程常驻 285 秒涨到 9.4 GB 还没扫完）。
+    要在大文件上新加按位置读的标记就加在这里，否则那个标记照旧经映射扫整份"""
+    return (CTL_MAGIC, CODE_HDR, b'BNSH\0\0\0\0', b'HCPS')
+BigMapped, BigSpan = onepass.classes(lambda: (), _big_where, '抽取·S2Arm·大文件扫描')
 if RAW: sys.argv.remove('--raw')
 def trpfs_report(root, outdir, stat, rf=None):
     """Trinity 容器（arc/*.trpfs + *.trpfd）枚举：按包 / 条目列出并把压缩方式分开记。
@@ -98,8 +106,8 @@ def put_blob(blobs, key, code, ctl):
 def scan_raw(path, data, rows, blobs, stat):
     """不在标准容器里的着色器（字体库自带的、SDK 模块内嵌的）：控制段以 34127698 开头并自带长度，机器码以 78563412 开头、长度记在控制段 +0x704。
     容器格式不认识就不猜对应关系：同一个文件里的控制段与机器码两两配对算键（数量小），运行时只会用到真正成对的那些键。"""
-    ctls = [m.start() for m in re.finditer(bytes.fromhex('3412769801000000'), data)]
-    codes = [m.start() for m in re.finditer(bytes.fromhex('78563412') + bytes(12), data)]
+    ctls = onepass.at(data, CTL_MAGIC)
+    codes = onepass.at(data, CODE_HDR)
     if not ctls or not codes or len(ctls) * len(codes) > 4096: 
         if ctls and codes: stat['裸着色器文件配对过多，跳过'] += 1
         return
@@ -228,8 +236,8 @@ def scan_spch(path, data, rows, blobs, stat):
     来源记 <文件>#spch<偏移>.<SLCT 号>、变体号 = 程序号，走 shbake「# 变体组」规则配 vs + ps。任一支魔数 / 长度 / 键对不上整个 SPCH 不认、计红，退回相邻扫描，不猜。
     返回认领的控制段偏移（相邻扫描跳过）。"""
     owned = set()
-    for m in re.finditer(b'HCPS', data):
-        s = m.start(); got = []
+    for s in onepass.at(data, b'HCPS'):
+        got = []
         try:
             _, _, to, tn, _, _, sb, _, xo, xl, co, cl = struct.unpack_from('<12I', data, s)
             if not (0 < tn < 0x10000) or s + co + cl > len(data) or s + xo + xl > len(data): stat['SPCH 头对不上（不认）'] += 1; continue
@@ -317,16 +325,14 @@ def scan_adj(path, data, rows, blobs, stat, tag='adj', owned=frozenset()):
     #   反向（前面紧贴一段带头、像指令的机器码）多才对两头都像的取前面那段，正向多或一样多照旧取后面
     def rev_ok(c, cn, dn): return 0 < dn <= c and data[c - dn:c - dn + 4] in (HDR[:4], bytes.fromhex('79563412')) and code_ok_at(data, c - dn, dn, data[c:c + cn])
     vote = 0
-    for m in re.finditer(bytes.fromhex('3412769801000000'), data):
-        c = m.start()
+    for c in onepass.at(data, CTL_MAGIC):
         if c in owned or c + 0x708 > len(data): continue
         cn, dn = struct.unpack_from('<I', data, c + 0x20)[0], struct.unpack_from('<I', data, c + 0x704)[0]
         if not (0x708 <= cn <= 0x100000) or c + cn > len(data): continue
         f = data[c + cn:c + cn + 16] == HDR and c + cn + dn <= len(data) and code_ok_at(data, c + cn, dn, data[c:c + cn]); r = rev_ok(c, cn, dn)
         vote += (r and not f) - (f and not r)
     rev_first = vote > 0
-    for m in re.finditer(bytes.fromhex('3412769801000000'), data):
-        c = m.start()
+    for c in onepass.at(data, CTL_MAGIC):
         if c in owned or c + 0x708 > len(data): continue
         cn, dn = struct.unpack_from('<I', data, c + 0x20)[0], struct.unpack_from('<I', data, c + 0x704)[0]
         # 控制段长上限 1 MB（原 64 KB）：常量区大的控制段超过 64 KB（10-23 八方2 全局着色器缓存片元 69448 字节），原先直接跳过、整支漏抽；
@@ -346,7 +352,7 @@ def scan_adj(path, data, rows, blobs, stat, tag='adj', owned=frozenset()):
     # 控制段与机器码分表存放（异度之刃3 模型里的着色器表：一组控制段挨着放、机器码按同样顺序挨着放在后面，靠偏移表互指）：挨着找不到的控制段
     #   按出现顺序与没被认领的机器码头标记（78563412 + 12 个 0）依次配，要长度装得下且 code_ok；配不上的才算丢弃。不解析各家的偏移表
     if pend:
-        hs = [h.start() for h in re.finditer(re.escape(HDR), data) if h.start() not in used]; j = 0; nt = 0
+        hs = [h for h in onepass.at(data, CODE_HDR) if h not in used]; j = 0; nt = 0
         for c, ctl, dn in pend:
             for k in range(j, len(hs)):
                 h = hs[k]; nxt = hs[k + 1] if k + 1 < len(hs) else len(data)   # 机器码按表挨着放：配上的段不能越过下一个未认领的头（越过一定是配错，着色器线审）
@@ -592,10 +598,11 @@ def _scan_blob(path, data, rows, blobs, stat):
     # SPCH 不先判 `b'HCPS' in data`：大文件按 mmap 传进来（work 的 big_split），mmap 不支持子串 in（逐个取单字节和整串比），永远判不中，
     #   4.7 GB 的 0100F43008C44000 arc/data.trpfs 上还白走 30 秒；scan_spch 自己就按魔数 finditer，没有就是一遍扫描。RAW 的判断同理改 find
     owned |= scan_spch(path, data, rows, blobs, stat)
-    if RAW and (data.find(b'BNSH\0\0\0\0') < 0 or path.startswith('nso:')): scan_raw(path, data, rows, blobs, stat)
-    for k, m in enumerate(re.finditer(b'BNSH\0\0\0\0', data)):
+    bnsh = onepass.at(data, b'BNSH\0\0\0\0')
+    if RAW and (not bnsh or path.startswith('nso:')): scan_raw(path, data, rows, blobs, stat)
+    for k, o in enumerate(bnsh):
         # 按头里的长度只切这一支（#711：原先先切到文件尾再截短，几 GB 的容器 mmap 每遇一处 BNSH 就拷一份到文件尾，Windows 提交上限下 MemoryError）
-        o = m.start(); size = struct.unpack_from('<I', data, o + 0x1c)[0]; end = o + size if 0 < size <= len(data) - o else len(data)
+        size = struct.unpack_from('<I', data, o + 0x1c)[0]; end = o + size if 0 < size <= len(data) - o else len(data)
         # 切之前先在原数据上看 +0x60 是不是 grsc（bnsh_codes 头一步就判它，判不中返回 None，结果同「无 grsc」）：大容器里碰巧是 BNSH 魔数的字节，
         #   头里的长度也是乱的，0100F43008C44000 arc/data.trpfs（4.7 GB）里 148 处、长度最大 4.17 GB，原先每处照长度切一份、合计拷 168 GB，最后全是无 grsc
         if end - o < 0x64 or data[o + 0x60:o + 0x64] != b'grsc': stat['BNSH 无 grsc'] += 1; continue
@@ -605,7 +612,7 @@ def _scan_blob(path, data, rows, blobs, stat):
         if codes is None: stat['BNSH 无 grsc'] += 1; continue
         stat['BNSH'] += 1
         for v, st, code, ctl, co in codes:
-            owned.add(m.start() + co); key = key_of(ctl, code)
+            owned.add(o + co); key = key_of(ctl, code)
             if not key: stat['控制段与机器码长度对不上'] += 1; continue
             rows.append((key, st, f'{path}#{k}', v))
             put_blob(blobs, key, code, ctl)
@@ -884,8 +891,8 @@ def pkz_oodle(data, size):
     return _OODLE(data, size)
 
 def _vendor(data):   # 厂商自家归档（11-02 着色器容器族 A 组）：各模块 recognize 认头、members 交出成员（加密 / 不支持返回 None）；big_split 也按它不分段
-    import telltale, volition_vpp, idtech_idcl
-    for m in (telltale, volition_vpp, idtech_idcl):
+    import telltale, volition_vpp, idtech_idcl, ue3pkg   # ue3pkg：UE3 式包按块 Oodle 压缩（12-17 #3288，0100F2200C984000 原先 0 支）
+    for m in (telltale, volition_vpp, idtech_idcl, ue3pkg):
         if m.recognize(data): return m
 def vendor_arc(path, data, rows, blobs, stat, depth, in_pkz):
     """认出厂商归档 → 逐成员再走 visit，返回 True（不再盲扫）；不认识返回 False。目录 / 解压不自洽计红行到标准错误、不退回盲扫（盲扫本来就配不出）"""
@@ -986,9 +993,17 @@ def skip_wwise(root, p, stat):   # 跳过的每个文件记进日志（款由调
     return True
 BIG = 128 << 20   # 超过这么大的顶层文件：zlib 流扫描按 BIG 字节一段分给各进程（暗黑三 Common.cpk 2.5 GB 单进程扫 117 秒，整步被最大的文件卡住）
 def big_split(p):   # 要分段扫 zlib 的大文件：顶层不是 zstd / Yaz0 / SARC（那些照常整读解开）
+    import ue3pkg
     try:
-        if romfs_list.file_size(p) <= BIG: return False
-        with romfs_list.open_file(p) as f: m = f.read(0x80)
+        n = romfs_list.file_size(p)
+        if n <= BIG: return False
+        if os.fspath(p).lower().endswith('.cas'):   # Frostbite 数据卷：work 里按块解开扫（cas_visit），不再分段盲扫压缩字节里的 zlib 流
+            import frostbite_cas
+            with romfs_list.map_file(p) as mm:
+                if frostbite_cas.recognize(p, mm, n): return False
+        with romfs_list.open_file(p) as f:
+            m = f.read(0x80)
+            if m[:4] == ue3pkg.TAG: return ue3pkg.chain_file(f, n) is None   # UE3 式包：按块 Oodle 压缩的整读后解块（只读段头判）；同标签的不压缩包、别的压缩的纹理缓存照旧分段扫
     except OSError: return False
     return m[:4] not in (b'\x28\xb5\x2f\xfd', b'Yaz0', b'SARC', b'pkzl') and not _vendor(m)   # 厂商归档（Telltale 465 MB 的 ttarch2）整读后按成员 visit
 READ_RED, READ_RED_SHOW = '【红】文件读不了', 3   # 每个工作分片逐条打前 3 个（带路径与原因），总数在收尾的红行与降级表
@@ -1010,9 +1025,40 @@ def mdb1_visit(path, arc, rows, blobs, stat, depth=0):
         stat['【红】MDB1 条目解不出'] += 1
         print(f'【红】MDB1 归档条目解不出：{path}（{type(e).__name__}：{e}）', file=sys.stderr, flush=True); return
     stat['MDB1 归档'] += 1; stat['MDB1 着色器条目'] += len(rows) - n0
+_WIN_OFF = re.compile(r'[a-z]*(0x[0-9a-f]+)')
+def _cas_win(tag, d, cut, rows, blobs, stat):
+    """visit 一窗；cut（不是最后一窗时 = 窗长 − 重叠）：起点落在窗尾重叠里的记录不收——窗尾截断的控制段会被「分表配对」配上窗里别处没认领的机器码、
+    算出假键（12-21 单测 t_frostbite_cas ③：每块一窗时多出 1 支），而重叠（16 MB）大于单支着色器，同一段字节在下一窗开头完整，那里再收。
+    起点取来源里窗名后第一段的十六进制偏移（相邻 / 容器各扫描都这样记）；按名字记的子项（没有偏移）照收"""
+    rr, bb = [], {}
+    visit(tag, d, rr, bb, stat, 1)
+    for r in rr:
+        o = _WIN_OFF.match(r[2], len(tag) + 1) if cut is not None else None
+        if o and int(o.group(1), 16) >= cut: stat['Frostbite cas 窗尾重叠里的（下一窗再收）'] += 1; continue
+        rows.append(r); put_blob(blobs, r[0], *bb[r[0]])
+def cas_visit(root, p, rows, blobs, stat):
+    """Frostbite 数据卷 *.cas（frostbite_cas）：认出 → 映射着按块解开（Oodle 块用游戏自带解码器，同 PKZ / UE3 式包），分窗逐个 visit，返回 True；
+    认不出 → False（照旧按普通文件扫）。12-21 #3315：一款大型体育游戏的着色器在卷里按块 Oodle 压缩，原先整卷当未知文件盲扫、0 支"""
+    import frostbite_cas as fc
+    rel = _rel(p, root)
+    with romfs_list.map_file(p) as m:
+        n = len(m)
+        if not fc.recognize(p, m, n): return False
+        stat['顶层文件'] += 1; stat['Frostbite cas'] += 1
+        try:
+            prev, i = None, 0
+            for d in fc.windows(m, n, pkz_oodle, stat):   # 看下一窗来了才知道上一窗不是最后一窗
+                if prev is not None: _cas_win(f'{rel}@cas{i - 1}', prev, len(prev) - fc.OVL, rows, blobs, stat)
+                prev, i = d, i + 1
+            if prev is not None: _cas_win(f'{rel}@cas{i - 1}', prev, None, rows, blobs, stat)
+        except (ValueError, RuntimeError, zlib.error) as e:   # RuntimeError：没有 Oodle 宿主（pkz_oodle）
+            stat['frostbite_cas 读不了'] += 1; print(f'frostbite_cas：{rel} 读不了（{e}）', file=sys.stderr, flush=True)
+    return True
 # 按文件计的进度（12-02：一款大型赛车游戏 Windows 出包「抽取着色器 4/4」两小时以上进度不动、看着像卡住）：最后那段普通文件按 8 × J 份分给进程池，
-#   原先完成一份才进一格，一份要几分钟。工作进程每开始扫一个文件给共享计数加一（进程池初始化时交进来），主进程每 PROG_POLL 秒按「已开始的文件 + 已完成的
-#   大文件分段」写进度（wait_progress）。只改进度粒度，任务怎么分、结果按什么次序收都不变（次序决定 index.tsv 的「首个来源」）
+#   原先完成一份才进一格，一份要几分钟。工作进程每扫完一个文件给共享计数加一（进程池初始化时交进来），主进程每 PROG_POLL 秒按「已扫完的文件 + 已完成的
+#   大文件分段」写进度（wait_progress）。只改进度粒度，任务怎么分、结果按什么次序收都不变（次序决定 index.tsv 的「首个来源」）。
+#   按「扫完」计、不按「开始扫」计（#3323 鸿蒙 Pura X：开始就加一，最后一个 13.6 GB 的文件刚开始扫进度就到 147/147，玩家看着卡在满格）；
+#   大文件扫的过程另有按 MB 的计数（onepass.one_pass 的「抽取·S2Arm·大文件扫描」），两个计数各自显示
 _PROG, PROG_POLL = None, 2.0
 def _pool_init(counter):
     global _PROG; _PROG = counter
@@ -1031,13 +1077,14 @@ def wait_progress(fw, fz, counter, nfiles, tk, poll=PROG_POLL):
 
 def work(args):
     root, files, outdir = args; rows, blobs, stat = [], {}, collections.Counter()
-    for p in files:
-        _tick()
+    for i, p in enumerate(files):
+        if i: _tick()   # 上一个文件扫完才计（见 _PROG 一节）；循环里各种 continue 都要经过这里，最后一个在循环后计
         if skip_wwise(root, p, stat): continue
         try:
             # 读内容按路径经 romfs_list（目录形态同 open / mmap；RomFS 不落散文件、只有镜像时从镜像读）
             with romfs_list.open_file(p) as f: head4 = f.read(4)
             pk = head4 == b'pkzl'
+            if os.fspath(p).lower().endswith('.cas') and cas_visit(root, p, rows, blobs, stat): continue   # Frostbite 数据卷：按块解开分窗扫（12-21 #3315，见 cas_visit）
             if head4 == b'MDB1':   # MVGL 归档：条目逐个解出逐个 visit（不整读大归档，见 mdb1_visit）
                 stat['顶层文件'] += 1
                 with romfs_list.open_file(p) as f:
@@ -1051,8 +1098,8 @@ def work(args):
                 with romfs_list.map_file(p) as data:
                     stat['顶层文件'] += 1; visit(_rel(p, root), data, rows, blobs, stat)
                 continue
-            if big_split(p):   # 大文件 mmap 着整扫容器与相邻对（不整读进内存），zlib 流由 work_zlib 分段扫
-                data = romfs_list.map_file(p)
+            if big_split(p):   # 大文件映射着扫容器与相邻对（不整读进内存），zlib 流由 work_zlib 分段扫
+                data = onepass.map_big(p, BigMapped, BigSpan)   # 控制段 / 机器码头 / BNSH / HCPS 的位置按块读一遍记下，各扫描按位置读（_big_where）
                 stat['顶层文件'] += 1; stat['叶子文件'] += 1; scan_blob(_rel(p, root), data, rows, blobs, stat); continue
             data = romfs_list.read_file(p)
         except Exception as e:   # 读不了的文件整份漏抽：计红、进降级表（原先只计「读失败」进统计行，RomFS 只有镜像时 19012 个文件这样悄悄跳过）
@@ -1060,6 +1107,7 @@ def work(args):
             if stat[READ_RED] <= READ_RED_SHOW: print(f'【红】文件读不了：{_rel(p, root)}（{type(e).__name__}：{e}）', file=sys.stderr, flush=True)
             continue
         stat['顶层文件'] += 1; visit(_rel(p, root), data, rows, blobs, stat)
+    if files: _tick()   # 最后一个文件扫完
     flush(blobs, outdir); return rows, stat
 def work_zlib(args):   # 大文件的一段：只认起点在 [lo, hi) 的 zlib 流；往前多解 16 MB 接上跨段的尾巴（单个流不超过 16 MB，见 scan_zlib 的解压上限）
     root, p, lo, hi, outdir = args; rows, blobs, stat = [], {}, collections.Counter()

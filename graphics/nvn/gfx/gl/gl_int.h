@@ -5,6 +5,7 @@
 #include "../nvn/nvn_mtl.h"
 #import <Metal/Metal.h>
 #include <stdatomic.h>
+#include "gl_names.h"   // gl_core_name / gl_core_alias / gl_stub（共用 gl_names.c）
 
 // ---------- 类型（GL 4.5 core / GLES 3.2、EGL 1.5 的 C 类型；ARM64 上与 Switch 的 ABI 一致） ----------
 typedef uint32_t GLenum, GLuint, GLbitfield; typedef int32_t GLint, GLsizei; typedef uint8_t GLboolean; typedef float GLfloat, GLclampf;
@@ -134,9 +135,7 @@ typedef struct { __strong id<MTLTexture> col[GL_COLOR_TARGETS], dep, sten; NSUIn
 int gl_draw_target(gl_target *t);        // 0 = 无目标 / 不完整 / 不支持（已报红）；附件纹理按本次提交登记使用
 void gl_dev_init(void);                  // gl_draw.m：取共用设备、建本层队列与共享事件（一次）
 void *gl_lookup(const char *name);       // gl_core.m：函数表查找（eglGetProcAddress、装载器），只回真实现
-int gl_core_alias(const char *name, char *core, size_t cap);   // gl_core.m：扩展别名（ARB / EXT / OES / KHR）去后缀得核心名，语义不同的除外；是核心名回 1
 void *gl_entry(const char *name);        // gl_core.m：交给游戏的入口 = 查表 + 重活（swglb）套 S2Arm 切栈桩；只给真实现（装载器 host_adapt.m s2a_gl_entry）
-void *gl_stub(const char *name);         // gl_core.m：没实现的核心名的安全空实现（非核心名回空）；调用方找遍真实现之后才要
 void *gl_entry_or_stub(const char *name); // gl_core.m：eglGetProcAddress 交出的 = gl_entry，没有时 gl_stub
 int gl_is_big(const char *name);         // gl_core.m：要跑在宿主栈上的名字
 
@@ -185,7 +184,7 @@ id<MTLTexture> gl_wd_sample(gl_wd_shadow *s, id<MTLTexture> level0, id<MTLTextur
 void gl_wd_drop(gl_wd_shadow *s, int lost);                                                  // 影子作废（重定义 / 上传 / 删；游戏栈上只挂起，开渲染遍时释放）；lost：画进去的内容因此丢
 gl_wd_shadow *gl_tex_wd(GLuint name);
 int gl_tex_dims(GLuint name, uint32_t *w, uint32_t *h);                                       // gl_tex.m：纹理当前采样起始级的宽高（没有 = 0）                                                        // gl_tex.m：纹理的附件影子（没有这个纹理 = NULL）
-void gl_wd_present(uint32_t id, uint32_t w, uint32_t h, int crop[4]);                        // 上屏裁剪按放宽换算
+void gl_wd_present(uint32_t tid, uint32_t w, uint32_t h, int crop[4], id<MTLTexture> mt);                          // 上屏裁剪按放宽换算
 
 // ---------- 着色器库（gl_prog.m 实现；库表格式见 translator/gl_shaders.py 文件头） ----------
 #include "gl_lib.h"

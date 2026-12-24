@@ -18,10 +18,15 @@
 #include "guest_signal.h"
 #include "s2a_native.h"
 #include "s2a_session.h"
+#include "loader.h"         // s2a_loader_source（图形选择前的只读探针）
 #include "s2a_gfx_mode.h"   // 冻结的图形模式（direct_session.c）：与选择器提交的 NVN 直连表对账
 #include "direct/provider_vk.h"   // 弱符号：没有 provider 的构建里为 NULL
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,12 +36,16 @@
 int s2a_window_ok(void);
 void s2a_nro_table_load(const char *dir);
 int s2a_selfcheck(void);
+int s2a_selfcheck_npdm(const char *npdm);
 const char *s2a_selfcheck_hint(void);
 void s2a_crash_install(void);
 void s2a_term_install(void);
 void s2a_det_init(void);
 void load_modules(const char *, const char **, int);
 void load_modules_from_source(const struct s2a_loader_source *, const char **, int);
+int s2a_loader_source_guest_gl(const struct s2a_loader_source *, const char *const *, int, char *, size_t) __attribute__((weak));
+int s2a_loader_source_guest_vk(const struct s2a_loader_source *, const char *const *, int, unsigned *, int *, char *, size_t) __attribute__((weak));
+int s2a_android_vk_guest_derived(unsigned, const char *) __attribute__((weak));   // direct_session.c
 void s2a_caps_apply(const char *);   // runtime/src/caps.c
 void s2a_game_defaults_apply(const char *, const char *);   // runtime/src/gdefaults.c：逐款测过的缺省（11-27）
 const char *s2a_module_dir(void);   // runtime/src/loader.c
@@ -65,11 +74,25 @@ __attribute__((weak)) int s2a_snap_restore(const char *);
 __attribute__((weak)) void s2a_snap_result_note(int);
 // 弱链接[runtime]：s2a_snap_result_midway
 __attribute__((weak)) void s2a_snap_result_midway(int);
+// B′ GL 直通的 EGL 层（graphics/nvn/gfx/gles）：链着就是 GL 款走直连的 GL 一种的前提；没链照旧通用。
+// 弱链接[runtime]：s2a_gles_egl_entry
+__attribute__((weak)) void *s2a_gles_egl_entry(const char *);
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct s2a_android_runtime_status g_status;
 static const s2a_host_api_v1 *g_host;
 static int g_used, g_services_ready, g_services_attempted;
+// run_v2 解析描述文件时本局会话日志（host-*.log，诊断包里的 logs/host.log）还没接上 stderr（run_common 才接）：
+//   那里的红行当场照写 stderr（安卓上由通用的 stderr 转 logcat 收走），同时存这里，接上之后照原文补打进会话日志
+//   （那时转 logcat 的线程已退出，不双写）。12-16 trL3：闭包不符、整份离线库被丢，这行只进了没人收的 stderr
+static char g_prelog[768];
+static void prelog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void prelog(const char *fmt, ...) {
+    size_t used = strlen(g_prelog);
+    if (used >= sizeof g_prelog - 1) return;
+    va_list ap; va_start(ap, fmt); vsnprintf(g_prelog + used, sizeof g_prelog - used, fmt, ap); va_end(ap);
+    fputs(g_prelog + used, stderr);
+}
 static struct s2a_guest_main_args g_guest_args;
 
 static int stop_requested(void) { return s2a_android_host_stop_requested(); }
@@ -102,6 +125,43 @@ static int failed(int error, int services_error, const char *why) {
     g_host->stop->request_stop(g_host->host, S2A_HOST_STOP_ERROR, why);
     return error;
 }
+// 按目录起局（鸿蒙宿主只给 module_dir、不给 module_source）时图形选择前的只读探针：同 bridge.cpp 的 read_at / size 一个口径，
+//   文件 = <module_dir>/<名>（guest_gl.c 读 <模块>.patched.bin），pread 读一段、stat 取长；不用于装载、不读整份。
+//   没有它，OpenGL 款在目录起局的宿主上判不出来，照选直连、跳过 GL 驱动模块，86 个 egl* / gl* 导入无人定义，起局即崩（#3323）。
+static int dir_probe_path(void *context, const char *filename, char *path, size_t n) {
+    const char *dir = context;
+    if (!dir || !filename || !filename[0] || strchr(filename, '/')) return EINVAL;
+    int w = snprintf(path, n, "%s/%s", dir, filename);
+    return w < 0 || (size_t)w >= n ? ENAMETOOLONG : 0;
+}
+static int dir_probe_read_at(void *context, const char *filename, uint64_t offset, void *out, size_t len) {
+    char path[1200];
+    int rc = dir_probe_path(context, filename, path, sizeof path);
+    if (rc) return rc;
+    if (!out || offset > (uint64_t)INT64_MAX) return EINVAL;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return errno ? errno : EIO;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t k = pread(fd, (char *)out + got, len - got, (off_t)(offset + got));
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) { close(fd); return EIO; }
+        got += (size_t)k;
+    }
+    close(fd);
+    return 0;
+}
+static int dir_probe_size(void *context, const char *filename, uint64_t *out) {
+    char path[1200]; struct stat st;
+    int rc = dir_probe_path(context, filename, path, sizeof path);
+    if (rc) return rc;
+    if (!out) return EINVAL;
+    if (stat(path, &st)) return errno ? errno : EIO;
+    if (!S_ISREG(st.st_mode) || st.st_size < 0) return EIO;
+    *out = (uint64_t)st.st_size;
+    return 0;
+}
+
 static int valid(const struct s2a_android_runtime_request *r, int allow_v2) {
     if (!r || r->services.size < sizeof r->services ||
         (r->services.version != S2A_ANDROID_SERVICES_ABI &&
@@ -136,12 +196,19 @@ static void *enter_guest(void *args) {
 
 // 未编入/未就绪的直连前端：direct 已 commit 时禁止继续跑 generic GPU。
 int s2a_direct_frontend_ready(void) __attribute__((weak));
+int s2a_vk_lib_ready(const char *game_data) __attribute__((weak));   // direct_choice.c：包里有有效 direct-vulkan.txt = Vulkan 客体
 
 static int run_common(const struct s2a_android_runtime_request *r,
                       struct s2a_android_services_request_v2 *services_v2,
                       const struct s2a_graphics_descriptor_v1 *descriptor,
-                      uint32_t mode_preference) {
+                      uint32_t mode_preference, uint32_t program_index) {
     if (!valid(r, services_v2 != NULL)) return S2A_RUNTIME_ARGUMENT;
+    // 这一支程序的游戏数据目录（序号 0 = 根本身；见 runtime.h program_index）。服务层仍拿根
+    char data_dir[1100];
+    int dn = program_index ? snprintf(data_dir, sizeof data_dir, "%s/programs/%u", r->services.game_data_dir, program_index)
+                           : snprintf(data_dir, sizeof data_dir, "%s", r->services.game_data_dir);
+    if (program_index >= 16 || dn < 0 || (size_t)dn >= sizeof data_dir) return S2A_RUNTIME_ARGUMENT;
+    if (program_index) fprintf(stderr, "[s2a] 多程序合集：本局程序序号 %u，原生读 %s\n", program_index, data_dir);
     pthread_mutex_lock(&g_lock);
     if (g_used) { pthread_mutex_unlock(&g_lock); return S2A_RUNTIME_ALREADY_USED; }
     g_used = 1;
@@ -167,7 +234,12 @@ static int run_common(const struct s2a_android_runtime_request *r,
         int drc = s2a_android_docs_bind(r->services.state_dir);
         if (drc)
             fprintf(stderr, "[s2a] 【红】S2A_DOCS bind failed (errno=%d): docs-root records (direct_guard, patches) unavailable\n", drc);
+        // 其他模拟器 / 工具存档导入的待读目录（#3268）：state 目录的同级 SaveData；服务层 SaveTransfer 写到那里，起局读入后清掉。
+        int sirc = s2a_android_save_import_bind(r->services.state_dir);
+        if (sirc)
+            fprintf(stderr, "[s2a] 【红】S2A_SAVE_IMPORT_FOLDER bind failed (errno=%d): community save import unavailable\n", sirc);
     }
+    if (g_prelog[0]) { fputs(g_prelog, stderr); fflush(stderr); g_prelog[0] = 0; }   // 会话日志接上之前记下的行（run_v2）
 #endif
     if (!s2a_window_ok()) return failed(S2A_RUNTIME_WINDOW, 0, "native guest window unavailable");
     // selfcheck 核对仍未裁剪的真实64GiB窗口和已注册HostApi内存事实；必须在loader/NPDM之前。
@@ -199,7 +271,7 @@ static int run_common(const struct s2a_android_runtime_request *r,
             memset(&context, 0, sizeof context);
             // provider 按 <game_data_dir>/shaders/vulkan/direct 找离线库：这是已激活 revision 的根，
             // 不是 module_dir（module_dir 是 exefs 那一层，拼出来的路径不存在）。
-            context.game_data_dir = r->services.game_data_dir;
+            context.game_data_dir = data_dir;
             context.state_dir = r->services.state_dir;
             context.lease_api = r->services.lease_api;
             context.display_hz = 0;
@@ -208,8 +280,51 @@ static int run_common(const struct s2a_android_runtime_request *r,
         struct s2a_direct_selection selection;
         // selection 的原因里会带 identity 错误的双方 closure（见 profile_compose.c），160 字节不够。
         char why[560] = "";
-        int32_t selected = s2a_direct_select(descriptor, mode_preference, r->services.session_id,
-            r->services.state_dir, s2a_direct_provider_default(), &selection, why, sizeof why);
+        // Vulkan 客体（#3283）：NVN 直连只给 NVN 款。0.8.3 及以前出的包每款都挂 graphics.v1.json，Java 又恒传 direct，
+        //   照常选会把 Vulkan 款冻结成 NVN 直连，vk-direct（AndroidGameRuntime 里 directSession == null 才走）走不到，游戏的 vk* 落到自带驱动、全黑。
+        //   新出的 Vulkan 款不再挂描述符（package.py），这一判兜住已出的旧包。
+        // OpenGL 客体（#3283 / #3284 一类）：Android 直连只有 NVN / Vulkan 前端，没有 OpenGL 前端；读面按 gfx_api.py 同一判法认出
+        //   OpenGL 款就走通用 GPU 路径（客体自带 GL 驱动 + NVN 驱动经系统服务进托管 Vulkan 后端），不再选直连后黑屏。
+        //   读面不可用 / 读不出照原路径，不猜。
+        char gl_why[192] = "";
+        // 包里没有 direct-vulkan.txt（0.8.3 及以前的旧包、或出包没写）：照出包同一判法从模块动态符号表认 Vulkan 款，
+        //   认出就同有描述一样不冻结 NVN 直连、把要跳过的驱动模块交给 vk 直连准备（#3328：旧包换新 App 就能上屏，不用重出包）。
+        int vk_pack = s2a_vk_lib_ready && s2a_vk_lib_ready(data_dir);
+        //   Vulkan 款而驱动换不掉（混 NVN / EGL 前端、驱动带非图形导出）：不进 Vulkan 直连，也不是 NVN 款，走通用 GPU 路径——
+        //   游戏自带的驱动建 nvgpu 通道（AllocGpfifoEx2）提交，只有托管 GPU 接得住；落进 NVN 直连就是 0 帧黑屏（#3328 实局）。
+        unsigned vk_skip = 0;
+        int vk_class = 0;
+        char vk_why[256] = "";
+        int vk_derived = !vk_pack && r->module_source && s2a_loader_source_guest_vk && s2a_android_vk_guest_derived
+            && s2a_loader_source_guest_vk(r->module_source, r->module_names, (int)r->module_count, &vk_skip, &vk_class, vk_why, sizeof vk_why)
+            && s2a_android_vk_guest_derived(vk_skip, vk_why) == 0;
+        if (vk_derived)
+            fprintf(stderr, "[s2a] graphics selection: 包里没有 direct-vulkan.txt（旧包），按模块符号表认出 Vulkan 款，改走 Vulkan 直连（%s）\n", vk_why);
+        const int vk_generic = !vk_pack && !vk_derived && vk_class;
+        if (vk_generic)
+            fprintf(stderr, "[s2a] graphics selection: Vulkan 款但驱动换不掉（%s），走通用 GPU 路径，不进 NVN 直连\n", vk_why[0] ? vk_why : "-");
+        int vk_guest = vk_pack || vk_derived;
+        // 判 OpenGL 的读面：读面起局用宿主给的 module_source；按目录起局（鸿蒙）用模块目录的只读探针，两种宿主同一判法
+        struct s2a_loader_source dir_probe = { .context = (void *)r->module_dir, .read_at = dir_probe_read_at, .size = dir_probe_size };
+        const struct s2a_loader_source *gl_probe = r->module_source ? r->module_source : r->module_dir ? &dir_probe : NULL;
+        int gl_guest = !vk_guest && !vk_generic && gl_probe && s2a_loader_source_guest_gl
+            && s2a_loader_source_guest_gl(gl_probe, r->module_names, (int)r->module_count, gl_why, sizeof gl_why);
+        // B′ GL 直通：EGL 层链着就定直连的 GL 一种（设备 + 上屏器，帧经外部图入口上屏）；准备不成报红停，不退通用——
+        //   通用 GPU 路径画不了这类款（#3283 / #3284），退回去只是把报红换成黑屏。层没链（还没接上的构建）照旧通用。
+        const int gl_direct = gl_guest && s2a_gles_egl_entry != NULL;
+        if (gl_guest) fprintf(stderr, "[s2a] graphics selection: OpenGL guest -> %s (%s)\n",
+                              gl_direct ? "GL direct (GLES layer + Vulkan present)" : "generic GPU (GLES layer not linked)", gl_why[0] ? gl_why : "detected");
+        int32_t selected = vk_guest
+            ? s2a_direct_select_generic(r->services.session_id, vk_pack ? "Vulkan guest (direct-vulkan.txt): NVN direct not frozen"
+                                        : "Vulkan guest (module symbols, no direct-vulkan.txt): NVN direct not frozen", &selection)
+            : vk_generic
+            ? s2a_direct_select_generic(r->services.session_id, "Vulkan guest whose driver modules can't be replaced: generic GPU path, not NVN direct", &selection)
+            : gl_direct
+            ? s2a_direct_select_gl(r->services.session_id, r->services.state_dir, s2a_direct_provider_default(), &selection, why, sizeof why)
+            : gl_guest
+            ? s2a_direct_select_generic(r->services.session_id, "OpenGL guest on Android: no direct GL frontend, automatic generic GPU path", &selection)
+            : s2a_direct_select(descriptor, mode_preference, r->services.session_id,
+                r->services.state_dir, s2a_direct_provider_default(), &selection, why, sizeof why);
         if (selected < 0) return failed(S2A_RUNTIME_DIRECT, selected,
             why[0] ? why : "direct admission failed before relocation");
         if (s2a_direct_selection_publish(&selection)) return failed(S2A_RUNTIME_DIRECT, -9,
@@ -232,7 +347,7 @@ static int run_common(const struct s2a_android_runtime_request *r,
             frozen->counts.consumers);
 #endif
         if (frozen->mode == 1) {
-            if (!s2a_direct_frontend_ready || !s2a_direct_frontend_ready())
+            if (frozen->kind != S2A_DIRECT_KIND_GL && (!s2a_direct_frontend_ready || !s2a_direct_frontend_ready()))
                 return failed(S2A_RUNTIME_DIRECT, S2A_DIRECT_RES_UNSUPPORTED,
                     "direct committed without an NVN frontend");
             services_v2->graphics = &frozen->table;
@@ -243,7 +358,7 @@ static int run_common(const struct s2a_android_runtime_request *r,
             // 直连安全网（共用 dguard.c，接口 dguard_android.h）：NVN 直连已提交、客体代码
             // 还没跑——武装点与 iOS host_main 的 begin/arm 时机一致。满限 + 无人值守收局，
             // 有人局提示后照常武装继续；debug.s2a.dguard=0 整局不武装（launch 里判）。
-            int dg = s2a_android_dguard_launch(r->program_id, r->services.game_data_dir, frozen->table.version);
+            int dg = s2a_android_dguard_launch(r->program_id, data_dir, frozen->table.version);
             if (dg) return failed(S2A_RUNTIME_DIRECT, dg,
                 "direct safety guard stopped unattended launch (consecutive failures at limit)");
         } else {
@@ -251,7 +366,7 @@ static int run_common(const struct s2a_android_runtime_request *r,
             services_v2->graphics_mode = 0;
         }
     }
-    int graphics = s2a_android_vk_session_prepare(r->services.lease_api, r->services.game_data_dir, r->services.state_dir);
+    int graphics = s2a_android_vk_session_prepare(r->services.lease_api, data_dir, r->services.state_dir);
     if (graphics) {
         char detail[96];
         snprintf(detail, sizeof detail, "graphics cold-start preparation failed (errno=%d)", graphics);
@@ -272,17 +387,19 @@ static int run_common(const struct s2a_android_runtime_request *r,
         else if (stall == 2) fprintf(stderr, "[s2a] 停帧救场标记 cpatch_stall_off 在，但启动环境已给 S2A_FPS60，按启动环境\n");
         else if (stall < 0) fprintf(stderr, "[s2a] 【红】停帧救场标记在，写 S2A_FPS60=0 失败（errno=%d），本局帧率补丁照清单\n", -stall);
     }
-    s2a_caps_apply(r->services.game_data_dir);
-    s2a_game_defaults_apply(r->module_dir, r->services.game_data_dir);   // 逐款缺省：清单之后、未设才写（模块目录 = main.npdm / 随行表所在；清单目录判杠杆）
+    s2a_caps_apply(data_dir);
+    s2a_game_defaults_apply(r->module_dir, data_dir);   // 逐款缺省：清单之后、未设才写（模块目录 = main.npdm / 随行表所在；清单目录判杠杆）
     char npdm[1100];
     int n = r->npdm_path ? snprintf(npdm, sizeof npdm, "%s", r->npdm_path) :
         snprintf(npdm, sizeof npdm, "%s/main.npdm", r->module_dir);
     if (n < 0 || (size_t)n >= sizeof npdm) return failed(S2A_RUNTIME_ARGUMENT, 0, "module path too long");
+    // 32 位款（AArch32 或 32 位地址空间）布局不支持：装模块前按 NPDM 停局、给停局页，不等布局 die() 闪退（#3323；selfcheck_android.inc）
+    if (!s2a_selfcheck_npdm(npdm)) return failed(S2A_RUNTIME_SELFCHECK, 0, s2a_selfcheck_hint());
     // 重定位前先认出 Switch 2：直连的 Switch 2 SDK 接管（direct_session.c s2a_direct_lookup → nvn2.c nvn2_on）在重定位时问这个标志；
     //   苹果侧模块装载经 s2a_mem_mod_base 读过 NPDM，APK 装载不经那条路。读不到（−1）不拦：照 Switch 1 往下走，s2a_mem_init 读 NPDM 失败会自己报。
     if (s2a_npdm_ounce(npdm) < 0) fprintf(stderr, "[s2a] 装模块前读不到 NPDM（%s），Switch 2 SDK 接管本局不启用，由 s2a_mem_init 再读\n", npdm);
     if (r->module_source) {
-        s2a_nro_table_load(r->services.game_data_dir);
+        s2a_nro_table_load(data_dir);
         load_modules_from_source(r->module_source, names, (int)count);
     }
     else load_modules(r->module_dir, names, (int)count);
@@ -321,7 +438,7 @@ static int run_common(const struct s2a_android_runtime_request *r,
         return failed(S2A_RUNTIME_MEMORY, 0, "native layout mismatch");
     // 程序本体（exefs/main.npdm 的 ACI0 程序号）与起局请求（元数据 control.nacp 的应用号）对不上：拼装转包（程序与元数据来自不同区域 / 版本）
     //   常见。真机照样跑程序本体，图形描述、存档目录、直连守卫都按请求号走，没有一处要求两号相等——只报红、照常起局（维护者口径「不许堵门」；
-    //   出包期同一核对 a62f5a9bf 已是只报红不拦）。原先这里按 -104「native layout or program identity mismatch」拦下，玩家进不了游戏（D-PTVW）
+    //   出包期自 #3306 起包身份就取程序本体号，新包这里两号一致）。原先这里按 -104「native layout or program identity mismatch」拦下，玩家进不了游戏（D-PTVW）
     if (s2a_program_id() != r->program_id) {
         fprintf(stderr, "[s2a] 【红】程序本体号 %016llX 与起局请求号 %016llX 不同（程序与元数据可能来自不同区域 / 版本的原件），照常起局；"
                         "画面或存档异常时换同区域、未拼装的原件\n",
@@ -342,7 +459,7 @@ static int run_common(const struct s2a_android_runtime_request *r,
     // 鸿蒙出包把 fps.tsv 放在模块目录（<游戏>/ohos-<指纹>/fps.tsv，pack/targets/ohos），不在游戏数据根。
     s2a_fps_start(r->module_dir ? r->module_dir : s2a_module_dir());
 #else
-    s2a_fps_start(r->services.game_data_dir);
+    s2a_fps_start(data_dir);
 #endif
     // 在执行任何 SDK 指令前解析全部必需入口。DT_INIT 仍由共享 loader 按逆依赖顺序遍历。
     static const char *const sdk[] = {"_init_libc0", "nnosInitialize", "_init_libc1",
@@ -439,12 +556,12 @@ static int run_common(const struct s2a_android_runtime_request *r,
 }
 
 int s2a_android_runtime_run(const struct s2a_android_runtime_request *r) {
-    return run_common(r, NULL, NULL, S2A_DIRECT_MODE_AUTO);
+    return run_common(r, NULL, NULL, S2A_DIRECT_MODE_AUTO, 0);
 }
 
 int s2a_android_runtime_run_v2(const struct s2a_android_runtime_request_v2 *r) {
     if (!r || r->size < sizeof *r || r->version != S2A_ANDROID_RUNTIME_ABI_V2 ||
-        r->reserved || r->reserved0 || r->mode_preference > S2A_DIRECT_MODE_DIRECT)
+        r->program_index >= 16 || r->reserved0 || r->mode_preference > S2A_DIRECT_MODE_DIRECT)
         return S2A_RUNTIME_ARGUMENT;
     // runtime 输入不得夹带已构造的 graphics table，也不得自行声明 direct mode：
     // 这两项只能由 native 在 Prepare/commit 后填写。
@@ -485,9 +602,9 @@ int s2a_android_runtime_run_v2(const struct s2a_android_runtime_request_v2 *r) {
             char own[sizeof descriptor.translator_closure];
             if (s2a_direct_compiler_closure_v1 && s2a_direct_compiler_closure_v1(own, (int32_t)sizeof own) > 0 &&
                 strcmp(own, descriptor.translator_closure)) {
-                fprintf(stderr, "[s2a] 【红】graphics descriptor closure %s is not this engine's compiler (%s); "
-                        "using the engine's identity and ignoring its offline library (descriptor predates the installed engine)\n",
-                        descriptor.translator_closure, own);
+                prelog("[s2a] 【红】graphics descriptor closure %s is not this engine's compiler (%s); "
+                       "using the engine's identity and ignoring its offline library (descriptor predates the installed engine)\n",
+                       descriptor.translator_closure, own);
                 snprintf(descriptor.translator_closure, sizeof descriptor.translator_closure, "%s", own);
                 descriptor.profile_count = 0;
             }
@@ -496,12 +613,12 @@ int s2a_android_runtime_run_v2(const struct s2a_android_runtime_request_v2 *r) {
         else if (r->mode_preference == S2A_DIRECT_MODE_DIRECT)
             return S2A_RUNTIME_DIRECT;   // 手动 direct 的坏描述/错标题不落到 generic
         else
-            fprintf(stderr, "[s2a] graphics descriptor rejected (%d: %s); AUTO selects generic\n", parse, why);
+            prelog("[s2a] graphics descriptor rejected (%d: %s); AUTO selects generic\n", parse, why);
     }
     struct s2a_android_services_request_v2 services;
     memset(&services, 0, sizeof services);
     services.base = v1.services;
-    return run_common(&v1, &services, parsed, r->mode_preference);
+    return run_common(&v1, &services, parsed, r->mode_preference, r->program_index);
 }
 
 int s2a_android_runtime_status(uint64_t session, struct s2a_android_runtime_status *out) {

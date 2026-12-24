@@ -31,17 +31,10 @@ int nvn_plat_flag(const char *name, int dflt) {
 }
 static unsigned requested;
 void rp_perf_add(int index, uint64_t value) { if (index == RP_PERF_P_AREA) requested += (unsigned)value; }
-uint64_t rp_frame(void) { return 0; }
-void rp_draw_stats(uint64_t *draws, uint64_t *skips) { if (draws) *draws = 0; if (skips) *skips = 0; }   // rp_res.c 的写时间戳读它（rp_exec.c 不进本夹具）
-uint64_t rp_seg_serial(void) { return 1; }
-uint64_t rp_sub_serial(void) { return 1; }
+int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）
 int rp_origin_lower_left(void) { return 0; }
-int rp_occl_want(void) { return 0; }
 void rp_occl_draw(nvn_gpu_cmd c) { (void)c; }
 void rp_occl_pass_opened(int declared) { CHECK(!declared, "unexpected occlusion"); }
-void rp_occl_pass_closed(void) {}
-void rp_occl_pause(nvn_gpu_cmd c) { (void)c; }
-int rp_buf_gpu_pending(uint64_t addr, uint64_t size) { (void)addr; (void)size; return 0; }
 nvn_gpu_cmd rp_xfer_cmd(uint64_t *last_sub) {
     *last_sub = rp_sub_serial();
     return active;
@@ -496,7 +489,7 @@ int main(int argc, char **argv) {
     nvn_gpu_buf_release(vb_high, NULL, NULL);
     nvn_gpu_buf_release(vb_low, NULL, NULL);
     nvn_gpu_err e = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close: %s", e.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "close: %s", e.why);
     CHECK(!s2a_vk_device_destroy(&g_dev, 1), "destroy device");
     printf("pass-area Vulkan cases=9 failures=%d granularity_calls=%u\n", g_fail, gran_calls);
     return g_fail ? 1 : 0;

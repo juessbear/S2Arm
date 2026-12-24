@@ -6,10 +6,12 @@
 #include <pthread.h>
 #include "gal_abi_hash.h"   // 构建时生成（Makefile → tools/abi_hash.py）
 #include "gal_pstat.h"
+#include "../nvn/gfx/nvn/mono_wait.h"   // 带超时的等待按单调钟（墙钟被校时会跳）
 #include "gal_gpuwd.h"
 #include "mtl_slot.h"   // 全机 Metal 客户进程名额（建设备前拿）   // GPU 挂死看门狗（T10 / #635，缺省关）：见 gal_gpuwd.h 顶部与 gal_commit 的接线点
 #include <stdlib.h>
 #include <string.h>
+#include "../../runtime/include/s2a_funcstart.h"   // 调用点名字：越过最近有名符号时给真正所在的无符号函数，不挂到前面的导出名上
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <objc/message.h>
@@ -716,7 +718,7 @@ static void esite_dump(void) {
     for (int i = 0; i < g_nesite; i++) for (int j = i + 1; j < g_nesite; j++) if (g_esite[j].n > g_esite[i].n) { enc_site t = g_esite[i]; g_esite[i] = g_esite[j]; g_esite[j] = t; }
     for (int i = 0; i < g_nesite && i < 30; i++) {
         fprintf(stderr, "[enc] %s %8llu ", g_esite[i].kind ? "开拷贝" : "结束渲染", (unsigned long long)g_esite[i].n);
-        for (int k = 0; k < 3; k++) { Dl_info d; const char *nm = dladdr(g_esite[i].pc[k], &d) && d.dli_sname ? d.dli_sname : "?"; fprintf(stderr, " ← %s", nm); }
+        for (int k = 0; k < 3; k++) { Dl_info d; char fb[96]; const char *nm = dladdr(g_esite[i].pc[k], &d) ? s2a_func_name(&d, (uintptr_t)g_esite[i].pc[k], fb, sizeof fb, NULL) : NULL; fprintf(stderr, " ← %s", nm ? nm : "?"); }
         fprintf(stderr, "\n"); }
 }
 // 按帧：NXGAL_TRACE_ENC=1 时每帧出图前调；本帧渲染遍 ≥ NXGAL_TRACE_ENC_PASSES（缺省 150）就打本帧的切遍调用点排行，然后清零（进岛重帧 374 遍 / 3.35 GB 附件读写，查谁切的）
@@ -1238,8 +1240,8 @@ NXGAL_API void nxgal_gpu_hold(int on, const char *why) {
     // 进后台：设备归档立刻写盘（iOS 之后可能直接杀进程）
     gal_pso_dev_flush("进后台");
     // 闸内的提交者（出图线程可能卡在取画布上，≤1 秒）出去后，已提交的栅栏值才是全集
-    struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 3;
-    while (g_in_gate > 0) if (pthread_cond_timedwait(&g_hold_cv, &g_hold_mu, &dl)) break;
+    const uint64_t dl = mono_now_ns() + 3000000000ull;
+    while (g_in_gate > 0) if (mono_cond_wait_until(&g_hold_cv, &g_hold_mu, dl)) break;
     int left = g_in_gate; uint64_t f = g_gfence;
     pthread_mutex_unlock(&g_hold_mu);
     int ok = !g_gev || [g_gev waitUntilSignaledValue:f timeoutMS:3000];
@@ -1331,8 +1333,8 @@ static void pass_agg(uint64_t efr, uint32_t w, uint32_t h, uint32_t fmt, uint32_
                  (unsigned long long)t[b].n, t[b].ns / 1e6 / t[b].n, (double)t[b].draws / t[b].n, t[b].ld / 1048576.0 / t[b].n, t[b].st / 1048576.0 / t[b].n,
                  t[b].kind == 1 ? "渲染" : "拷贝 / 计算", t[b].w, t[b].h, t[b].fmt, (unsigned long long)t[b].ka, (unsigned long long)t[b].kb);
             if (t[b].nc1 || t[b].nc2) {
-                const char *nm[3] = {"?", "?", "?"}; Dl_info di;
-                for (int q = 0; q < 3; q++) if (t[b].why[q] && dladdr(t[b].why[q], &di) && di.dli_sname) nm[q] = di.dli_sname;
+                const char *nm[3] = {"?", "?", "?"}; Dl_info di; char fb[3][96];
+                for (int q = 0; q < 3; q++) { const char *x = t[b].why[q] && dladdr(t[b].why[q], &di) ? s2a_func_name(&di, (uintptr_t)t[b].why[q], fb[q], sizeof fb[q], NULL) : NULL; if (x) nm[q] = x; }
                 GLOG("[按遍汇总]       与上一遍附件完全相同 %llu 次、部分共用 %llu 次；上一遍收于 %s ← %s ← %s", (unsigned long long)t[b].nc1, (unsigned long long)t[b].nc2, nm[0], nm[1], nm[2]);
             }
         }
@@ -1560,12 +1562,18 @@ static void cb3_done_wait(uint64_t fence) {
 }
 static void gal_wait_acc_(uint64_t fence, uint64_t *acc);
 static void gal_wait_acc(uint64_t fence, uint64_t *acc) { gal_wait_acc_(fence, acc); if (fence && g_gal_be != GAL_BE_MTL4) cb3_done_wait(fence); }
+// 此刻 CPU 正在等的主栅栏号（没在等为 0）。单测拿它判「读线程确已堵在等 GPU」再放行，不按计时猜（12-20：t_rbsync ④ 原先 500 次 usleep(1 ms) 后放，
+//   门禁低 QoS 下每次睡眠被加定时器松弛，叠到 4–23 秒，3 秒卡死保护先触发，退 86）
+static _Atomic uint64_t g_waiting_fence;
+uint64_t gal_waiting_fence(void) { return atomic_load(&g_waiting_fence); }
 static void gal_wait_acc_(uint64_t fence, uint64_t *acc) {
     if (!fence || g_gev.signaledValue >= fence) return;
     GP_SCOPE(GP_WAIT);
     uint64_t t0 = mach_absolute_time();
+    atomic_store(&g_waiting_fence, fence);
     for (int ms = 0; ![g_gev waitUntilSignaledValue:fence timeoutMS:200]; ms += 200) {
         if (ms + 200 >= GAL_STALL_MS) { gal_gpu_stall_exit(g_gev, "栅栏", fence, g_gev.signaledValue); break; } }   // iPhone 上等到才返回
+    atomic_store(&g_waiting_fence, 0);
     { static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb); uint64_t ns = (mach_absolute_time() - t0) * tb.numer / tb.denom;
       __atomic_fetch_add(acc, ns, __ATOMIC_RELAXED); wait_site_note(ns, acc == &g_wait_ns_total); }
 }

@@ -4,12 +4,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "direct/selection.h"
 int nvn_snap_save(const char *dir);
 int nvn_snap_restore(const char *dir);
 int rp_snap_save(const char *dir) { (void)dir; return 7; }
 int rp_snap_restore(const char *dir) { (void)dir; return 7; }
 int rp_snap_grab(uint8_t **rgb, uint32_t *w, uint32_t *h, uint64_t wait_ns) { (void)wait_ns; *rgb = NULL; *w = *h = 0; return -1; }
 int nvk_session_ready(void) { return 1; }
+// T_GL=1：本局选的是 GL 直通，图形状态存不到，存 / 恢复都要拒（回 -1）
+const struct s2a_direct_selection *s2a_direct_selection_current(void) {
+    static struct s2a_direct_selection s; s.mode = 1; s.kind = getenv("T_GL") ? S2A_DIRECT_KIND_GL : 0; return &s; }
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
     int rc = !strcmp(argv[1], "save") ? nvn_snap_save("/x") : nvn_snap_restore("/x");

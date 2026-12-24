@@ -30,6 +30,8 @@ CS = re.compile(r"Directory\.(Enumerate|Get)(Files|Directories|FileSystemEntries
 
 # (文件, 范围（Python 函数名 / shell 行内特征串 / C# 方法外层：*）) → 理由
 ALLOW = {
+    ("pack/jobs/library.py", "_roots_linked_to:scandir"):
+        "误判：列的是 build/<键>/roots 下的产物根版本目录，只看每个版本顶层 romfs.std 是不是软链，不进 RomFS",
     ("pack/jobs/downstream.py", "build_android:rglob"):
         "误判：rglob 的是下游做包工具写出的安卓导入包目录 <out>/android（只为报大小），不是 RomFS；RomFS 由做包工具自己读",
     ("pack/img.py", "convert:walk"):
@@ -42,9 +44,6 @@ ALLOW = {
         "误判：$OUT/romfs 是预编工具包自带的系统数据目录（编出来刚 mv 到位），du 只为打印大小，不是游戏 RomFS",
     ("pack/stage_uilayout.sh", "$OV/romfs"):
         "误判：$OV/romfs 是界面布局覆盖包（只含改过的几个包），列出来进键，不是游戏 RomFS",
-    ("tools/clonedir.py", "mac_snapshot:walk"):
-        "误判：pack/roots.sh 给 clonedir 的 romfs 是「跳过名单」（RomFS 是共享存储软链，克隆时跳过、另建软链），不是要它遍历的目录；"
-        "这处 os.walk 是克隆完给目录补写权限，整根快照本来就要逐目录走",
     ("pack/onphone/native_extract/nxsh/NxshExtract.cs", "*"):
         "误判：LoadZdicts 列的是出包输出目录下的 zsdict/（FindZsdicts 刚从 RomFS 挑出写进去的 zstd 字典，或 NXSH_ZSDICT 指的目录），不是 RomFS；RomFS 本身经 RomfsList 读",
     ("pack/onphone/native_extract/split/ShaderSplit.cs", "*"):
@@ -59,6 +58,8 @@ ALLOW = {
         "运行期（起局）：没有预建索引时现建 RomFS 镜像，要在设备上枚举游戏目录；出包期不经这里",
     ("services/S2A.Services/Host.cs", "*"):
         "运行期（宿主服务）：设备上读游戏数据目录，不是出包步骤",
+    ("services/S2A.Services/Aoc.cs", "*"):
+        "运行期（起局）：没有 DLC 清单 aoc.tsv 的旧包才按 aoc/<序号>/ 补登记、数一次文件个数（#3390）；有清单不遍历，出包期不经这里",
     ("pack/jobs/mods.py", "_find:rglob"):
         "误判：导入 / 列出的是玩家给的 mod 压缩包或文件夹（只有 mod 自己的几个文件），不是游戏 RomFS；不进出包流程",
     ("services/S2A.Services/RomFsMods.cs", "*"):

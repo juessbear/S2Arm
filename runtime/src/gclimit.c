@@ -13,7 +13,9 @@
 //   近 4 天 1288 局 46 款直连模式托管堆峰值最大 SOH 170 / LOH 177 / POH 28 MB（异度3 带上限局 LOH 101 已贴近 128），取约 1.5–2.3 倍余量。
 //   余量 1 GB：宿主线程栈与 Metal ≤256 MB 缓冲也从低区最大一块取。外部已设任何一个 GC 上限变量就照用，不改
 #include "native.h"
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define MB (1ull << 20)
 enum { GC_LIMIT_NONE, GC_LIMIT_TOTAL, GC_LIMIT_HEAPS, GC_LIMIT_NEED };
@@ -46,6 +48,13 @@ int s2a_gc_limit_pick_pack(uint64_t now, uint64_t later) { return pick_with(now,
 static const char *const vars[] = {"DOTNET_GCHeapHardLimit", "DOTNET_GCHeapHardLimitPercent", "DOTNET_GCHeapHardLimitSOH",
                                    "DOTNET_GCHeapHardLimitLOH", "DOTNET_GCHeapHardLimitPOH"};
 static int g_own;   // 变量是本函数按低区设的（不是外部指定）：低区变了可以重选（s2a_gc_limit_reapply）
+static char g_own_val[5][24];   // 本函数设完那一刻五个变量的值（空 = 没设）：之后要认「还是自己设的」须 g_own 且值原样未变
+static void own_note(void) { for (unsigned i = 0; i < 5; i++) { const char *v = getenv(vars[i]); snprintf(g_own_val[i], sizeof g_own_val[i], "%s", v ? v : ""); } }
+static int own_still(void) {
+    if (!g_own) return 0;
+    for (unsigned i = 0; i < 5; i++) { const char *v = getenv(vars[i]); if (strcmp(v ? v : "", g_own_val[i])) return 0; }
+    return 1;
+}
 // 按档位设变量并打日志：tag 区分游戏局 / 出包，host_reserve 只改「放得下」那句话的门槛与日志里的门槛数（档位本身同 pick_with）
 static void apply_tier(int tier, uint64_t total, uint64_t largest, const char *tag, uint64_t host_reserve, int pack) {
     switch (tier) {
@@ -79,6 +88,10 @@ static void apply_tier(int tier, uint64_t total, uint64_t largest, const char *t
     }
 }
 void s2a_gc_limit_apply(void) {
+    // 本模块先前设的（g_own）不算外部指定，按此刻低区重选（12-17 D-7XX8）：变量只在某份运行时初始化时读一次，调到这里的总是「接下来要起一份运行时」。
+    //   手机出包：开局按护栏放掉后选了按需档（要连续 870 MB），出包库那份运行时先从护栏占着时只剩 1065 MB 的那块里保留走 870 MB，
+    //   宿主那份起时把自己先前设的那组当「外部指定」照用，剩下那块放不下 → .NET 运行时初始化失败、信号 6，连起 7 次同样
+    if (own_still()) { for (unsigned i = 0; i < sizeof vars / sizeof *vars; i++) unsetenv(vars[i]); g_own = 0; LOG("GC 上限：先前是本进程按低区选的档，按此刻低区重选"); }
     for (unsigned i = 0; i < sizeof vars / sizeof *vars; i++)
         if (getenv(vars[i])) { g_own = 0; LOG("GC 上限：外部指定（%s=%s），照用", vars[i], getenv(vars[i])); return; }
     uint64_t total = 0, largest = 0; s2a_low_holes(&total, &largest); uint64_t now = largest; s2a_low_holes_unguarded(&largest);   // largest：护栏放掉后（日志按它说）
@@ -86,6 +99,7 @@ void s2a_gc_limit_apply(void) {
     if (largest > now) LOG("GC 上限：快照落点护栏此刻占着低区，最大一块只有 %llu MB（开局保留按它放）；护栏起宿主前放掉，下面按放掉后的 %llu MB 选档",
                            (unsigned long long)(now / MB), (unsigned long long)(largest / MB));
     apply_tier(pick_with(now, largest, k_host_big), total, largest, "GC 上限：", k_host_big, 0);
+    own_note();
 }
 // 出包（12-08）：出包库那份 .NET 运行时单独选档。出包时没有游戏在跑，5 GB 宿主余量不适用，按 1 GB 余量（k_spare）选；
 //   同一套档位，不新增档。要点：① 同进程两份运行时（引擎宿主、出包库）读同一组变量，所以只在这份运行时初始化前后临时改，改完还原；
@@ -94,13 +108,17 @@ void s2a_gc_limit_apply(void) {
 static int g_pack_done;
 // 出包库运行时初始化（12-09）：另带 DOTNET_GCConserveMemory=5（大对象堆碎片超过约 5% 时 2 代 GC 顺手压缩它；大对象堆默认不压缩）。
 //   Mac 判官一款大型 3D 游戏：直连库翻译段每键 MB 级大数组进大对象堆，段末大对象堆 499 MB 里碎片 480；带上后段末 56 MB、碎片 29。
-//   外部已设就照用；初始化后还原（同进程游戏局那份运行时不受影响）
+//   12-16 再带 DOTNET_GCgen0size=4000000（0 代预算 64 MB，数值十六进制）：工作站 GC 在分堆上限下 0 代预算只有 10 MB（GC 配置行 GCGen0MaxBudget=10485760），
+//   直连库翻译每键分配 3–8 MB，几乎每键一次 0 代回收、连带大量 1 代。Mac 同款 GC 配置跑一款游戏 19612 键翻译段：0/1/2 代 10745/3784/921 → 2527/1721/997 次、
+//   暂停 37.1 → 14.1 秒、段墙钟 161 → 140 秒；0 代 64 MB 在三档 SOH 上限（384 / 1024 / 1536 MB）里都放得下。
+//   两个都是外部已设就照用；初始化后还原（同进程游戏局那份运行时不受影响）
 static void pack_init(void (*nx_init)(void)) {
     if (!nx_init) { LOG("【红】出包 GC 上限：没有出包库的初始化入口，运行时将按这组变量起"); return; }
-    const char *cv = getenv("DOTNET_GCConserveMemory"); char *old = cv ? strdup(cv) : NULL;
-    if (!old) setenv("DOTNET_GCConserveMemory", "5", 1);
+    static const char *const nv[2][2] = {{"DOTNET_GCConserveMemory", "5"}, {"DOTNET_GCgen0size", "4000000"}};
+    int mine[2];
+    for (int i = 0; i < 2; i++) { mine[i] = getenv(nv[i][0]) == NULL; if (mine[i]) setenv(nv[i][0], nv[i][1], 1); }
     nx_init();
-    if (old) free(old); else unsetenv("DOTNET_GCConserveMemory");
+    for (int i = 0; i < 2; i++) if (mine[i]) unsetenv(nv[i][0]);
 }
 void s2a_gc_limit_for_pack(void (*nx_init)(void)) {
     if (g_pack_done) { LOG("出包 GC 上限：出包库运行时已初始化，沿用（不再重选）"); return; }

@@ -301,6 +301,7 @@
 文件	compat/tree/src/Ryujinx.Graphics.Shader/OutputTopology.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/ResourceReservationCounts.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/Ryujinx.Graphics.Shader.csproj
+文件	compat/tree/src/Ryujinx.Graphics.Shader/S2APoolReadMark.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/S2AStorageOobRecord.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/SamplerType.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/SetBindingPair.cs
@@ -337,6 +338,7 @@
 文件	compat/tree/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgram.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgramContext.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/StructuredIr/StructuredProgramInfo.cs
+文件	compat/tree/src/Ryujinx.Graphics.Shader/StructuredIr/SwitchFormation.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/StructuredIr/TailChainFlattening.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/StructuredIr/TextureDefinition.cs
 文件	compat/tree/src/Ryujinx.Graphics.Shader/SupportBuffer.cs
@@ -575,6 +577,7 @@
 文件	graphics/tools/direct/dsh/batch/MetalBackend.cs
 文件	graphics/tools/direct/dsh/batch/PkgRead.cs
 文件	graphics/tools/direct/dsh/batch/Program.cs
+文件	graphics/tools/direct/dsh/batch/ProgressAppend.cs
 文件	graphics/tools/direct/dsh/batch/Stall.cs
 文件	graphics/tools/direct/dsh/batch/Store.cs
 文件	graphics/tools/direct/dsh/batch/Unity.cs
@@ -582,6 +585,7 @@
 目录	graphics/tools/direct/dsh/pull
 文件	graphics/tools/direct/dsh/pull/Pull.cs
 文件	graphics/tools/direct/dsh/pull/S2A.Dsh.Pull.csproj
+文件	graphics/tools/direct/dsh/pull/WideLine.cs
 文件	graphics/tools/direct/fout_want.py
 文件	graphics/tools/direct/merge_extract.py
 文件	graphics/tools/direct/pso_layout.json
@@ -597,6 +601,7 @@
 目录	graphics/tools/shbake
 文件	graphics/tools/shbake/casc_flat.py
 文件	graphics/tools/shbake/cri_cpk.py
+文件	graphics/tools/shbake/frostbite_cas.py
 文件	graphics/tools/shbake/hgpak.py
 文件	graphics/tools/shbake/idtech_idcl.py
 文件	graphics/tools/shbake/kitpak.py
@@ -609,6 +614,7 @@
 文件	graphics/tools/shbake/srcpack.py
 文件	graphics/tools/shbake/telltale.py
 文件	graphics/tools/shbake/trpfs.py
+文件	graphics/tools/shbake/ue3pkg.py
 文件	graphics/tools/shbake/unity_res.py
 文件	graphics/tools/shbake/unreal_pak.py
 文件	graphics/tools/shbake/volition_vpp.py
@@ -673,6 +679,7 @@
 目录	pack
 文件	pack/app_bundle.py
 文件	pack/astc_pack.py
+文件	pack/banner_fetch.py
 文件	pack/container_custom.py
 目录	pack/contracts
 文件	pack/contracts/artifact.v2.schema.json
@@ -798,6 +805,7 @@
 文件	pack/romfs_image.py
 文件	pack/romfs_img.py
 文件	pack/save_identity.py
+文件	pack/share_std.py
 目录	pack/shell
 文件	pack/shell/manifest.py
 文件	pack/ship_ext.py
@@ -819,6 +827,7 @@
 文件	runtime/fix/match/01001B300B9BE000.tsv
 文件	runtime/fix/match/01001F5010DFA000.tsv
 文件	runtime/fix/match/01008DD013200000.tsv
+文件	runtime/fix/match/0100A8E016236000.tsv
 文件	runtime/fix/match/0100FE701475A000.tsv
 文件	runtime/fps/0d9649011312f62e.tsv
 文件	runtime/fps/1fee6f3f1d2a6a91.tsv
@@ -833,6 +842,7 @@
 文件	runtime/rewriter/main.c
 文件	runtime/rewriter/nro_to_nso.py
 文件	runtime/rewriter/prepare_deps.py
+文件	runtime/rewriter/rewrite_gen.h
 文件	runtime/rewriter/rewriter.c
 文件	runtime/rewriter/rewriter.h
 目录	tools
@@ -849,20 +859,26 @@
 文件	tools/fps_truth.py
 文件	tools/fps_warehouse.py
 文件	tools/frame_gate.py
+文件	tools/fullnote.py
 文件	tools/game_defaults.py
 文件	tools/game_fps.py
 文件	tools/module_order.py
 文件	tools/nostall.py
 文件	tools/nro_exports.py
 文件	tools/nso_plain.py
+文件	tools/onepass.py
+文件	tools/patch_index.py
 文件	tools/pool_workers.py
 文件	tools/progress.py
 文件	tools/push_pack.py
 文件	tools/quality_check.py
 文件	tools/redact.py
 文件	tools/redline.py
+文件	tools/refs_clone.py
 文件	tools/reglist.py
+文件	tools/rust_pin.py
 文件	tools/score_cells.py
+文件	tools/sha256_fast.py
 文件	tools/stage_deps.py
 文件	tools/stage_deps_hook/sitecustomize.py
 文件	tools/ue_cvar_loc.py
@@ -879,6 +895,7 @@
 文件	translator/dmsh_xlate_bin/dmsh_xlate.dll
 文件	translator/dsh_batch.py
 文件	translator/glslc_offline.py
+文件	translator/mdb1.py
 文件	translator/ns2_shaders.py
 文件	translator/nvn_key.py
 目录	translator/spvc_cli

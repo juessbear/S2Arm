@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import shutil
+import re
 import subprocess
 import tempfile
 import unittest
@@ -120,12 +121,52 @@ s2a_gate_note "🔴 门禁找不到 JDK 17 的 javac"; exit 1'''
             self.assertNotIn('unreg_ran', r.stdout)
             self.assertIn('安卓单测汇总：跑了 2 步，红 1 步（退出码 3）', r.stdout)
 
+    def test_long_timing_list_does_not_kill_the_summary(self):
+        # 用时表远大于管道缓冲：取前 10 行不能让 sort 吃 SIGPIPE、整套以 141 退出丢掉汇总行（12-16）
+        script = ('set -euo pipefail; source "$1"; s2a_gate_init; trap \'s2a_gate_finish $?\' EXIT; s2a_gate_step bash -c "echo ok"; '
+                  'awk \'BEGIN { for (i = 0; i < 200000; i++) printf "%d\\tstep_%d\\n", i, i }\' >> "$S2A_GATE_SUMMARY_DIR/timings"')
+        result = subprocess.run(['bash', '-c', script, 'fixture', str(HELPER)], text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        top = lines[lines.index('子项用时前 10（秒）：') + 1:]
+        self.assertEqual(top[:10], ['  %d\tstep_%d' % (i, i) for i in range(199999, 199989, -1)])
+        self.assertEqual(top[10], '安卓单测汇总：跑了 1 步，红 0 步（退出码 0）')
+
     def test_success_has_no_failure_summary(self):
         script = 'set -euo pipefail; source "$1"; s2a_gate_init; trap \'s2a_gate_finish $?\' EXIT; s2a_gate_step bash -c "echo ok"'
         result = subprocess.run(['bash', '-c', script, 'fixture', str(HELPER)], text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         # 成功也打一行射程（跑了几步、红几步），在标准输出；标准错误保持为空
-        self.assertEqual(result.stdout.strip().splitlines(), ['ok', '安卓单测汇总：跑了 1 步，红 0 步（退出码 0）'])
+        #   秒数是墙钟（$SECONDS 整秒差），门禁机负载下没有上沿可言：只断言格式、非负、用时表与子项行一致，不给上沿
+        lines = result.stdout.strip().splitlines()
+        self.assertEqual(len(lines), 5, lines)
+        self.assertEqual(lines[0], 'ok')
+        step = re.fullmatch(r'子项 bash -c echo ok (\d+) 秒', lines[1])
+        self.assertTrue(step, lines)
+        self.assertEqual(lines[2], '子项用时前 10（秒）：')
+        self.assertEqual(lines[3], '  %s\tbash -c echo ok' % step.group(1), '用时表与子项行记的秒数要一致')
+        self.assertEqual(lines[4], '安卓单测汇总：跑了 1 步，红 0 步（退出码 0）')
+        self.assertEqual(result.stderr, '')
+
+    def test_each_child_is_timed_and_slowest_listed_first(self):
+        # 子项计时（12-15）：期望手写——睡 2 秒的子项记 2 秒、立刻返回的记 0 秒；结尾用时前 10 按秒数从大到小，慢的在前；标准错误仍为空
+        #   秒数是墙钟（$SECONDS 整秒差），门禁机负载下会多记（12-16 记成 3 秒、12-18 记成 4 秒）：只断言下沿（睡 2 秒的不少于 2 秒）、
+        #   表与子项行一致、按秒数从大到小——不给上沿，上沿多少都会在更重的负载下红
+        script = ('set -euo pipefail; source "$1"; s2a_gate_init; trap \'s2a_gate_finish $?\' EXIT; '
+                  's2a_gate_step bash -c "true"; s2a_gate_step bash -c "sleep 2"')
+        result = subprocess.run(['bash', '-c', script, 'fixture', str(HELPER)], text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        took = {m.group(1): int(m.group(2)) for m in map(re.compile(r'子项 (bash -c .+) (\d+) 秒$').match, lines) if m}
+        self.assertEqual(set(took), {'bash -c true', 'bash -c sleep 2'}, lines)
+        self.assertGreaterEqual(took['bash -c sleep 2'], 2, lines)
+        top = lines[lines.index('子项用时前 10（秒）：') + 1:][:2]
+        rows = [re.fullmatch(r'  (\d+)\t(bash -c .+)', row) for row in top]
+        self.assertTrue(all(rows), top)
+        self.assertEqual({r.group(2): int(r.group(1)) for r in rows}, took, '用时表与子项行记的秒数要一致')
+        self.assertGreaterEqual(int(rows[0].group(1)), int(rows[1].group(1)), '慢的在前')
+        if took['bash -c sleep 2'] > took['bash -c true']:
+            self.assertEqual(rows[0].group(2), 'bash -c sleep 2', top)
         self.assertEqual(result.stderr, '')
 
 

@@ -48,24 +48,24 @@ namespace S2A.Services
         internal static Func<int> RestartHook;
 
         // 发起进程内重启（runtime/src/session.c s2a_host_restart → host_main.c s2a_host_rebuild，同设置页「立刻重启」）：只受理、异步执行，
-        //   旧客体 / 服务 / 图形由退休线程收，不在调用线程等。返回 0 = 已受理；-1 没有运行中的会话；-2 缺生命周期支持（安卓没有这个导出）；-3 另一次重启 / 前后台切换在进行
+        //   旧客体 / 服务 / 图形由退休线程收，不在调用线程等。返回 0 = 已受理；-1 没有运行中的会话；-2 缺生命周期支持（宿主没有这个导出）；-3 另一次重启 / 前后台切换在进行
         internal static unsafe int RequestRestart()
         {
             if (RestartHook != null) return RestartHook();
-            if (!System.Runtime.InteropServices.NativeLibrary.TryGetExport(System.Runtime.InteropServices.NativeLibrary.GetMainProgramHandle(), "s2a_host_restart", out nint restart)) return -2;   // 平台例外：进程内重启只在苹果宿主提供（安卓桩没有 s2a_host_restart，进不了 Native.Imports 的 DllImport）
-            return ((delegate* unmanaged<delegate* unmanaged<int, byte*, nint, void>, nint, int>)restart)(&RestartFinished, 0);
+            try { return Native.Imports.s2a_host_restart(&RestartFinished, 0); }   // 苹果：进程内重建；安卓：停局后按序号换进程重新拉起（host_android.c）
+            catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException) { return -2; }
         }
 
         // 单测替身：设了就代替原生 s2a_host_select_program（返回值同其约定）
         internal static Func<int, int> SelectProgramHook;
 
         // 多程序合集：登记下一局装哪一支程序的模块（runtime/src/programs.c s2a_host_select_program，只登记、不重启）。
-        //   0 = 已登记；-1 = 原生模块目录里没有这个序号；-2 = 宿主没登记根目录；-4 = 没有这个导出（安卓不提供进程内重建）
+        //   0 = 已登记；-1 = 原生模块目录里没有这个序号；-2 = 宿主没登记根目录；-4 = 宿主没有这个导出
         internal static unsafe int SelectProgram(int index)
         {
             if (SelectProgramHook != null) return SelectProgramHook(index);
-            if (!System.Runtime.InteropServices.NativeLibrary.TryGetExport(System.Runtime.InteropServices.NativeLibrary.GetMainProgramHandle(), "s2a_host_select_program", out nint select)) return -4;   // 平台例外：同 s2a_host_restart，只在苹果宿主提供
-            return ((delegate* unmanaged<int, int>)select)(index);
+            try { return Native.Imports.s2a_host_select_program(index); }   // 苹果 runtime/src/programs.c；安卓 host_android.c
+            catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException) { return -4; }
         }
 
         [System.Runtime.InteropServices.UnmanagedCallersOnly]
@@ -666,8 +666,16 @@ namespace S2A.Services
             Ryujinx.HLE.S2AHooks.NroKeep = &Native.NroKeep;
         }
 
-        private static unsafe System.Memory<byte>? GuestViewOf(ulong va, int size) =>
-            GuestMemory.Det ? null : new Ryujinx.Memory.NativeMemoryManager<byte>((byte*)va, size).Memory;
+        internal static unsafe System.Memory<byte>? GuestViewOf(ulong va, int size)
+        {
+            if (GuestMemory.Det)
+            {
+                return null;
+            }
+
+            GuestMemory.ReadPrep(va, (ulong)size);
+            return new Ryujinx.Memory.NativeMemoryManager<byte>((byte*)va, size).Memory;
+        }
 
         public static Dispatcher Boot(IRenderer renderer, IHardwareDeviceDriver audio, string baseDir, HostConfiguration configuration = null,
             Action<Exception> serviceFailure = null)
@@ -818,6 +826,9 @@ namespace S2A.Services
             content.LoadEntries(); // Ryujinx 界面启动时做的一步；不做则 Horizon 服务（ngc 等）挂载系统数据时查不到存储位置而崩
             AccountManager account = new(libHac.RyujinxClient, null);
             UserChannelPersistence channel = Channel;   // 进程级，跨重启存活（见 Channel）
+            // 换进程重新起局的壳（安卓）：上一个进程换程序 / 同程序重启前写下的通道在这里读回（ChannelHandoff.cs）
+            if (ChannelHandoff.Load(ChannelHandoff.PathFromEnvironment(), channel))
+                Console.Error.WriteLine($"S2A 用户通道交接：本局程序序号 {channel.Index}（上一序号 {channel.PreviousIndex}，方式 {channel.Kind}）");
 
             if (!LdnMitmRequested && LdnServer == "lan") StartLanDiscovery();
             // 游戏不支持系统语言时的退路：只从宿主主语言出发（Host.Language：显式指定 → 平台标签 → 宿主首选第一项），见 SystemLocale.TitleFallback
@@ -928,6 +939,18 @@ namespace S2A.Services
             return false;
         }
 
+        // 实体手柄少于 need 时在本线程上等（PadWait）：接回到够数回 true，玩家取消 / 收局回 false；不需要等直接回 true
+        internal static bool WaitForPads(int need)
+        {
+            int live = InputPump.LivePhysical;
+            if (live < 0 || live >= need || !InputPump.HadSecondPhysical) return true;
+            Console.Error.WriteLine($"S2A 手柄设置小程序：游戏要 {need} 人，实体手柄只连着 {live} 只（多人局里断开了一只），等玩家接回或点取消");
+            bool back = PadWait.Wait(need, () => InputPump.LivePhysical, () => InputPump.Stopping);
+            Console.Error.WriteLine(back ? $"S2A 手柄设置小程序：手柄接回，连着 {InputPump.LivePhysical} 只，照常应答"
+                                         : InputPump.Stopping ? "S2A 手柄设置小程序：收局，不再等手柄" : $"S2A 手柄设置小程序：玩家点取消（连着 {InputPump.LivePhysical} 只，不够游戏下限），小程序以取消结束、游戏退回上一步");
+            return back;
+        }
+
         private int _controllerStuck;
         private (PlayerIndex Player, ControllerType Type, int Pads)? _controllerConfiguration;
 
@@ -939,6 +962,9 @@ namespace S2A.Services
             // 游戏声明至少 2 人（强制本地合作）：真机上要再连一个手柄，这里开出第二个虚拟手柄（InputPump.SetPads，镜像第一个的输入）
             // 先按上限收回多的（#809：要 1 人、连着两个时原先照配两格，重验不过反复重开），再按下限补开
             InputPump.CapPads(Host.Device, args.PlayerCountMax);
+            // #3180：本局连过第二只实体手柄、现在实体手柄不够游戏要的人数（多人局里断开了一只）——照真机停在「连接手柄」等接回，
+            //   不再立即答「已配好」让游戏每 0.1 秒重开一次。等的时候前端出提示；玩家点「取消」回 false，人数不够游戏下限，小程序以取消结束（ControllerApplet 回 Cancel），游戏退回上一步
+            if (!WaitForPads(args.PlayerCountMin)) return false;
             // 先交给 S2Arm 面板的「分配玩家」（#520 E：面板与游戏同步）：玩家在面板上按键登记，登记了几位就开几格（不超过游戏的上限）；
             //   启动器没开 / 没人接 / 取消回 0，照下面原来的自动应答
             int assigned = InputPump.AssignViaLauncher(args.PlayerCountMin, args.PlayerCountMax, args.SupportedStyles);
@@ -1042,8 +1068,11 @@ namespace S2A.Services
                 SwitchProgram(channel, kind, value);
                 return;
             }
+            string handoff = ChannelHandoff.PathFromEnvironment();   // 换进程重新起局的壳：先写好下一局的通道（同程序：序号不变）
+            if (handoff != null) ChannelHandoff.Save(handoff, channel, kind, kind == ProgramSpecifyKind.RestartProgram ? channel.Index : (int)value);
             channel.ExecuteProgram(kind, value);
             int rc = Host.RequestRestart();
+            if (rc != 0) ChannelHandoff.Discard(handoff);
             if (rc != 0) Red.Report("ExecuteProgram：同程序重启发起失败", $"{kind} 序号 {value}，s2a_host_restart = {rc}");
             else Console.Error.WriteLine($"S2A 同程序重启：游戏请求 {kind} 序号 {value}，已发起进程内重启（上一序号 {channel.PreviousIndex}）");
         }
@@ -1072,9 +1101,12 @@ namespace S2A.Services
                 Red.Report("ExecuteProgram：多程序合集切程序未受理（原生）", $"{why}，s2a_host_select_program = {rc}");
                 return;
             }
+            string handoff = ChannelHandoff.PathFromEnvironment();   // 换进程重新起局的壳：重启前写好下一局的通道，没受理就删
+            if (handoff != null) ChannelHandoff.Save(handoff, channel, kind, index);
             rc = Host.RequestRestart();
             if (rc != 0)
             {
+                ChannelHandoff.Discard(handoff);
                 int back = Host.SelectProgram(channel.Index);
                 Red.Report("ExecuteProgram：多程序合集切程序重启发起失败", $"{why}，s2a_host_restart = {rc}，原生登记改回当前序号 = {back}");
                 return;
@@ -1091,9 +1123,12 @@ namespace S2A.Services
             return false;
         }
 
+        // 不可达：软键盘小程序只在宿主给了界面主题（HostUITheme 非 null，上游 Ryujinx 自画键盘、收实体键）时才调这里；本宿主主题恒为 null（本类 HostUITheme），
+        //   内嵌键盘（游戏自画）走无界面分支：IAsyncTextInput → TextInput.Begin → 平台输入框（s2a_text_input_provide），前台键盘同。
+        //   读到这条别当「内嵌键盘没接」（12-19 #3323 误判过一次）；真打出来说明有人给了主题，按契约回 null
         public IDynamicTextInputHandler CreateDynamicTextInputHandler()
         {
-            Red.Report("宿主界面未接：内嵌软键盘");
+            Red.Report("软键盘：宿主主题恒为 null 时不该走到实体键文字处理器（CreateDynamicTextInputHandler）");
             return null;
         }
 

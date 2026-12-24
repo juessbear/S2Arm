@@ -32,6 +32,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             Add(Instruction.Absolute,                 GenerateAbsolute);
             Add(Instruction.Add,                      GenerateAdd);
             Add(Instruction.AtomicAdd,                GenerateAtomicAdd);
+            Add(Instruction.AtomicAddF32,             GenerateAtomicAddF32);
             Add(Instruction.AtomicAnd,                GenerateAtomicAnd);
             Add(Instruction.AtomicCompareAndSwap,     GenerateAtomicCompareAndSwap);
             Add(Instruction.AtomicMinS32,             GenerateAtomicMinS32);
@@ -180,6 +181,24 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         private static OperationResult GenerateAtomicAdd(CodeGenContext context, AstOperation operation)
         {
             return GenerateAtomicMemoryBinary(context, operation, context.Delegates.AtomicIAdd);
+        }
+
+        // S2Arm: OpAtomicFAddEXT on the uint element pointer (storage buffers and shared memory stay arrays of uint). Only SPIRV-Cross's MSL backend in
+        //   this tree takes it (spirv_msl.cpp spvS2AFAddBits); the translator emits it only when the accessor says so (QueryHostSupportsFloatAtomicAdd),
+        //   never for a Vulkan consumer, for which a float add through an integer pointer is not valid SPIR-V
+        private static OperationResult GenerateAtomicAddF32(CodeGenContext context, AstOperation operation)
+        {
+            SpvInstruction elemPointer = GetStoragePointer(context, operation, out _);
+            SpvInstruction value = context.Get(AggregateType.FP32, operation.GetSource(operation.SourcesCount - 1));
+            SpvInstruction one = context.Constant(context.TypeU32(), 1);
+            SpvInstruction zero = context.Constant(context.TypeU32(), 0);
+            if (!context.FloatAtomicAddDeclared)
+            {
+                context.FloatAtomicAddDeclared = true;
+                context.AddCapability(Capability.AtomicFloat32AddEXT);
+                context.AddExtension("SPV_EXT_shader_atomic_float_add");
+            }
+            return new OperationResult(AggregateType.FP32, context.AtomicFAddEXT(context.TypeFP32(), elemPointer, one, zero, value));
         }
 
         private static OperationResult GenerateAtomicAnd(CodeGenContext context, AstOperation operation)
@@ -628,6 +647,19 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             }
         }
 
+        // S2A：采样的是纹素缓冲数组（Dim=Buffer）时，SPIR-V 要的是 UniformTexelBufferArrayNonUniformIndexing，
+        //   不是 SampledImageArrayNonUniformIndexing；只声明后者时设备没开对应特性、校验层也查不出来
+        private static void MarkNonUniform(CodeGenContext context, SpvInstruction inst, bool texelBuffer)
+        {
+            MarkNonUniform(context, inst);
+
+            if (texelBuffer && context.HostCapabilities.SupportsShaderNonUniformIndexing && !context.WasTexelBufferNonUniformDeclared)
+            {
+                context.AddCapability(Capability.UniformTexelBufferArrayNonUniformIndexing);
+                context.WasTexelBufferNonUniformDeclared = true;
+            }
+        }
+
         private static OperationResult GenerateImageAtomic(CodeGenContext context, AstOperation operation)
         {
             AstTextureOperation texOp = (AstTextureOperation)operation;
@@ -768,6 +800,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             AggregateType swizzledResultType = texOp.GetVectorType(componentType);
 
             SpvInstruction texel = context.ImageRead(context.TypeVector(imageComponentType, 4), image, pCoords, ImageOperandsMask.MaskNone);
+            if (texOp.Format == TextureFormat.Bgra8Unorm)
+            {
+                texel = SwapRedBlue(context, texel, componentType);
+            }
             SpvInstruction result = GetSwizzledResult(context, texel, swizzledResultType, texOp.Index);
 
             return new OperationResult(componentType, result);
@@ -851,6 +887,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             }
 
             SpvInstruction texel = context.CompositeConstruct(context.TypeVector(context.GetType(componentType), ComponentsCount), cElems);
+            if (texOp.Format == TextureFormat.Bgra8Unorm)
+            {
+                texel = SwapRedBlue(context, texel, componentType);
+            }
 
             context.ImageWrite(image, pCoords, texel, ImageOperandsMask.MaskNone);
 
@@ -2097,6 +2137,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             return context.Load(context.GetType(varType), context.Inputs[ioDefinition]);
         }
 
+        // S2A：BGRA8 家族存储图像按 RGBA8 视图访问时通道顺序互换（读回后 / 写入前各一次 R/B）。
+        private static SpvInstruction SwapRedBlue(CodeGenContext context, SpvInstruction vector, AggregateType componentType)
+        {
+            SpvLiteralInteger[] components = [2, 1, 0, 3];
+            return context.VectorShuffle(context.TypeVector(context.GetType(componentType), 4), vector, vector, components);
+        }
+
         private static SpvInstruction GetSwizzledResult(CodeGenContext context, SpvInstruction vector, AggregateType swizzledResultType, int mask)
         {
             if ((swizzledResultType & AggregateType.ElementCountMask) != 0)
@@ -2127,13 +2174,14 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         {
             SpvInstruction image = declaration.Image;
             bool imageIndexed = declaration.IsIndexed;
+            bool texelBuffer = (texOp.Type & SamplerType.Mask) == SamplerType.TextureBuffer;
 
             if (imageIndexed)
             {
                 SpvInstruction textureIndex = context.Get(AggregateType.S32, texOp.GetSource(srcIndex++));
 
                 image = context.AccessChain(declaration.SampledImagePointerType, image, textureIndex);
-                MarkNonUniform(context, image);
+                MarkNonUniform(context, image, texelBuffer);
             }
 
             if (texOp.IsSeparate)
@@ -2141,7 +2189,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 image = context.Load(declaration.ImageType, image);
                 if (imageIndexed)
                 {
-                    MarkNonUniform(context, image);
+                    MarkNonUniform(context, image, texelBuffer);
                 }
 
                 SamplerDeclaration samplerDeclaration = context.Samplers[texOp.GetSamplerSetAndBinding()];

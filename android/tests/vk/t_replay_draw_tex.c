@@ -51,6 +51,7 @@ int rp_pass_begin(nvn_gpu_cmd c) {   // 替身：颜色 0 = 目标，按 LOAD �
 int rp_pass_slot_attached(int i) { return i == 0 && g_open; }
 void rp_pass_slot_size(int i, uint32_t *w, uint32_t *h) { (void)i; *w = TW; *h = TH; }
 void rp_occl_draw(nvn_gpu_cmd c) { (void)c; }
+int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）
 void rp_pass_note_draw(int uses_ds) { (void)uses_ds; }
 int rp_pass_sb_hit(uint64_t lo, uint64_t hi) { (void)lo; (void)hi; return 0; } void rp_pass_sb_note(uint64_t lo, uint64_t hi) { (void)lo; (void)hi; } int rp_pass_has_draws(void) { return 0; } void rp_pass_order_split(nvn_gpu_cmd c) { (void)c; }   // 前光栅写同址的通道账：本用例不测，不相交、不拆
 void rp_dirty_all(void) {}
@@ -159,7 +160,7 @@ int main(int argc, char **argv) {
     else CHECK(total == 0 && g_unimpl_op == 0 && g_unimpl_other == 0, "正例：逐像素比对与记账");
     nvn_gpu_view_release(g_src_view); nvn_gpu_view_release(g_rt_view); nvn_gpu_samp_release(g_samp);
     nvn_gpu_tex_release(src); nvn_gpu_tex_release(rt_tex); nvn_gpu_buf_release(up, NULL, NULL);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close：%d %s", e.rc.code, e.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "close：%d %s", e.rc.code, e.why);
     s2a_vk_device_destroy(&g_dev, 1);
     printf("%s replay DRAW_TEX %s: failures=%d\n", g_fail ? "FAIL" : "PASS", g_neg ? "negative-control" : "readback", g_fail);
     return g_fail ? 1 : 0;

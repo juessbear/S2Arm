@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 S2Arm contributors
 # 门禁：模拟机型档的分片（.github/workflows/android-vk.yml 的 matrix.shard × sim_tiers.sh --list）。不要 Vulkan，任何系统都能跑。期望手写：
-# ① 各片合起来 =（基线 + profiles 里定义的每一档）×（主套件 + standalone/ 下每个独立夹具），一格不少、一格不重；
-#    例外：no_depth_clamp 是「建不了设备」的负对照，只归主套件
+# ① 各片合起来 =（基线 + profiles 里定义的每一档）×（主套件 + standalone/ 下每个独立夹具），一格不少、一格不重
 # ② 负对照：名单里去掉一片、重复一片，① 的比对都要红
 # ③ 写错的片名（旧写法 7/8、k 不小于 n）退 64，不当成「全跑」或「不跑」
 # ④ 独立夹具凡自己设了校验层的，最后一次设完之后都引了 profile_env.sh，否则模拟层被盖掉、15 档等于把基线重跑 15 遍（12-13：79 个全漏）；负对照：删掉引用、引在前面都要点名
@@ -14,7 +13,7 @@ ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 shards=$(sed -n 's/^ *shard: \[\(.*\)\]$/\1/p' "$repo/.github/workflows/android-vk.yml" | tr -d ' ' | tr ',' ' ')
 # 期望表不经 sim_tiers / run.sh：档名从 profiles 的 json 取，夹具从目录取
 tiers="基线 $(grep -o '"VP_S2A_SIM_[a-z0-9_]*"' "$here/profiles/s2a_sim_tiers.json" | tr -d '"' | sed 's/^VP_S2A_SIM_//' | sort -u | tr '\n' ' ')"
-for t in $tiers; do echo "$t main"; [ "$t" != no_depth_clamp ] || continue; for f in "$here"/standalone/*.sh; do f=${f##*/}; echo "$t ${f%.sh}"; done; done | sort > "$T/want"
+for t in $tiers; do echo "$t main"; for f in "$here"/standalone/*.sh; do f=${f##*/}; echo "$t ${f%.sh}"; done; done | sort > "$T/want"
 cover() { local s; for s in "$@"; do S2A_SIM_SHARD=$s bash "$here/sim_tiers.sh" --list || echo "坏片 $s"; done | sort; }
 cover $shards > "$T/got"
 n=$(wc -l < "$T/want" | tr -d ' ')
@@ -50,4 +49,20 @@ only() { grep -m1 '^# 门禁只看：' "$1"; }
 for k in 0 1 2 3 4 5 6 7; do
     ck "⑥ 夹具第 ${k} 份与主套件的「门禁只看」相同" '[ -n "$(only "$repo/tests/android_vk_test.sh")" ] && [ "$(only "$repo/tests/android_vk_test.sh")" = "$(only "$repo/tests/android_vk_fixtures'"${k}"'_test.sh")" ]'
 done
+# ⑦ fixtures 各份按用时表算的负载：最重一份 ≤ 平均 × 1.25（12-17 按序号分时一份占全部一半、撞 40 分钟）。
+#    期望只由用时表与份数定：负载 = 该份夹具在 fixture_times.tsv 里该列秒数之和（表里没有的按 0 计，只会让偏差显小）。
+#    两种条件各核一遍（12-22）：模拟档（设 S2A_SIM_TIER，第 2 列，≤ 125%）与门禁 / 基线（不设，第 3 列）；门禁按单步上限掐，
+#    门禁列要 ≤ 110%：一百多个夹具按最长先放装箱应近 100%，门禁误用模拟档列装箱时按基线算 123%（撤改负控：run.sh col 恒为 2 → 红）
+nfx=$(sed -n 's/^ *shard: \[\(.*\)\]$/\1/p' "$repo/.github/workflows/android-vk.yml" | tr ',' '\n' | grep -c 'fixtures-')
+load() { awk -F '\t' -v c="$1" 'NR==FNR { if ($0 !~ /^#/) t[$1] = $c; next } { s += t[$1] } END { print s + 0 }' "$here/fixture_times.tsv" -; }
+skew() { awk '{ m = 0; s = 0; for (i = 1; i <= NF; i++) { s += $i; if ($i > m) m = $i } printf "%d", (s ? m * 100 * NF / s : 0) }' <<< "$1"; }   # 最重一份 / 平均 × 100
+loads=$(for k in $(seq 0 $((nfx - 1))); do S2A_SIM_TIER=no_bc S2A_VK_PART=fixtures:$k/$nfx bash "$here/run.sh" --list | load 2; done | tr '\n' ' ')
+ck "⑦ 模拟档 fixtures ${nfx} 份负载（秒/档，第 2 列）${loads}：最重 / 平均 = $(skew "$loads")% ≤ 125%" '[ "$(skew "$loads")" -le 125 ]'
+gloads=$(for k in $(seq 0 $((nfx - 1))); do env -u S2A_SIM_TIER S2A_VK_PART=fixtures:$k/$nfx bash "$here/run.sh" --list | load 3; done | tr '\n' ' ')
+ck "⑦ 门禁 / 基线 fixtures ${nfx} 份负载（秒，第 3 列）${gloads}：最重 / 平均 = $(skew "$gloads")% ≤ 110%" '[ "$(skew "$gloads")" -le 110 ]'
+# 负对照：按旧规则（序号 % n）分，同一张表下最重一份远超 125%
+old=$(i=0; for f in "$here"/standalone/*.sh; do b=${f##*/}; echo "$((i % nfx)) ${b%.sh}"; i=$((i + 1)); done)
+oldloads=$(for k in $(seq 0 $((nfx - 1))); do awk -v k=$k '$1 == k { print $2 }' <<< "$old" | load 2; done | tr '\n' ' ')
+echo '【负对照开始】'; echo "按序号分的负载：${oldloads}（最重 / 平均 = $(skew "$oldloads")%）"; echo '【负对照结束】'
+ck "⑦ 负对照：按序号 % n 分的最重 / 平均 > 125%" '[ "$(skew "$oldloads")" -gt 125 ]'
 [ $bad = 0 ] && echo "✓ sim_shard_test" || { echo "✗ sim_shard_test"; exit 1; }

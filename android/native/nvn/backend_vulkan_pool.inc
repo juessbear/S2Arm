@@ -1,14 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 S2Arm contributors
 // Immutable pool snapshots. All object ownership changes are made under g_mu.
+
+// 快照数组的同尺寸块回收（只在 g_mu 下用）：每次增量更新都整表新分配 objects / images / tbufs 和按图索引的
+// 四个数组外加去重表（图像池约 8449 项，每次合计约 1 MB），销毁旧快照时又全部释放。这么大的块在 Android scudo 上
+// 每次都直接 mmap / prctl / munmap，回放线程剖面里约占 9%。尺寸只有少数几种，按字节数精确匹配复用。
+enum { POOL_BLK_N = 24 };
+static struct { void *p; size_t bytes; } g_pool_blk[POOL_BLK_N];
+static void *pool_blk_get(size_t bytes) {
+    for (int i = 0; i < POOL_BLK_N; i++)
+        if (g_pool_blk[i].p && g_pool_blk[i].bytes == bytes) { void *p = g_pool_blk[i].p; g_pool_blk[i].p = NULL; return p; }
+    return malloc(bytes);
+}
+static void pool_blk_put(void *p, size_t bytes) {
+    if (!p) return;
+    for (int i = 0; i < POOL_BLK_N; i++)
+        if (!g_pool_blk[i].p) { g_pool_blk[i].p = p; g_pool_blk[i].bytes = bytes; return; }
+    free(p);
+}
+static void pool_blk_drain_locked(void) {
+    for (int i = 0; i < POOL_BLK_N; i++) { free(g_pool_blk[i].p); g_pool_blk[i].p = NULL; g_pool_blk[i].bytes = 0; }
+}
+
 static void pool_destroy_locked(struct nvn_gpu_pool_table_s *t) {
     struct nvn_gpu_pool_table_s **pp = &g.pools;
     while (*pp && *pp != t) pp = &(*pp)->next;
     if (*pp) *pp = t->next;
     if (t->objects) for (uint32_t i = 0; i <= t->count; i++)
-        if (t->objects[i]) unref_locked(&g, t->objects[i], t->kind == NVN_GPU_POOL_IMAGE ? REF_VIEW : REF_SAMP);
-    free(t->uviews); free(t->unext); free(t->ikey); free(t->ihead);
-    free(t->objects); free(t->images); free(t->changed); free(t);
+        if (t->objects[i]) unref_locked(&g, t->objects[i], t->kind == NVN_GPU_POOL_SAMPLER ? REF_SAMP : REF_VIEW);
+    const size_t n = (size_t)t->count + 1;
+    pool_blk_put(t->uviews, n * sizeof *t->uviews); pool_blk_put(t->unext, n * sizeof *t->unext);
+    pool_blk_put(t->ikey, (size_t)t->idx_cap * sizeof *t->ikey); pool_blk_put(t->ihead, (size_t)t->idx_cap * sizeof *t->ihead);
+    pool_blk_put(t->objects, n * sizeof *t->objects); pool_blk_put(t->images, n * sizeof *t->images);
+    pool_blk_put(t->tbufs, n * sizeof *t->tbufs);
+    free(t->changed); free(t);
 }
 
 // 图像池的按图索引（建表时调一次，之后只读）：objects[0..count] 先按视图指针去重（占位视图会占掉很多项），再按 VkImage 串链。
@@ -16,9 +41,10 @@ static void pool_destroy_locked(struct nvn_gpu_pool_table_s *t) {
 static void pool_build_index(struct nvn_gpu_pool_table_s *t) {
     const uint32_t n = t->count + 1;
     uint32_t cap = 16; while (cap < n * 2) cap <<= 1;
-    uint64_t *seen = calloc(cap, sizeof *seen), *ik = calloc(cap, sizeof *ik);
-    void **uv = malloc((size_t)n * sizeof *uv); uint32_t *un = malloc((size_t)n * sizeof *un), *ih = malloc((size_t)cap * sizeof *ih);
+    uint64_t *seen = pool_blk_get((size_t)cap * sizeof *seen), *ik = pool_blk_get((size_t)cap * sizeof *ik);
+    void **uv = pool_blk_get((size_t)n * sizeof *uv); uint32_t *un = pool_blk_get((size_t)n * sizeof *un), *ih = pool_blk_get((size_t)cap * sizeof *ih);
     if (!seen || !ik || !uv || !un || !ih) { free(seen); free(ik); free(uv); free(un); free(ih); return; }
+    memset(seen, 0, (size_t)cap * sizeof *seen); memset(ik, 0, (size_t)cap * sizeof *ik);
     uint32_t nu = 0;
     for (uint32_t i = 0; i < n; i++) {
         struct nvn_gpu_view_s *v = t->objects[i];
@@ -33,7 +59,7 @@ static void pool_build_index(struct nvn_gpu_pool_table_s *t) {
         if (!ik[g]) { ik[g] = img; ih[g] = UINT32_MAX; }
         un[nu] = ih[g]; ih[g] = nu; nu++;
     }
-    free(seen);
+    pool_blk_put(seen, (size_t)cap * sizeof *seen);
     t->uviews = uv; t->unext = un; t->ikey = ik; t->ihead = ih; t->nuniq = nu; t->idx_cap = cap;
 }
 
@@ -62,7 +88,9 @@ nvn_gpu_view nvn_gpu_pool_access_view(nvn_gpu_pool_table t, uint32_t i) {
 
 static int pool_view_class(const struct nvn_gpu_view_s *v) {
     nvn_fmt_info info;
-    if (!v || !v->tex || !v->view || !nvn_fmt_info_of(v->nvn_format, &info)) return -1;
+    if (!v || !nvn_fmt_info_of(v->nvn_format, &info)) return -1;
+    if (v->buffer_view) return info.kind == NVN_FMT_UINT ? 1 : info.kind == NVN_FMT_SINT ? 2 : 0;
+    if (!v->tex || !v->view) return -1;
     return info.kind == NVN_FMT_UINT ? 1 : info.kind == NVN_FMT_SINT ? 2 : 0;
 }
 #ifdef S2A_NVK_POOL_HOST_TEST
@@ -174,13 +202,27 @@ static struct nvn_gpu_samp_s *pool_live_samp(nvn_gpu_samp h) {
 }
 
 static int pool_normalize_item(uint32_t kind, uint32_t integer, void *dummy, int cls,
-                               nvn_gpu_pool_item item, void **obj, VkDescriptorImageInfo *image,
+                               nvn_gpu_pool_item item, void **obj, VkDescriptorImageInfo *image, VkBufferView *buffer_view,
                                const char **reason) {
     if (item.state == NVN_GPU_POOL_UNAVAILABLE) {
         *reason = "pool registered resource unavailable"; return NVN_GPU_E_UNSUPPORTED;
     }
     if (item.state != NVN_GPU_POOL_EMPTY && item.state != NVN_GPU_POOL_READY) {
         *reason = "pool item state invalid"; return NVN_GPU_E_ARG;
+    }
+    if (kind == NVN_GPU_POOL_IMAGE_TBUF) {
+        struct nvn_gpu_view_s *dv = dummy, *v = dv;
+        if (!dv || !dv->buffer_view) { *reason = "pool buffer dummy invalid"; return NVN_GPU_E_ARG; }
+        if (item.state == NVN_GPU_POOL_READY) {
+            v = pool_live_view(item.resource.view);
+            if (!v) { *reason = "pool buffer view invalid or released"; return NVN_GPU_E_ARG; }
+            int got = pool_view_class(v);
+            if (!v->buffer_view || got < 0 || got != cls) v = dv;
+        }
+        *obj = v;
+        if (buffer_view) *buffer_view = v->buffer_view;
+        if (image) memset(image, 0, sizeof *image);
+        return NVN_GPU_OK;
     }
     if (kind == NVN_GPU_POOL_IMAGE) {
         struct nvn_gpu_view_s *dv = dummy, *v = dv;
@@ -209,28 +251,39 @@ static int pool_normalize_item(uint32_t kind, uint32_t integer, void *dummy, int
 nvn_gpu_rc nvn_gpu_pool_create(const nvn_gpu_pool_desc *d, nvn_gpu_pool_table *out, nvn_gpu_err *err) {
     if (!out) return fail(err, NVN_GPU_E_ARG, "pool out is null");
     *out = NULL;
-    if (!d || (d->kind != NVN_GPU_POOL_IMAGE && d->kind != NVN_GPU_POOL_SAMPLER) || (d->count && !d->items) || d->sampler_integer > 1 || (d->kind == NVN_GPU_POOL_IMAGE && d->sampler_integer))
+    if (!d || (d->kind != NVN_GPU_POOL_IMAGE && d->kind != NVN_GPU_POOL_SAMPLER && d->kind != NVN_GPU_POOL_IMAGE_TBUF) ||
+        (d->count && !d->items) || d->sampler_integer > 1 || (d->kind != NVN_GPU_POOL_SAMPLER && d->sampler_integer))
         return fail(err, NVN_GPU_E_ARG, "pool kind or items invalid");
     if (!session_accepting()) return fail(err, NVN_GPU_E_STOPPED, "pool session closed");
     if (!g.dev->descriptor_indexing_enabled)
         return fail(err, NVN_GPU_E_UNSUPPORTED, "pool requires enabled descriptor indexing");
+    if (d->kind == NVN_GPU_POOL_IMAGE_TBUF && !g.dev->tbuf_array_indexing_enabled)
+        return fail(err, NVN_GPU_E_UNSUPPORTED, "texel buffer pool requires shaderUniformTexelBufferArrayNonUniformIndexing");
     const VkPhysicalDeviceLimits *l = &g.dev->properties.limits;
-    uint32_t lim1 = d->kind == NVN_GPU_POOL_IMAGE ? l->maxPerStageDescriptorSampledImages : l->maxPerStageDescriptorSamplers;
-    uint32_t lim2 = d->kind == NVN_GPU_POOL_IMAGE ? l->maxDescriptorSetSampledImages : l->maxDescriptorSetSamplers;
+    const int image_kind = d->kind != NVN_GPU_POOL_SAMPLER;
+    uint32_t lim1 = image_kind ? l->maxPerStageDescriptorSampledImages : l->maxPerStageDescriptorSamplers;
+    uint32_t lim2 = image_kind ? l->maxDescriptorSetSampledImages : l->maxDescriptorSetSamplers;
     if (d->count >= UINT16_MAX || (uint64_t)d->count + 1 > lim1 || (uint64_t)d->count + 1 > lim2 ||
-        (d->kind == NVN_GPU_POOL_IMAGE && (uint64_t)d->count + 1 > l->maxPerStageResources))
+        (image_kind && (uint64_t)d->count + 1 > l->maxPerStageResources))
         return fail(err, NVN_GPU_E_UNSUPPORTED, "pool descriptor count exceeds stage, set or layout limit");
     struct nvn_gpu_pool_table_s *t = calloc(1, sizeof *t);
     if (!t) return fail(err, NVN_GPU_E_OOM, "pool table allocation failed");
     t->kind = d->kind; t->count = d->count; t->sampler_integer = d->sampler_integer;
     t->objects = calloc((size_t)d->count + 1, sizeof *t->objects);
     t->images = calloc((size_t)d->count + 1, sizeof *t->images);
-    if (!t->objects || !t->images) { free(t->objects); free(t->images); free(t); return fail(err, NVN_GPU_E_OOM, "pool entries allocation failed"); }
+    if (d->kind == NVN_GPU_POOL_IMAGE_TBUF) t->tbufs = calloc((size_t)d->count + 1, sizeof *t->tbufs);
+    if (!t->objects || !t->images || (d->kind == NVN_GPU_POOL_IMAGE_TBUF && !t->tbufs)) {
+        free(t->objects); free(t->images); free(t->tbufs); free(t);
+        return fail(err, NVN_GPU_E_OOM, "pool entries allocation failed");
+    }
     int error = 0; const char *reason = NULL;
     pthread_mutex_lock(&g_mu);
     if (g.closing) { error = NVN_GPU_E_STOPPED; reason = "pool session closing"; goto failed; }
     struct nvn_gpu_view_s *dv = NULL; struct nvn_gpu_samp_s *ds = NULL; int cls = -1;
-    if (d->kind == NVN_GPU_POOL_IMAGE) {
+    if (d->kind == NVN_GPU_POOL_IMAGE_TBUF) {
+        dv = pool_live_view(d->dummy.view); cls = pool_view_class(dv);
+        if (cls < 0 || !dv->buffer_view) { error = NVN_GPU_E_ARG; reason = "pool dummy buffer view invalid"; goto failed; }
+    } else if (d->kind == NVN_GPU_POOL_IMAGE) {
         dv = pool_live_view(d->dummy.view); cls = pool_view_class(dv);
         if (cls < 0 || !(dv->tex->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) { error = NVN_GPU_E_ARG; reason = "pool dummy image invalid"; goto failed; }
     } else {
@@ -241,7 +294,8 @@ nvn_gpu_rc nvn_gpu_pool_create(const nvn_gpu_pool_desc *d, nvn_gpu_pool_table *o
     const int type = dv ? REF_VIEW : REF_SAMP;
     for (uint32_t i = 0; i <= d->count; i++) {
         const nvn_gpu_pool_item item = i == d->count ? (nvn_gpu_pool_item){.state = NVN_GPU_POOL_EMPTY} : d->items[i];
-        error = pool_normalize_item(t->kind, t->sampler_integer, dummy, cls, item, &t->objects[i], &t->images[i], &reason);
+        error = pool_normalize_item(t->kind, t->sampler_integer, dummy, cls, item, &t->objects[i], &t->images[i],
+                                    t->tbufs ? &t->tbufs[i] : NULL, &reason);
         if (error != NVN_GPU_OK) goto failed;
         ref_bump(t->objects[i], type);
     }
@@ -311,7 +365,7 @@ nvn_gpu_rc nvn_gpu_pool_update(nvn_gpu_pool_table old, const nvn_gpu_pool_patch 
     if (!session_accepting()) return fail(err, NVN_GPU_E_STOPPED, "pool session closed");
     const char *reason = "pool delta allocation failed";
     int error = NVN_GPU_E_OOM;
-    struct pool_update_entry { uint32_t slot; void *object; VkDescriptorImageInfo image; };
+    struct pool_update_entry { uint32_t slot; void *object; VkDescriptorImageInfo image; VkBufferView buffer_view; };
     struct pool_update_entry local[16], *pending = n <= 16 ? local : malloc((size_t)n * sizeof *pending);
     if (!pending) return fail(err, error, "%s", reason);
     struct nvn_gpu_pool_table_s *t = NULL;
@@ -321,7 +375,7 @@ nvn_gpu_rc nvn_gpu_pool_update(nvn_gpu_pool_table old, const nvn_gpu_pool_patch 
     while (prev && prev != old) prev = prev->next;
     if (!prev || prev->released || n > prev->count) { error = NVN_GPU_E_ARG; reason = "pool delta base invalid"; goto done; }
     void *dummy = prev->objects[prev->count];
-    const int is_image = prev->kind == NVN_GPU_POOL_IMAGE;
+    const int is_image = prev->kind != NVN_GPU_POOL_SAMPLER;
     const int cls = is_image ? pool_view_class(dummy) : -1;
     uint32_t changed = 0;
     for (uint32_t i = 0; i < n; i++) {
@@ -331,7 +385,7 @@ nvn_gpu_rc nvn_gpu_pool_update(nvn_gpu_pool_table old, const nvn_gpu_pool_patch 
         }
         struct pool_update_entry *entry = &pending[changed];
         error = pool_normalize_item(prev->kind, prev->sampler_integer, dummy, cls, changes[i].item,
-                                    &entry->object, &entry->image, &reason);
+                                    &entry->object, &entry->image, prev->tbufs ? &entry->buffer_view : NULL, &reason);
         if (error != NVN_GPU_OK) goto done;
         if (entry->object != prev->objects[at]) { entry->slot = at; changed++; }
     }
@@ -342,21 +396,24 @@ nvn_gpu_rc nvn_gpu_pool_update(nvn_gpu_pool_table old, const nvn_gpu_pool_patch 
     if (!t) goto done;
     const uint32_t count = prev->count + 1;
     t->kind = prev->kind; t->count = prev->count; t->sampler_integer = prev->sampler_integer;
-    t->objects = malloc((size_t)count * sizeof *t->objects);
-    t->images = malloc((size_t)count * sizeof *t->images);
+    t->objects = pool_blk_get((size_t)count * sizeof *t->objects);
+    t->images = pool_blk_get((size_t)count * sizeof *t->images);
     t->changed = malloc((size_t)changed * sizeof *t->changed);
-    if (!t->objects || !t->images || !t->changed) goto done;
+    if (prev->tbufs) t->tbufs = pool_blk_get((size_t)count * sizeof *t->tbufs);
+    if (!t->objects || !t->images || !t->changed || (prev->tbufs && !t->tbufs)) goto done;
     memcpy(t->objects, prev->objects, (size_t)count * sizeof *t->objects);
     memcpy(t->images, prev->images, (size_t)count * sizeof *t->images);
+    if (t->tbufs) memcpy(t->tbufs, prev->tbufs, (size_t)count * sizeof *t->tbufs);
     t->nchanged = changed;
     for (uint32_t i = 0; i < changed; i++) {
         const uint32_t at = pending[i].slot;
         t->changed[i] = at;
         t->objects[at] = pending[i].object;
         t->images[at] = pending[i].image;
+        if (t->tbufs) t->tbufs[at] = pending[i].buffer_view;
     }
     for (uint32_t i = 0; i < count; i++) ref_bump(t->objects[i], is_image ? REF_VIEW : REF_SAMP);
-    if (is_image) pool_build_index(t);
+    if (prev->kind == NVN_GPU_POOL_IMAGE) pool_build_index(t);
     t->parent_uid = prev->uid;
     t->uid = ++g_pool_uid;
     phist_put(t->uid, t->parent_uid, t->changed, t->nchanged);
@@ -367,7 +424,7 @@ nvn_gpu_rc nvn_gpu_pool_update(nvn_gpu_pool_table old, const nvn_gpu_pool_patch 
 done:
     pthread_mutex_unlock(&g_mu);
     if (pending != local) free(pending);
-    if (t) { free(t->objects); free(t->images); free(t->changed); free(t); }
+    if (t) { free(t->objects); free(t->images); free(t->tbufs); free(t->changed); free(t); }
     return error == NVN_GPU_OK ? rc(error) : fail(err, error, "%s", reason);
 }
 
@@ -462,13 +519,14 @@ nvn_gpu_rc nvn_gpu_pool_bind(nvn_gpu_cmd c, nvn_gpu_stage st, uint32_t ent, nvn_
 #endif
     // 下面可以安全解引用 t：本段已持一份引用，release 只能置 released，销毁推迟到段完成 / abort。
     const nvn_gpu_layout_ent *e = &c->pipe->stage_ents[st][ent];
-    if (e->set >= 4 || e->count != t->count + 1 ||
+    if (e->set >= NVK_NSET || e->count != t->count + 1 ||
         (t->kind == NVN_GPU_POOL_IMAGE ? (e->cls != NVN_GPU_RES_TEX || e->src_kind != NVN_RB_TEXP)
-                                        : (e->cls != NVN_GPU_RES_SAMP || e->src_kind != NVN_RB_SAMPP))) {
+         : t->kind == NVN_GPU_POOL_IMAGE_TBUF ? (e->cls != NVN_GPU_RES_TBUF || e->src_kind != NVN_RB_TEXP)
+         : (e->cls != NVN_GPU_RES_SAMP || e->src_kind != NVN_RB_SAMPP))) {
         pool_cmd_unref(c, t);
         return pool_bind_error(c, err, NVN_GPU_E_LAYOUT, "pool table type, size or set conflicts with shader layout");
     }
-    const char *limit = pool_pipeline_limit(c->pipe, c->pipe->pass ? &c->pipe->key : NULL);
+    const char *limit = pool_pipeline_limit(c->pipe, c->pipe->is_gfx ? &c->pipe->key : NULL);
     if (limit) { pool_cmd_unref(c, t); return pool_bind_error(c, err, NVN_GPU_E_UNSUPPORTED, limit); }
     for (uint32_t i = 0; i < c->nbinds[st]; i++)
         if (c->binds[st][i].b.ent == ent) {
@@ -506,14 +564,15 @@ static inline uint64_t pool_key_mix2(uint32_t binding, uint64_t uid) {
 // 本笔哪些组带整池数组（mask），以及每组的键与第一张池快照（info[set]；组内同一池绑定被多个阶段共用只算一次）。
 static int pool_set_mask(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int compute, uint32_t *mask, struct pool_set_info *info) {
     *mask = 0;
-    nvn_gpu_pool_table seen[4][32] = {{0}}; uint32_t bind[4][32] = {{0}}, n[4] = {0};
+    nvn_gpu_pool_table seen[NVK_NSET][32] = {{0}}; uint32_t bind[NVK_NSET][32] = {{0}}, n[NVK_NSET] = {0};
     for (int st = compute ? NVN_GPU_SH_CS : 0; st < (compute ? NVN_GPU_SH_CS + 1 : 5); st++) {
         for (uint32_t i = 0; i < 64; i++) {
             nvn_gpu_pool_table t = c->pool_binds[st][i]; if (!t) continue;
             if (i >= p->stage_nent[st]) { set_sticky(c, NVN_GPU_E_LAYOUT, "pool entry missing from pipeline"); return 0; }
             const nvn_gpu_layout_ent *e = &p->stage_ents[st][i];
             if (e->set >= p->nset || e->count != t->count + 1 ||
-                (t->kind == NVN_GPU_POOL_IMAGE ? e->cls != NVN_GPU_RES_TEX : e->cls != NVN_GPU_RES_SAMP)) {
+                (t->kind == NVN_GPU_POOL_IMAGE ? e->cls != NVN_GPU_RES_TEX
+                 : t->kind == NVN_GPU_POOL_IMAGE_TBUF ? e->cls != NVN_GPU_RES_TBUF : e->cls != NVN_GPU_RES_SAMP)) {
                 set_sticky(c, NVN_GPU_E_LAYOUT, "pool table does not match pipeline"); return 0;
             }
             uint32_t k = 0; while (k < n[e->set] && bind[e->set][k] != e->binding) k++;
@@ -585,8 +644,10 @@ static int pool_alloc_set(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *
 // （各表项空闲串的头最老，seq 全局递增），淘汰完还放不下才退回老路径；段完成放回时空闲超封顶，同样先淘汰最久没用的。碰锁、写法不同、补丁太多、内存不够也一律退回老路径，不拦任何操作。
 // ---------------------------------------------------------------------------------------------------------------------------------------------------
 struct pool_patch { uint32_t binding, idx; VkDescriptorImageInfo canon; };   // 本段在回收组里改过的一项：位置 + 它的正典内容（段完成时写回）
+#define PRS_NSZ 32
 struct pool_rs { struct pool_rs *next; VkDescriptorPool pool; VkDescriptorSet set; uint64_t k1, k2; uint64_t bytes, seq;
-                 uint32_t nheld, hbind[PRS_HELD]; uint64_t huid[PRS_HELD]; };   // nheld / hbind / huid：里面装着的每个池绑定是哪一版（prs_mark 记；0 = 不知道）   // 一个可回收的整池组：独占一个池（maxSets = 1）；k1 / k2 = 里面各池绑定现在写着哪几张表（0, 0 = 内容未知）；bytes = 这个池的估算字节；seq = 最近一次放回空闲串的序号（越小越久没用）
+                 uint32_t nheld, hbind[PRS_HELD]; uint64_t huid[PRS_HELD];
+                 uint32_t nsz; VkDescriptorPoolSize sz[PRS_NSZ]; };   // sz / nsz：建这个池时的每类项数（跨布局改用时核「装得下」）   // nheld / hbind / huid：里面装着的每个池绑定是哪一版（prs_mark 记；0 = 不知道）   // 一个可回收的整池组：独占一个池（maxSets = 1）；k1 / k2 = 里面各池绑定现在写着哪几张表（0, 0 = 内容未知）；bytes = 这个池的估算字节；seq = 最近一次放回空闲串的序号（越小越久没用）
 struct pool_rbin { struct pool_rbin *next; const struct dset_lay *lay; struct pool_rs **free; uint32_t nfree, cap; uint64_t sig; uint8_t sig_set; uint64_t bytes; };   // 每个布局结构一项：空闲串（先放回的在前，seq 递增）+ 普通绑定的写法签名 + 这个布局一个整池组的估算字节
 struct prs_use { struct pool_rs *rs; struct pool_rbin *bin; struct pool_patch *patch; uint32_t npatch;
                  uint32_t nfrom, fbind[PRS_HELD]; uint64_t from[PRS_HELD]; };   // 走增量时：取到时组里每个池绑定装的版本（写入按它求并集）   // 本段取过的一个回收组
@@ -594,16 +655,32 @@ static struct pool_rbin *g_prs_bins;
 static int g_prs_closed = 1;
 
 // 向驱动建一个独占池（maxSets = 1）并分出一组；NULL = 建不出（调用方退回老路径）。
-static struct pool_rs *prs_make(const struct dset_lay *l) {
-    VkDescriptorPoolSize sizes[32] = {{0}}; uint32_t ns = 0;
+// 布局要的每类项数（建池参数）；-1 = 类型超过 PRS_NSZ 种或项数溢出
+static int prs_lay_sizes(const struct dset_lay *l, VkDescriptorPoolSize sizes[PRS_NSZ]) {
+    uint32_t ns = 0; memset(sizes, 0, PRS_NSZ * sizeof *sizes);
     for (uint32_t i = 0; i < l->nb; i++) {
         uint32_t j = 0; while (j < ns && sizes[j].type != (VkDescriptorType)l->b[i].type) j++;
-        if (j == ns) { if (ns == 32) return NULL; sizes[ns].type = (VkDescriptorType)l->b[i].type; ns++; }
-        if (UINT32_MAX - sizes[j].descriptorCount < l->b[i].count) return NULL;
+        if (j == ns) { if (ns == PRS_NSZ) return -1; sizes[ns].type = (VkDescriptorType)l->b[i].type; ns++; }
+        if (UINT32_MAX - sizes[j].descriptorCount < l->b[i].count) return -1;
         sizes[j].descriptorCount += l->b[i].count;
     }
+    return (int)ns;
+}
+// 池 rs 装得下这组每类项数（maxSets 都是 1、flags 都是 0：只比每类数量）
+static int prs_covers(const struct pool_rs *rs, const VkDescriptorPoolSize *sizes, int ns) {
+    for (int i = 0; i < ns; i++) {
+        uint32_t have = 0; for (uint32_t j = 0; j < rs->nsz; j++) if (rs->sz[j].type == sizes[i].type) have += rs->sz[j].descriptorCount;
+        if (have < sizes[i].descriptorCount) return 0;
+    }
+    return 1;
+}
+static struct pool_rs *prs_make(const struct dset_lay *l) {
+    VkDescriptorPoolSize sizes[PRS_NSZ]; const int nsi = prs_lay_sizes(l, sizes);
+    if (nsi < 0) return NULL;
+    const uint32_t ns = (uint32_t)nsi;
     struct pool_rs *rs = calloc(1, sizeof *rs);
     if (!rs) return NULL;
+    rs->nsz = ns; memcpy(rs->sz, sizes, ns * sizeof *sizes);
     VkDescriptorPoolCreateInfo ci = {0}; ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     ci.maxSets = 1; ci.poolSizeCount = ns; ci.pPoolSizes = sizes;
     if (vkCreateDescriptorPool(g.d, &ci, NULL, &rs->pool) != VK_SUCCESS) { free(rs); return NULL; }
@@ -622,11 +699,10 @@ static int prs_push(struct pool_rbin *b, struct pool_rs *rs) {   // 持 g_prs_mu
     b->free[b->nfree++] = rs;
     return 1;
 }
-// 一个整池组的估算字节：布局里全部描述符项数 × PRS_DESC_BYTES，至少 PRS_GROUP_MIN_BYTES（绑定数有上限，乘法不会溢出 64 位）。
+// 一个整池组的真字节：布局里每条绑定的项数 × 该类型的平台单价（g_desc_bytes），至少 PRS_GROUP_MIN_BYTES（绑定数有上限，乘法不会溢出 64 位）。
 static uint64_t prs_lay_bytes(const struct dset_lay *l) {
-    uint64_t n = 0;
-    for (uint32_t i = 0; i < l->nb; i++) n += l->b[i].count;
-    const uint64_t bytes = n * PRS_DESC_BYTES;
+    uint64_t bytes = 0;
+    for (uint32_t i = 0; i < l->nb; i++) bytes += (uint64_t)l->b[i].count * desc_bytes((VkDescriptorType)l->b[i].type);
     return bytes < PRS_GROUP_MIN_BYTES ? PRS_GROUP_MIN_BYTES : bytes;
 }
 // 持 g_prs_mu：从空闲串里摘走最久没用的一个组（各表项空闲串的头是该串里最老的，seq 递增；全局取 seq 最小的头）并把账扣掉；没有空闲组返回 NULL。
@@ -643,6 +719,23 @@ static struct pool_rs *prs_evict_oldest_locked(void) {
     __atomic_fetch_add(&g_prs_evict, 1, __ATOMIC_RELAXED);
     return rs;
 }
+// 持 g_prs_mu：到封顶要新组时，先找别的布局里最久没用、池装得下这组（每类项数都够）的空闲组，摘出来改给本布局用
+//   （锁外 vkResetDescriptorPool + 按本布局重分一组），驱动不真删真建。整池组的池规模都由游戏贴图池 / 采样器池项数定，各布局基本相同，
+//   所以这条几乎总能命中。真机 12-17 trMx10h：原先淘汰 = 真删 + 再真建，末段每秒建删 54–68 个约 26 MiB 的池（约 1.7 GB/秒），
+//   gpu_game 账外涨到 4.5 GB、全机 OOM 被杀。摘出的组总数、总字节都不变（池还是那个池），只扣空闲账。
+static struct pool_rs *prs_xlay_take_locked(const struct pool_rbin *self, const VkDescriptorPoolSize *sizes, int ns) {
+    struct pool_rbin *ob = NULL; uint32_t oi = 0;
+    for (struct pool_rbin *b = g_prs_bins; b; b = b->next) {
+        if (b == self) continue;
+        for (uint32_t i = 0; i < b->nfree; i++)   // 串内按放回先后排（头最老）：每串取第一个装得下的
+            if (prs_covers(b->free[i], sizes, ns)) { if (!ob || b->free[i]->seq < ob->free[oi]->seq) { ob = b; oi = i; } break; }
+    }
+    if (!ob) return NULL;
+    struct pool_rs *rs = ob->free[oi];
+    memmove(ob->free + oi, ob->free + oi + 1, (size_t)(ob->nfree - oi - 1) * sizeof *ob->free);
+    ob->nfree--; g_prs_idle--; g_prs_idle_bytes -= rs->bytes;
+    return rs;
+}
 static void prs_destroy_list(struct pool_rs *dead) {   // 锁外销毁（建出来的池连 CPU 侧结构一起）
     while (dead) { struct pool_rs *nx = dead->next; vkDestroyDescriptorPool(g.d, dead->pool, NULL); free(dead); dead = nx; }
 }
@@ -650,7 +743,7 @@ static void prs_destroy_list(struct pool_rs *dead) {   // 锁外销毁（建出�
 // 先在空闲串里找键完全相同的（命中，整池免写）；没有就拿最老的一个（整表重写，省建池）；空闲串空了才向驱动要，到上限就不要了。
 static int prs_take(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, uint32_t set, uint64_t sig, const struct pool_set_info *si,
                     VkDescriptorSet *out, int *valid, uint32_t *uidx) {
-    const struct dset_lay *l = set < 4 ? p->dlay[set] : NULL;
+    const struct dset_lay *l = set < NVK_NSET ? p->dlay[set] : NULL;
     if (!l || !si->own) return 0;
     const int tm = g_draw_tm; const uint64_t t0 = tm ? now_ns() : 0;
     if (c->prs_n == c->prs_cap) {   // 先给本段的取用记录留好位置，之后取到的组一定记得下来
@@ -660,7 +753,7 @@ static int prs_take(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, uin
         c->prs_use = n; c->prs_cap = cap;
     }
     struct pool_rs *rs = NULL, *dead = NULL; struct pool_rbin *b = NULL;
-    int hit = 0, predecessor = 0, chain = 0, reserve = 0, why = -1; uint64_t nb = 0;
+    int hit = 0, predecessor = 0, chain = 0, reserve = 0, xlay = 0, why = -1; uint64_t nb = 0;
     if (pthread_mutex_trylock(&g_prs_mu) != 0) why = 0;
     else {
         if (g_prs_closed) why = 0;
@@ -704,10 +797,15 @@ static int prs_take(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, uin
                     b->nfree--; g_prs_idle--; g_prs_idle_bytes -= rs->bytes;
                 } else {
                     // 要向驱动新建一个：总量按字节封顶，放不下先淘汰全局最久没用的空闲组（任何布局的都算），淘汰完还放不下才退回老路径
+                    //   放不下时先改用别的布局里装得下的空闲组（池重置、不真删真建，见 prs_xlay_take_locked）
                     nb = b->bytes;
-                    for (struct pool_rs *ev; g_prs_bytes + nb > g_prs_cap && (ev = prs_evict_oldest_locked()); ) { ev->next = dead; dead = ev; }
-                    if (g_prs_bytes + nb > g_prs_cap) { why = 2; b = NULL; }   // 到上限
-                    else { g_prs_total++; g_prs_bytes += nb; reserve = 1; }
+                    VkDescriptorPoolSize xs[PRS_NSZ]; int xn;
+                    if (g_prs_bytes + nb > g_prs_cap && (xn = prs_lay_sizes(l, xs)) >= 0 && (rs = prs_xlay_take_locked(b, xs, xn))) xlay = 1;
+                    else {
+                        for (struct pool_rs *ev; g_prs_bytes + nb > g_prs_cap && (ev = prs_evict_oldest_locked()); ) { ev->next = dead; dead = ev; }
+                        if (g_prs_bytes + nb > g_prs_cap) { why = 2; b = NULL; }   // 到上限
+                        else { g_prs_total++; g_prs_bytes += nb; reserve = 1; }
+                    }
                 }
                 if (b && !b->sig_set) { b->sig = sig; b->sig_set = 1; }   // 第一次取到组：这一项的写法定为这一笔的
             }
@@ -715,6 +813,18 @@ static int prs_take(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, uin
         pthread_mutex_unlock(&g_prs_mu);
     }
     prs_destroy_list(dead);   // 被淘汰的空闲组在锁外销毁
+    if (xlay) {   // 改用的组（锁外）：空闲组的段都已完成，GPU 不再用；池重置后按本布局分一组，内容未知（整表重写）
+        VkDescriptorSetAllocateInfo ai = {0}; ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ai.descriptorPool = rs->pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &l->dsl;
+        if (vkResetDescriptorPool(g.d, rs->pool, 0) != VK_SUCCESS || vkAllocateDescriptorSets(g.d, &ai, &rs->set) != VK_SUCCESS) {
+            vkDestroyDescriptorPool(g.d, rs->pool, NULL);
+            pthread_mutex_lock(&g_prs_mu);
+            if (g_prs_total) g_prs_total--;
+            g_prs_bytes = g_prs_bytes >= rs->bytes ? g_prs_bytes - rs->bytes : 0;
+            pthread_mutex_unlock(&g_prs_mu);
+            free(rs); rs = NULL; why = 0;
+        } else { rs->k1 = rs->k2 = 0; rs->nheld = 0; }
+    }
     if (reserve) {   // 向驱动要（锁外）：建池 + 分组
         rs = prs_make(l);
         if (!rs) {
@@ -739,7 +849,7 @@ static int prs_take(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, uin
     *uidx = c->prs_n++; *out = rs->set; *valid = hit;
     if (predecessor || chain) *valid = POOL_SET_DELTA;
     if (chain) __atomic_fetch_add(&g_pool_n[PN_RCHAIN], 1, __ATOMIC_RELAXED);
-    __atomic_fetch_add(&g_pool_n[hit ? PN_RHIT : reserve ? PN_RNEW : PN_RMISS], 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_pool_n[hit ? PN_RHIT : reserve ? PN_RNEW : xlay ? PN_RXLAY : PN_RMISS], 1, __ATOMIC_RELAXED);
     if (tm) __atomic_fetch_add(&g_pool_ns[2], now_ns() - t0, __ATOMIC_RELAXED);
     return 1;
 }
@@ -782,7 +892,7 @@ static int prs_plan(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int
 }
 // 把计划里属于回收组的补丁写进去（正典内容已经就绪），并记在本段取用记录名下（段完成时写回）。0 = 内存不够（置粘滞错误，这一段不会提交）。
 static int prs_apply(struct nvn_gpu_cmd_s *c, const struct prs_plan *pl, uint32_t rec_mask, const uint32_t *uidx) {
-    for (uint32_t set = 0; set < 4; set++) {
+    for (uint32_t set = 0; set < NVK_NSET; set++) {
         if (!(rec_mask >> set & 1)) continue;
         uint32_t n = 0; for (uint32_t k = 0; k < pl->n; k++) if (pl->e[k].set == set) n++;
         if (!n) continue;
@@ -878,8 +988,10 @@ static int pool_write_sets(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s 
             if (j < n) continue;
             VkWriteDescriptorSet w = {0}; w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w.dstSet = c->desc_sets[e->set]; w.dstBinding = e->binding; w.descriptorCount = t->count + 1;
-            w.descriptorType = t->kind == NVN_GPU_POOL_IMAGE ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER;
+            w.descriptorType = t->kind == NVN_GPU_POOL_IMAGE ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                             : t->kind == NVN_GPU_POOL_IMAGE_TBUF ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_SAMPLER;
             w.pImageInfo = t->images;
+            if (t->kind == NVN_GPU_POOL_IMAGE_TBUF) { w.pImageInfo = NULL; w.pTexelBufferView = t->tbufs; }
             if (t->kind == NVN_GPU_POOL_IMAGE && (c->feedback_sets & (1u << e->set)) && !(canon & (1u << e->set))) {
                 VkDescriptorImageInfo *images = malloc(((size_t)t->count + 1) * sizeof *images);
                 if (!images) {
@@ -908,7 +1020,7 @@ static int pool_write_sets(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s 
 static void pool_write_delta(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int compute, uint32_t mask, const uint32_t *uidx) {
     VkWriteDescriptorSet writes[64];
     uint32_t n = 0, elems = 0;
-    uint32_t seen[4][32], counts[4] = {0};
+    uint32_t seen[NVK_NSET][32], counts[NVK_NSET] = {0};
     const int tm = g_draw_tm;
     const uint64_t begin = tm ? now_ns() : 0;
     for (int st = compute ? NVN_GPU_SH_CS : 0; st < (compute ? NVN_GPU_SH_CS + 1 : 5); st++) {
@@ -943,8 +1055,10 @@ static void pool_write_delta(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_
                         writes[n++] = (VkWriteDescriptorSet){
                             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c->desc_sets[e->set],
                             .dstBinding = e->binding, .dstArrayElement = first, .descriptorCount = count,
-                            .descriptorType = t->kind == NVN_GPU_POOL_IMAGE ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER,
-                            .pImageInfo = t->images + first,
+                            .descriptorType = t->kind == NVN_GPU_POOL_IMAGE ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                                            : t->kind == NVN_GPU_POOL_IMAGE_TBUF ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_SAMPLER,
+                            .pImageInfo = t->kind == NVN_GPU_POOL_IMAGE_TBUF ? NULL : t->images + first,
+                            .pTexelBufferView = t->kind == NVN_GPU_POOL_IMAGE_TBUF ? t->tbufs + first : NULL,
                         };
                         elems += count;
                         if (n == sizeof writes / sizeof writes[0]) { vkUpdateDescriptorSets(g.d, n, writes, 0, NULL); n = 0; }
@@ -960,8 +1074,10 @@ static void pool_write_delta(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_
                 writes[n++] = (VkWriteDescriptorSet){
                     .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c->desc_sets[e->set],
                     .dstBinding = e->binding, .dstArrayElement = first, .descriptorCount = count,
-                    .descriptorType = t->kind == NVN_GPU_POOL_IMAGE ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER,
-                    .pImageInfo = t->images + first,
+                    .descriptorType = t->kind == NVN_GPU_POOL_IMAGE ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                                    : t->kind == NVN_GPU_POOL_IMAGE_TBUF ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_SAMPLER,
+                    .pImageInfo = t->kind == NVN_GPU_POOL_IMAGE_TBUF ? NULL : t->images + first,
+                    .pTexelBufferView = t->kind == NVN_GPU_POOL_IMAGE_TBUF ? t->tbufs + first : NULL,
                 };
                 elems += count;
                 if (n == sizeof writes / sizeof writes[0]) { vkUpdateDescriptorSets(g.d, n, writes, 0, NULL); n = 0; }
@@ -975,11 +1091,11 @@ static void pool_write_delta(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_
 
 #ifdef S2A_NVK_POOL_HOST_TEST
 // 用例读整池组读数（只增不清零，用例自取前后差）：0 要的组数 1 段内备忘命中 2 新建 3 因反馈拷贝在用而绕开备忘 4 整池写入的描述符项数
-// 5 回收取到键相同的空闲组 6 取到键不同的 7 向驱动新建 8 没走回收（退回老路径）9 反馈补丁写入的项数。
+// 5 回收取到键相同的空闲组 6 取到键不同的 7 向驱动新建 8 没走回收（退回老路径）9 反馈补丁写入的项数 10 前身链 11 到封顶改用别的布局的空闲组。
 uint64_t nvn_gpu_vk_test_pool_sets(int which) { return which >= 0 && which < PN_N ? __atomic_load_n(&g_pool_n[which], __ATOMIC_RELAXED) : 0; }
 void nvn_gpu_vk_test_pool_memo_refresh(void) { g_pmemo_cur = -1; }   // 用例改了 nvk_pool_memo / nvk_pool_rec 的读值后，让后端下一笔绑定就重读，不等 256 次
 // 整池组回收读数：0 现存组（在用 + 空闲）1 其中空闲 2 没走回收：碰锁或内存不够 3 写法不同 4 到上限 5 补丁太多
-// 6 现存组的估算字节 7 其中空闲的估算字节 8 按字节封顶淘汰的空闲组（累计，用例自取前后差）9 每个描述符项估多少字节（常量）
+// 6 现存组的估算字节 7 其中空闲的估算字节 8 按字节封顶淘汰的空闲组（累计，用例自取前后差）9 每个描述符项多少真字节（平台单价表，各类同价）
 // 10 当前总量封顶（字节）11 当前空闲封顶（字节）。
 uint64_t nvn_gpu_vk_test_prs(int which) {
     uint64_t v = 0;
@@ -988,7 +1104,7 @@ uint64_t nvn_gpu_vk_test_prs(int which) {
     else if (which >= 2 && which <= 5) v = __atomic_load_n(&g_prs_why[which - 2], __ATOMIC_RELAXED);
     else if (which == 6) v = g_prs_bytes; else if (which == 7) v = g_prs_idle_bytes;
     else if (which == 8) v = __atomic_load_n(&g_prs_evict, __ATOMIC_RELAXED);
-    else if (which == 9) v = PRS_DESC_BYTES;
+    else if (which == 9) v = desc_bytes(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);   // 平台单价表各类同价（g_desc_bytes），用例按它乘项数
     else if (which == 10) v = g_prs_cap; else if (which == 11) v = g_prs_idle_cap;
     pthread_mutex_unlock(&g_prs_mu);
     return v;

@@ -2,7 +2,7 @@
 # 一键出包单测（pack/oneclick/oneclick.sh 认游戏一步 + pack/oneclick/adhoc_sign.sh，约 5 秒，不碰游戏 / 密钥 / 真机）：bash tests/oneclick_test.sh
 # 假 nx_unpack（S2A_NX_UNPACK）按文件名吐 --inspect 清单、解包一律失败——脚本走完认游戏就停在解包。期望按规则手写：
 #   ① 一个本体 + 更新 + DLC + 别的游戏的 DLC → 认出本体程序号、显示版本取最高更新、只取本游戏的 4 个包、点名不取的别家程序号；titles.tsv 里的款用已知款名
-#   ② 两个本体 → 红「本体应恰好 1 款，实际 2 款」；③ 32 位程序 → 红「只跑 AArch64」；④ 没有本体 → 红「实际 0 款」；④b 内容清单读不出 → 黄字带 nx_unpack 的 stderr 末几行；⑤ 新款没在表里 → 款名 t<程序号小写>
+#   ② 两个本体 → 红「本体应恰好 1 款，实际 2 款」；③ 32 位程序 → 红「这款是 32 位游戏，目前不支持」；③d/③e 地址空间类型 2 → 同一句红，更新是 39 位 → 不拒；④ 没有本体 → 红「缺游戏本体」点名更新 / DLC；④b 内容清单读不出 → 黄字带 nx_unpack 的 stderr 末几行；⑤ 新款没在表里 → 款名 t<程序号小写>
 #   ⑭ 原件挪走、原位置留软链（10-26 维护者把 Downloads 原件挪外置盘）：本体是指向别处文件的软链、两份更新在软链目录里 → 认出结果同 ①（3 个包）；
 #      pack/srcs.sh 的 src_ids 也列出这 3 个，大小取目标的（2048 字节），不是软链本身
 #   ⑥ 自签：现编的小 App + 内嵌库 → 签名里的权限恰好只有提高内存上限、内嵌库也签上、codesign 严格校验过；⑥c 孤儿 ._ 附属文件签名前删掉
@@ -24,11 +24,14 @@ case $(basename "$3") in
   b2.nsp) echo '{"schema":1,"packages":[{"titleId":"0100999999998000","baseId":"0100999999998000","version":0,"type":"base","name":"Game B","display":"1.0","builds":{},"guestIsa":"aarch64","icon":""}]}';;
   a32.nsp) echo '{"schema":1,"packages":[{"titleId":"0100111111110000","baseId":"0100111111110000","version":0,"type":"base","name":"Old","display":"1.0","builds":{},"guestIsa":"aarch32","icon":""}]}';;
   a32upd.nsp) echo '{"schema":1,"packages":[{"titleId":"0100111111110800","baseId":"0100111111110000","version":65536,"type":"update","name":"Old","display":"2.0","builds":{},"guestIsa":"aarch64","icon":""}]}';;
+  as2.nsp) echo '{"schema":1,"packages":[{"titleId":"0100222222220000","baseId":"0100222222220000","version":0,"type":"base","name":"Wide","display":"1.0","builds":{},"guestIsa":"aarch64","guestAddressSpace":2,"icon":""}]}';;
+  as2upd3.nsp) echo '{"schema":1,"packages":[{"titleId":"0100222222220800","baseId":"0100222222220000","version":65536,"type":"update","name":"Wide","display":"2.0","builds":{},"guestIsa":"aarch64","guestAddressSpace":3,"icon":""}]}';;
   a32unk.nsp) echo '{"schema":1,"packages":[{"titleId":"0100111111110800","baseId":"0100111111110000","version":65536,"type":"update","name":"Old","display":"2.0","builds":{},"guestIsa":"unknown","icon":""}]}';;
   acnh.nsp) echo '{"schema":1,"packages":[{"titleId":"01006F8002326000","baseId":"01006F8002326000","version":0,"type":"base","name":"Island","display":"1.0","builds":{},"guestIsa":"aarch64","icon":""}]}';;
   big.nsp) echo '{"schema":1,"packages":[{"titleId":"01006F8002326000","baseId":"01006F8002326000","version":0,"type":"base","name":"Island","display":"1.0","builds":{},"guestIsa":"aarch64","icon":"","contentBytes":8000000000}]}';;
   tool.nsp) echo '{"schema":1,"packages":[{"titleId":"0100F9C00EB8C000","baseId":"0100F9C00EB8C000","version":0,"type":"base","name":"Island Transfer Tool","display":"1.0","builds":{},"guestIsa":"aarch64","icon":"","contentBytes":2000000}]}';;
   new.nsp) echo '{"schema":1,"packages":[{"titleId":"0100ABCDEF012000","baseId":"0100ABCDEF012000","version":0,"type":"base","name":"New One","display":"2.0","builds":{},"guestIsa":"aarch64","icon":""}]}';;
+  keys11.nsp) printf '%s\n' "   随包票据 0100abcdef1238000000000000000012.tik：rights id 0100ABCDEF1238000000000000000012，标题密钥已载入" "Container metadata could not be decrypted or verified. Check keys, tickets and file integrity." "【原因 keys_missing】prod.keys 里没有 key_area_key_application_11：这款游戏用了更新的密钥版本，要用系统版本更新的 Switch 重新导出 prod.keys" >&2; exit 3;;
   badkey.nsp) echo "进度：读包头" >&2; echo "缺密钥 key_area_key_application_15（原件要求系统 22.5.0）" >&2; exit 1;;
   *) exit 3;;
 esac
@@ -48,12 +51,19 @@ o=$(S2A_NX_UNPACK=$T/nxu S2A_SRC_IDS=$T/ids.tsv bash "$H/pack/oneclick/oneclick.
 ck "②b --title-id 指定 Game B → 认出 Game B" 'grep -q "认出：Game B" <<< "$o"'
 o=$(S2A_NX_UNPACK=$T/nxu S2A_SRC_IDS=$T/ids.tsv bash "$H/pack/oneclick/oneclick.sh" "$T/g2" --keys "$T/k.keys" --out "$T/out_g2x" --title-id 0100AAAAAAAAA000 2>&1)
 ck "②b 指定不存在的程序号 → 红" 'grep -q "指定的程序号 0100AAAAAAAAA000 不在这些包里的本体中" <<< "$o"'
-mk g3 g3/a32.nsp; o=$(OC "$T/g3"); ck "③ 32 位程序 → 红" 'grep -q "只跑 AArch64" <<< "$o"'
+mk g3 g3/a32.nsp; o=$(OC "$T/g3"); ck "③ 32 位程序 → 红" 'grep -q "32 位游戏，目前不支持" <<< "$o"'
 # 本体 32 位、最新更新 64 位（马车8 1.0 → 4.0.1）：按更新判、不拒；更新读不出指令集（unknown）才退回看本体、照样拒
-mk g3u g3u/a32.nsp g3u/a32upd.nsp; o=$(OC "$T/g3u"); ck "③b 本体 32 位 + 更新 64 位 → 不拒（实得：$(grep -E '①|🔴' <<< "$o" | cut -c1-120 | tr '\n' ' ')）" '! grep -q "只跑 AArch64" <<< "$o" && grep -q "认出：Old" <<< "$o"'
-mk g3k g3k/a32.nsp g3k/a32unk.nsp; o=$(OC "$T/g3k"); ck "③c 本体 32 位 + 更新指令集不明 → 按本体拒" 'grep -q "只跑 AArch64" <<< "$o"'
-mk g4 g4/upd1.nsp g4/dlc.nsp; o=$(OC "$T/g4"); ck "④ 没有本体 → 红 0 款" 'grep -q "实际 0 款" <<< "$o"'
+mk g3u g3u/a32.nsp g3u/a32upd.nsp; o=$(OC "$T/g3u"); ck "③b 本体 32 位 + 更新 64 位 → 不拒（实得：$(grep -E '①|🔴' <<< "$o" | cut -c1-120 | tr '\n' ' ')）" '! grep -q "32 位游戏，目前不支持" <<< "$o" && grep -q "认出：Old" <<< "$o"'
+mk g3k g3k/a32.nsp g3k/a32unk.nsp; o=$(OC "$T/g3k"); ck "③c 本体 32 位 + 更新指令集不明 → 按本体拒" 'grep -q "32 位游戏，目前不支持" <<< "$o"'
+mk g3a g3a/as2.nsp; o=$(OC "$T/g3a"); ck "③d 指令集 64 位、地址空间类型 2 → 同一句红" 'grep -q "32 位游戏，目前不支持（指令集 aarch64，地址空间类型 2）" <<< "$o"'
+mk g3b g3b/as2.nsp g3b/as2upd3.nsp; o=$(OC "$T/g3b"); ck "③e 本体类型 2 + 更新类型 3 → 不拒（实得：$(grep -E '①|🔴' <<< "$o" | cut -c1-120 | tr '\n' ' ')）" '! grep -q "32 位游戏，目前不支持" <<< "$o"'
+mk g4 g4/upd1.nsp g4/dlc.nsp; o=$(OC "$T/g4"); ck "④ 没有本体 → 红「缺游戏本体」并点名更新 / DLC（实得：$(grep 🔴 <<< "$o" | cut -c1-200)）" 'grep "🔴 缺游戏本体：这个文件夹里只有" <<< "$o" | grep -q "的更新（v.*DLC 1 个"'
 # ④b 内容清单读不出（#2790）：黄字带上 nx_unpack 的 stderr 末几行（期望手写：假工具吐的两行原样出现在同一行黄字里）
+# ④d #3282：原因串长、300 字节的上限截在汉字中间。C locale 下（玩家机器上就是）cut -c 按字节截出半个字、诊断里成了「这�」；
+#   期望（不经被测代码，按字节截 300 再丢掉不完整的尾字）：黄字里的原因整段等于这个，且没有替换字符 U+FFFD
+mk g4d g4d/keys11.nsp; o=$(LC_ALL=C OC "$T/g4d"); w=$(printf '%s / %s / %s' "   随包票据 0100abcdef1238000000000000000012.tik：rights id 0100ABCDEF1238000000000000000012，标题密钥已载入" "Container metadata could not be decrypted or verified. Check keys, tickets and file integrity." "【原因 keys_missing】prod.keys 里没有 key_area_key_application_11：这款游戏用了更新的密钥版本，要用系统版本更新的 Switch 重新导出 prod.keys" | python3 -c 'import sys; sys.stdout.write(sys.stdin.buffer.read()[:300].decode("utf-8", "ignore"))')
+ck "④d 原因截在汉字中间不出半个字（实得：$(grep -a "读不出内容清单" <<< "$o" | sed 's/.*application_11//')）" \
+  'grep -aqF "（nx_unpack：${w}）" <<< "$o" && ! grep -aq "$(printf "\357\277\275")" <<< "$o" && [[ "$w" == *"11："* ]]'
 mk g4b g4b/badkey.nsp; o=$(OC "$T/g4b"); ck "④b 读不出内容清单 → 黄字带 nx_unpack 原因（实得：$(grep "读不出内容清单" <<< "$o" | cut -c1-200)）" \
   'grep "读不出内容清单，跳过" <<< "$o" | grep -q "缺密钥 key_area_key_application_15（原件要求系统 22.5.0）"'
 ck "④c 唯一的文件读不出（#3191）→ 红字点名文件和原因，不说「一个文件夹只放一个游戏」（实得：$(grep "🔴" <<< "$o" | cut -c1-200)）" \
@@ -162,6 +172,19 @@ ck "⑯ 事件流：认游戏 → 解包失败 → result ok=false（${seq16}）
 EVT2=$T/ev2.jsonl; bash "$H/pack/oneclick/oneclick.sh" "$T/g1" --events "$EVT2" --target ohos > /dev/null 2>&1
 r16=$(tail -1 "$EVT2" 2> /dev/null)
 ck "⑯ 不经 die 的退出（--target ohos 退 3）也有一条 result ok=false（${r16:0:80}）" 'python3 -c "import json,sys; r=json.loads(sys.argv[1]); sys.exit(0 if r[\"ev\"] == \"result\" and r[\"ok\"] is False and \"退出码 3\" in r[\"msg\"] else 1)" "$r16"'
+# ⑱ #3280 刷新失败的原因：阶段没打【红】、只剩 refresh.sh 收尾那句时，原先玩家只看到「刷新停在：（日志路径）」。期望手写
+source "$H/tools/clip.sh"; eval "$(sed -n '/^refresh_why() {/,/s2a_clip 300; }$/p' "$H/pack/oneclick/oneclick.sh")"
+rw() { printf '%b' "$1" > "$T/rf.log"; refresh_why "$T/rf.log"; }
+w1=$(rw '  … 抽取\n【红】g 直连单轨停在 direct：判不出图形接口；请导出诊断包反馈，现行 = a\n')
+w2=$(rw '  … 抽取\ngfx_api：判不出图形接口（unknown）\n\n【红】g 刷新停在 direct 阶段（rc=3），现行 = a\n')
+w3=$(rw '【红】g 刷新停在旁路（改写 / 系统数据 / 能力表 / RomFS 索引，rc=1），现行 = a\n')
+w4=$(rw '  … 抽取 50%\n\n')
+w5=$(rw "🔴 $(printf '这款游戏没认出图形接口%.0s' $(seq 1 20))\n【红】g 刷新停在 direct 阶段（rc=3），现行 = a\n")
+ck "⑱ 有阶段【红】行 → 取它（${w1}）" '[ "$w1" = "g 直连单轨停在 direct：判不出图形接口；请导出诊断包反馈，现行 = a" ]'
+ck "⑱ 阶段没打【红】→ 阶段末行接收尾那句（${w2}）" '[ "$w2" = "gfx_api：判不出图形接口（unknown）；g 刷新停在 direct 阶段（rc=3），现行 = a" ]'
+ck "⑱ 只有收尾那句 → 照出那句（${w3}）" '[ "$w3" = "g 刷新停在旁路（改写 / 系统数据 / 能力表 / RomFS 索引，rc=1），现行 = a" ]'
+ck "⑱ 被杀没收尾 → 日志末行（${w4}）" '[ "$w4" = "… 抽取 50%" ]'
+ck "⑱ 原因超长 → 截 300 字节内、不出半个字、去掉行首 🔴（$(printf %s "$w5" | wc -c | tr -d " ") 字节）" '[ "$(printf %s "$w5" | wc -c)" -le 300 ] && ! grep -aq "$(printf "\357\277\275")" <<< "$w5" && [[ "$w5" == 这款游戏没认出图形接口* ]]'
 # 计数事件：各阶段取 progress.tsv 里最新一行（总数 0 时 frac 为 null），阶段名里的引号转义
 eval "$(sed -n '/^evprog() {/,/"\$EVF"; }$/p' "$H/pack/oneclick/oneclick.sh")"
 printf '1\t抽取\t1\t3\n2\t直连库·翻译 "批"\t10\t100\n3\t抽取\t3\t3\n4\t空\t0\t0\n' > "$T/prog.tsv"; : > "$T/evp.jsonl"
@@ -170,7 +193,7 @@ p16=$(python3 -c "import json,sys; print([(e['name'], e['done'], e['total'], e['
 ck "⑯ 计数事件按阶段取最新：${p16}" '[ "$p16" = "[('"'"'抽取'"'"', 3, 3, 1.0), ('"'"'直连库·翻译 \"批\"'"'"', 10, 100, 0.1), ('"'"'空'"'"', 0, 0, None)]" ]'
 
 # 刷新结束的「⏱ 分阶段用时」一行（十来段 + 合计，实测 >300 字）原先被 cut -c1-200 截在 direct 段名上（11-02 c1102 普查：直连段秒数和合计都读不到，没法判缓存命中）：接线检查——复制进日志的那行不得再按 200 截，且上限放得下该行
-ck "⑩ oneclick 日志里的 refresh.log 末行（含 ⏱ 分阶段用时）不按 200 字截断" '! grep -q "tail -1 \"\$OUT/logs/refresh.log\" | cut -c1-200" "$H/pack/oneclick/oneclick.sh" && grep -q "tail -1 \"\$OUT/logs/refresh.log\" | cut -c1-1200" "$H/pack/oneclick/oneclick.sh"'
+ck "⑩ oneclick 日志里的 refresh.log 末行（含 ⏱ 分阶段用时）不按 200 字截断" '! grep -q "tail -1 \"\$OUT/logs/refresh.log\" | cut -c1-200" "$H/pack/oneclick/oneclick.sh" && grep -q "tail -1 \"\$OUT/logs/refresh.log\" | s2a_clip 1200" "$H/pack/oneclick/oneclick.sh"'
 # ⑰ 目标设备架构（10-27 R13 坑 1；10-28 按维护方 A3 对齐 ops/gpu-archs 三种模式）：命令行出包原先按缺省单架构出归档与函数体动态库，
 #   缺省覆盖不到的机型装箱后才在 link_glue 报「no stub archive」。这里验它与 pack/jobs/ipa.py 同口径认设备，
 #   且只在设备架构**不在**我方真机集合（pack/our_devices.tsv）内时才 export 单架构；S2A_PSO_ARCHS_ALL=1 不被降级。

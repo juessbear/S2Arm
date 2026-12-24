@@ -15,6 +15,10 @@
     <string name="import_save_access_failed">Cierra el juego si está en marcha y comprueba que la copia de seguridad se pueda leer.</string>
     <string name="import_save_failed">No se pudo importar la partida guardada. %1$s</string>
     <string name="import_save_done">Partida guardada restaurada (%1$d archivos). Abre el juego para continuar.</string>
+    <string name="import_save_pick_file">Elegir un archivo de copia (ZIP o .s2asave)…</string>
+    <string name="import_save_pick_folder">Elegir una carpeta de partidas guardadas…</string>
+    <string name="import_save_community_summary">Se ha reconocido una partida guardada de otro emulador o herramienta para %1$s (%2$d archivos, %3$d bytes). Al confirmar, primero se hace una copia de tu partida actual y luego se coloca esta para que el juego la cargue la próxima vez que lo inicies.</string>
+    <string name="import_save_pending_done">Partida colocada para %1$s (%2$d archivos). Inicia el juego para cargarla; antes se ha hecho una copia de tu partida anterior.</string>
     <string name="export_save">Exportar partida guardada actual…</string>
     <string name="export_save_backup">Exportar copia de seguridad anterior a la restauración…</string>
     <string name="export_save_running">Procesando partidas guardadas, espera…</string>
@@ -69,11 +73,20 @@
     <string name="ldn_test_failed">No se pudo conectar a %1$s:30456 en 3 segundos, o se rechazó la conexión. Inicia el juego del relé, mantenlo en primer plano y revisa la VPN/red y el cortafuegos. Aun así puedes guardar e intentarlo más tarde.</string>
     <string name="ldn_saved">Guardado. Cierra la app por completo y vuelve a abrirla para aplicarlo.</string>
     <string name="ldn_help">Todos los jugadores deben usar el mismo relé. Mantén la app del relé en primer plano. Usa una IPv4 accesible: pública, de LAN o de una VPN configurada aparte; no se incluye ninguna VPN. El puerto TCP fijo 30456 debe ser accesible. Al alojar, se escucha en todas las interfaces de red y se abre el puerto 30456 a los equipos que puedan alcanzarlo; úsalo solo en redes de confianza. El modo manual no descubre ni elige un relé. Tras cambiar algo, cierra la app por completo y vuelve a abrirla; al volver a un juego en marcha se mantienen sus ajustes anteriores.</string>
-    <string name="fps_overlay_show">Mostrar FPS, memoria y temperatura (FPS = envíos de fotogramas correctos)</string>
-    <string name="quality_high">Alta calidad</string>
-    <string name="quality_saver">Ahorro de batería</string>
-    <string name="quality_note">Alta calidad activa el escalado espacial adaptativo a los bordes y funciones similares para una imagen más nítida.</string>
+    <string name="fps_overlay_show">Mostrar indicador de rendimiento (elige los elementos abajo; FPS = envíos de fotogramas correctos)</string>
+    <string name="scaling_filter">Calidad de imagen</string>
+    <string-array name="scaling_filter_labels">
+        <item>Estándar</item>
+        <item>Para juegos 2D</item>
+        <item>Escalado nítido</item>
+        <item>FSR</item>
+    </string-array>
+    <string name="scaling_filter_note">El escalado nítido y FSR añaden un poco de trabajo de GPU en cada fotograma, por lo que la tasa de fotogramas y el consumo de batería pueden verse ligeramente afectados.</string>
     <string name="fps_overlay_description">Envíos correctos de fotogramas del juego por segundo, no la frecuencia de actualización de la pantalla; la memoria de esta app, actualizada cada 5 segundos; la temperatura de la batería y el nivel de calor del sistema, actualizados cada segundo</string>
+    <string name="fps_overlay_fps">%1$s FPS</string>
+    <string name="fps_overlay_item_fps">FPS</string>
+    <string name="fps_overlay_item_memory">Memoria</string>
+    <string name="fps_overlay_item_temperature">Temperatura</string>
     <string name="fps_overlay_brief">%1$s FPS · %2$s</string>
     <string name="fps_overlay_thermal">Batería %1$s · Calor %2$s</string>
     <string-array name="thermal_levels">
@@ -167,6 +180,10 @@
     <string name="warm_first">\u0020+ %d de primer uso</string>
     <string name="touch_menu_edit_positions">Editar posición de los botones</string>
     <string name="touch_menu_restore_default">Restaurar disposición predeterminada</string>
+    <string name="touch_global_following">Este juego: usa el diseño predeterminado de todos los juegos</string>
+    <string name="touch_global_own">Este juego: su propio diseño</string>
+    <string name="touch_global_make">Predeterminado para todos los juegos</string>
+    <string name="touch_global_not_saved">No se guardó el diseño predeterminado</string>
     <string name="touch_menu_show_pad">Mostrar botones en pantalla</string>
     <string name="touch_menu_hide_pad">Ocultar botones en pantalla</string>
     <string name="touch_passthrough_on">Toque directo al juego: activado (toca para desactivar)</string>
@@ -202,6 +219,8 @@
     <string name="player_err_other_next">Toca \"Informar de un problema…\" en la biblioteca para subir el diagnóstico y envíanos el código que recibas.</string>
     <string name="player_err_vulkan10">La GPU de este dispositivo solo admite Vulkan 1.0, que queda fuera del rango compatible con S2Arm para Android.</string>
     <string name="player_err_vulkan10_next">Compatibles: Snapdragon 8 Gen 2 o Dimensity 9000 y posteriores con Android 14+ (Vulkan 1.1+); Adreno 6xx–7xx, serie Dimensity 8000, Turnip y Samsung Xclipse se admiten en la medida de lo posible.</string>
+    <string name="player_err_32bit">Este es un juego de 32 bits, que aún no es compatible.</string>
+    <string name="player_err_32bit_next">Reinstalarlo o cambiar de teléfono no lo soluciona.</string>
     <string name="library_game_starting">El juego todavía se está iniciando; se abrirá en un momento…</string>
     <string name="library_current_game">el juego en marcha</string>
     <string name="library_switch_title">Cambiar juego</string>
@@ -209,6 +228,8 @@
     <string name="library_switch_confirm">Cerrar e iniciar</string>
     <string name="library_switch_waiting">Cerrando %1$s…</string>
     <string name="library_switch_timeout">El juego en marcha no se cerró en 20 segundos. Espera un momento y vuelve a tocar.</string>
+    <string name="library_relaunch_waiting">Reiniciando %1$s…</string>
+    <string name="library_relaunch_timeout">%1$s pidió reiniciarse, pero la sesión anterior no se cerró en 20 segundos. Toca el juego otra vez para iniciarlo.</string>
     <string name="library_switch_cancel">Cancelar</string>
     <string name="library_delete">Eliminar juego</string>
     <string name="library_delete_cancel">Cancelar</string>
@@ -343,6 +364,7 @@
     <string name="rumble_strength_save_failed">No se pudo guardar la intensidad de vibración de este juego.</string>
     <string name="cheats_title">Trucos</string>
     <string name="cheats_import">Importar .txt</string>
+    <string name="cheats_import_any">Importar .txt / .zip</string>
     <string name="cheats_footer">Activa las entradas una por una; cada una tarda aproximadamente un segundo en aplicarse, sin necesidad de reiniciar. Los trucos pueden afectar las partidas guardadas, así que haz una copia de seguridad primero.</string>
     <string name="cheats_footer_build_id">Versión de este juego (primeros 16 dígitos del ID de compilación): %1$s. Los archivos de trucos suelen tener este nombre; archivos con otros nombres no funcionarán.</string>
     <string name="cheats_delete_file">Eliminar este archivo</string>
@@ -370,7 +392,9 @@
     <string name="cheats_shared_warn_title">Truco compartido por otro jugador</string>
     <string name="cheats_shared_warn_message">Este truco lo compartió otro jugador y S2Arm no lo ha comprobado. Podría hacer que el juego falle o dañar tu partida guardada. ¿Activarlo de todos modos?</string>
     <string name="cheats_shared_warn_on">Activar de todos modos</string>
-    <string name="cheats_footer_empty">Aún no hay archivos de trucos. Toca «Importar .txt».</string>
+    <string name="cheats_memw_warn_title">Este truco escribe en la memoria del juego</string>
+    <string name="cheats_memw_warn_message">Este truco escribe datos en la memoria del juego. Podría dañar tu partida guardada, y una partida dañada no se puede reparar. ¿Activarlo de todos modos?</string>
+    <string name="cheats_footer_empty">Aún no hay archivos de trucos. Toca «Importar .txt / .zip».</string>
     <string name="cheats_status_modifies_code">Modifica el código del juego, por lo que no puede ejecutarse al importarse en el teléfono</string>
     <string name="cheats_file_status">%1$s · %2$s</string>
     <string name="library_installed">%1$s: instalado. ¡A disfrutar!</string>
@@ -391,15 +415,27 @@
     <string name="dguard_copy">Copiar diagnóstico</string>
     <string name="dguard_go">Iniciar de todos modos</string>
     <string name="save_atomic_notice">Aviso sobre las partidas guardadas: este almacenamiento no puede guardar de forma segura; forzar el cierre mientras se guarda puede dejar una partida a medio escribir. Espera a que el juego termine de guardar antes de salir.</string>
+    <string name="pad_wait_title">Conecta los mandos</string>
+    <string name="pad_wait_body">El juego necesita %1$d mandos y hay %2$d conectados. Vuelve a conectar el mando que se desconectó y el juego continuará.</string>
+    <string name="pad_wait_cancel">Cancelar</string>
     <string name="keyboard_title">Introducir texto</string>
     <string name="keyboard_ok">Entendido</string>
     <string name="keyboard_cancel">Cancelar</string>
     <string name="keyboard_invalid">Comprueba la longitud y los caracteres permitidos</string>
     <string name="load_starting">Iniciando…</string>
+    <string name="load_restarting">Reiniciando…</string>
     <string name="settings_app_section">Ajustes de la app</string>
     <string name="settings_game_section">Ajustes del juego</string>
     <string name="controllers_title">Mandos</string>
     <string name="controllers_none">Sin mandos conectados</string>
+    <string name="assign_menu">Asignar jugadores…</string>
+    <string name="assign_title">Asignar jugadores</string>
+    <string name="assign_hint">Empezando por P1, pulsa cualquier botón en el mando de cada jugador por turnos. Los mandos que no asignes siguen conectados, pero no tendrán jugador.</string>
+    <string name="assign_waiting">Pulsa cualquier botón de un mando</string>
+    <string name="assign_restart">Volver a empezar</string>
+    <string name="assign_automatic">Volver a automático (orden de conexión)</string>
+    <string name="assign_save_failed">No se pudo guardar la asignación. Inténtalo de nuevo.</string>
+    <string name="assign_ok">Aceptar</string>
     <string name="import_game_running">%1$s se está ejecutando ahora. Sal del juego y vuelve aquí; se importará automáticamente.</string>
     <string name="import_version_mismatch">%1$s: el .s2arm y el .img se exportaron desde versiones distintas de este juego (juego base o actualización distintos). Usa un par exportado desde la misma versión.</string>
     <string name="library_image_missing_title">Faltan datos del juego</string>
@@ -419,7 +455,7 @@
     <string name="guide_settings_app">**Engranaje arriba a la derecha**: ajustes de toda la app, como calidad de imagen, conexión inalámbrica local e informar de un problema.</string>
     <string name="guide_settings_game">**Selecciona un juego y luego el botón de controles deslizantes arriba (Ajustes del juego)**: partidas guardadas, parches de la comunidad, idioma y mods de este juego.</string>
     <string name="guide_settings_ingame">**En un juego, el engranaje arriba a la izquierda** abre el menú del juego en cualquier momento: posición de los botones, trucos y más.</string>
-    <string name="guide_cheats_import">Añade archivos de trucos con **Importar .txt** en el panel de trucos; están **desactivados** por defecto.</string>
+    <string name="guide_cheats_import">Añade archivos de trucos con **Importar .txt / .zip** en el panel de trucos; están **desactivados** por defecto.</string>
     <string name="guide_cheats_ingame">En un juego: **engranaje arriba a la izquierda → Trucos**, luego activa los que quieras. Cada uno surte efecto en aproximadamente un segundo.</string>
     <string name="guide_report_where">**Engranaje arriba a la derecha → Informar de un problema** al final.</string>
     <string name="guide_report_code">Añade una frase sobre lo que ocurrió (obligatorio) y sube. Obtendrás un código corto que empieza con **D-**; pégalo en el chat del grupo o en un issue de GitHub.</string>

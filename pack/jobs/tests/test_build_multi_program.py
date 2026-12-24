@@ -51,16 +51,12 @@ class SyntheticBuildTests(unittest.TestCase):
             "extract/romfs",
         ):
             (self.repo / directory).mkdir(parents=True, exist_ok=True)
-        for name in (
-            "pack/multi_program.py",
-            "pack/roots.sh",
-            "pack/seed_root.sh",
-            "pack/orch/current.py",
-            "tools/clonedir.py",
-            "tools/plock.sh",
-            "tools/flock_hold.py",
-        ):
+        deps = subprocess.check_output([sys.executable, str(ROOT / "pack/roots_cli.py"), "deps"], text=True).split()   # 产物根实现要的文件（唯一清单）
+        for name in ("pack/multi_program.py", "pack/seed_root.sh", "tools/clonedir.py", "tools/plock.sh", "tools/flock_hold.py", *deps):
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, self.repo / name)
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)   # 产物根记来源提交号（.root_src）：假仓库也要有 HEAD
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "t"], check=True)
         (self.repo / "pack/direct_profile_input.py").write_text(
             "import json, pathlib, sys\np=pathlib.Path(sys.argv[1])\n"
             "rows=dict(line.rstrip('\\n').split('\\t',1) for line in (p/'unpack.tsv').read_text().splitlines() if '\\t' in line)\n"
@@ -71,7 +67,8 @@ class SyntheticBuildTests(unittest.TestCase):
             '#!/bin/bash\nset -e\nH=$(cd "$(dirname "$0")" && pwd); source "$H/roots.sh"\n'
             'tag=$(root_tag "$1" refresh); w=$(root_begin "$1" "$tag")\n'
             'mkdir -p "$w/shaders/direct"; printf \'keys.tsv\\n\' > "$w/shaders/direct/keys.tsv"\n'
-            'cp "$w/exefs/main.npdm" "$w/main.npdm"; cp "$w/exefs/main" "$w/main"\n'
+            # 同真刷新：安卓不铺平模块（留在 exefs/），Mac / iPhone 铺到根
+            '[ "$S2A_PACK_PLAT" = android ] || { cp "$w/exefs/main.npdm" "$w/main.npdm"; cp "$w/exefs/main" "$w/main"; }\n'
             'printf \'direct\\tfixture\\n\' > "$w/.stage_direct"; root_commit "$1" "$tag"\n',
             encoding="utf-8",
         )
@@ -156,7 +153,7 @@ class SyntheticBuildTests(unittest.TestCase):
     def current(self):
         return self.helper.current_root(Path(self.env["S2A_ROOTS"]), self.game)
 
-    def build(self):
+    def build(self, platform="macos"):
         return self.helper.build(
             extract=self.repo / "extract",
             work=self.root / "work",
@@ -164,7 +161,7 @@ class SyntheticBuildTests(unittest.TestCase):
             product=self.current(),
             game=self.game,
             source_dir=self.repo / "sources",
-            platform="macos",
+            platform=platform,
             env=self.env,
             repo=self.repo,
         )
@@ -209,6 +206,20 @@ class SyntheticBuildTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout.splitlines(), ["2", "0", "1", str(sub)])
+
+    def test_android_child_keeps_modules_in_exefs(self):
+        """安卓刷新不铺平模块：子产物根只有 exefs/main.npdm。期望手写：组装成功，programs/1/exefs/main.npdm 是序号 1 的 META-1，
+        根上没有 main.npdm（安卓出包 package.program_roots 按 exefs/ 数）。12-15 真文件出包前判据只认根上 main.npdm，安卓一律报「刷新后缺现行产物根或 main.npdm」"""
+        final = self.build("android")
+        sub = final / "programs/1"
+        self.assertEqual((sub / "exefs/main.npdm").read_bytes(), b"META-1")
+        self.assertFalse((sub / "main.npdm").exists())
+        # 负对照：判据退回只认根上 main.npdm → 安卓组装报红
+        print("【负对照开始】", flush=True)
+        self.addCleanup(print, "【负对照结束】", flush=True)
+        with patch.object(self.helper, "module_npdm", lambda root, platform: Path(root) / "main.npdm"):
+            with self.assertRaisesRegex(self.helper.BuildError, "main.npdm"):
+                self.build("android")
 
     def test_without_attach_execute_program_1_is_still_missing(self):
         current = self.current()

@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <grp.h>
 #if defined(__linux__)
 #define TAR_OPTIONS "--format pax --no-xattrs --blocking-factor=1"
 #define TAR_RENAME "--transform='s,^a.txt,x/../../逃逸.txt,'"
@@ -93,6 +94,7 @@ static void boundary_cases(const char *T) {
 
 unsigned s2a_pack_repair_modes_as(const char *docs, const char *root, unsigned self_uid); extern unsigned s2a_pack_repair_self_override; unsigned s2a_pack_repair_tree(const char *dir);
 const char *s2a_img_scan_skipped(void);
+unsigned s2a_foreign_scan_cached(const char *home, const char *key, const char *cache, uint64_t *bytes, char *line, size_t n, int *reused); int s2a_run_root_gc(const char *home, const char *run_root_env);
 unsigned s2a_foreign_scan(const char *home, uint64_t *bytes, char *line, size_t n); unsigned s2a_foreign_scan_as(const char *home, unsigned self_uid, uint64_t *bytes, char *line, size_t n);
 // 旧版电脑压缩推留下的 game.img 块（v0.5.0–0.7.x：.incoming/game.img.<号>.<块>.zst；12-09 起电脑原样直写 game.img，runtime/src/pack_apply.c zchunk_drop 只删不解）。
 //   夹具：合成单一 IMG（头 + 规律字节 + 文件尾 40 字节空目录表，长 2 × 64 KB + 5000）当电脑直写好的 game.img；另把一份内容不同的旧镜像按 64 KB 切 3 块，
@@ -161,13 +163,18 @@ static void zst_cases(const char *T) {
 //   ⑤ 放进「放这里导入」：扫描导入、导好删掉原文件
 //   ⑥ 导入文件夹里的坏 .s2arm：扫描报失败（码 ios_install_manifest_bad、原因带文件名，库界面才弹得出来）、文件留着；没改再扫 → 跳过、不报；改了再扫 → 重试、再报
 int s2a_s2arm_import(const char *proc_docs, const char *src, char *gid_out, size_t gid_n); const char *s2a_s2arm_import_code(void);
+int s2a_import_pending_for(const char *proc_docs, const char *gid); int s2a_img_scan_game(const char *proc_docs, const char *gid);
+static const char *g_s2arm_tid = "0100abcde0000000";   // s2arm.json 的 title_id（⑧ 换成别的款）
+static size_t g_s2arm_big;   // 非 0：程序库换成这么多字节的不可压数据（⑧ 拷了一半：真包多个 zstd 块，开头的块拷到了就认得出游戏号）
 static void s2arm_pack(const char *T, const char *out, const char *first, const char *bad_name) {
     char tp[1024]; snprintf(tp, sizeof tp, "%s/s2arm.tar", T); FILE *f = fopen(tp, "wb"); CHECK(f != NULL, "造 .s2arm tar 失败"); if (!f) return;
-    const char *j = "{\n \"format\": \"s2arm\",\n \"schema\": 1,\n \"title_id\": \"0100abcde0000000\",\n \"image_sha256\": \"0123456789abcdefffff\"\n}";
+    char j[256]; snprintf(j, sizeof j, "{\n \"format\": \"s2arm\",\n \"schema\": 1,\n \"title_id\": \"%s\",\n \"image_sha256\": \"0123456789abcdefffff\"\n}", g_s2arm_tid);
     tar_entry(f, first, '0', j, strlen(j));
     const char *cat = "{\"schema\": 1, \"title_id\": \"0100ABCDE0000000\", \"team\": null}";
     tar_entry(f, "program/catalogue.json", '0', cat, strlen(cat));
-    tar_entry(f, "program/S2AImages-0100ABCDE0000000.dylib", '0', "DYLIB", 5);
+    if (g_s2arm_big) { char *b = malloc(g_s2arm_big); uint32_t x = 12345; for (size_t i = 0; b && i < g_s2arm_big; i++) { x = x * 1103515245u + 12345u; b[i] = (char)(x >> 24); }
+        if (b) tar_entry(f, "program/S2AImages-0100ABCDE0000000.dylib", '0', b, g_s2arm_big); free(b); }
+    else tar_entry(f, "program/S2AImages-0100ABCDE0000000.dylib", '0', "DYLIB", 5);
     tar_entry(f, "program/Games/0100ABCDE0000000/x.txt", '0', "x", 1);
     tar_entry(f, "pack/index.tsv", '0', "shaders/a\t1\t-\n", 14);
     tar_entry(f, bad_name ? bad_name : "pack/ctl/control.nacp", '0', "N", 1);
@@ -242,6 +249,34 @@ static void s2arm_cases(const char *T) {
       CHECK(g_ser_imp_rc == 0, "⑦ 导入成功（返回 %d）", g_ser_imp_rc);
       CHECK(atomic_load(&g_ser_apply_done) && g_ser_apply_after, "⑦ 解开在导入做完之后才返回");
       unlink(fifo); unlink(src); }
+    // ⑧ 按款判待导入（12-15：点开始只等这款的新文件）。新文档根，期望手写：
+    //   导入文件夹只有 B 款的 .s2arm → 问 A：0（负对照：别的款在等导入，点 A 不等）、问 B：1；再放一份 C 款的 IMG（头 16..32 = 游戏号）→ 问 C：1
+    //   再放 A 款的 .s2arm → 问 A：1；只导 A（s2a_img_scan_game）→ 导好 1 个、A 的文件删掉、B / C 的文件原样留着、问 A：0、问 B：1
+    //   A 款拷了一半 → 问 A：1（还在拷，要等）、只导 A 导好 0 个；A 款条目路径带 ..（导入失败、记住）→ 只导一遍后问 A：0（失败的不让玩家白等）
+    { char d8[1024], A[] = "0100ABCDE0000000", B[] = "0100BBBB00000000", C[] = "0100CCCC00000000";
+      snprintf(d8, sizeof d8, "%s/s8/Documents", T); snprintf(c, sizeof c, "mkdir -p '%s/放这里导入/sub'", d8); CHECK(sh(c) == 0, "⑧ 布置文档根");
+      g_s2arm_tid = "0100bbbb00000000"; snprintf(src, sizeof src, "%s/放这里导入/sub/b.s2arm", d8); s2arm_pack(T, src, "s2arm.json", NULL); g_s2arm_tid = "0100abcde0000000";
+      CHECK(s2a_import_pending_for(d8, A) == 0, "⑧ 只有 B 款待导入：问 A 应 0（别的款在导入不让 A 等）");
+      CHECK(s2a_import_pending_for(d8, B) == 1, "⑧ 问 B 应 1（子目录里的 .s2arm 也认）");
+      { char ip[1200]; snprintf(ip, sizeof ip, "%s/放这里导入/c.img", d8); uint8_t h[136] = {0}; memcpy(h, "S2AIMG01", 8); uint32_t one = 1; memcpy(h + 8, &one, 4); memcpy(h + 16, C, 16);
+        FILE *f = fopen(ip, "wb"); if (f) { fwrite(h, 1, sizeof h, f); fclose(f); } }
+      CHECK(s2a_import_pending_for(d8, C) == 1 && s2a_import_pending_for(d8, A) == 0, "⑧ C 款 IMG：问 C 应 1、问 A 仍 0");
+      char a8[1200], b8[1200], c8[1200]; snprintf(a8, sizeof a8, "%s/放这里导入/a.s2arm", d8); snprintf(b8, sizeof b8, "%s", src); snprintf(c8, sizeof c8, "%s/放这里导入/c.img", d8);
+      s2arm_pack(T, a8, "s2arm.json", NULL);
+      CHECK(s2a_import_pending_for(d8, A) == 1, "⑧ 放进 A 款：问 A 应 1");
+      int n8 = s2a_img_scan_game(d8, A); struct stat s8;
+      CHECK(n8 == 1 && stat(a8, &s8) != 0, "⑧ 只导 A：导好 %d 个（期望 1）、A 的文件删掉", n8);
+      CHECK(stat(b8, &s8) == 0 && stat(c8, &s8) == 0, "⑧ 只导 A：B 款 .s2arm、C 款 IMG 原样留着");
+      CHECK(s2a_import_pending_for(d8, A) == 0 && s2a_import_pending_for(d8, B) == 1, "⑧ 导完：问 A 应 0、问 B 仍 1");
+      { char full[1200]; snprintf(full, sizeof full, "%s/full.s2arm", T); g_s2arm_big = 1u << 20; s2arm_pack(T, full, "s2arm.json", NULL); g_s2arm_big = 0; stat(full, &s8);
+        snprintf(c, sizeof c, "head -c %lld '%s' > '%s'", (long long)s8.st_size / 2, full, a8); sh(c); unlink(full); }
+      CHECK(s2a_import_pending_for(d8, A) == 1, "⑧ A 款拷了一半：问 A 应 1（还在拷，要等）");
+      n8 = s2a_img_scan_game(d8, A); CHECK(n8 == 0 && stat(a8, &s8) == 0, "⑧ 拷了一半：只导 A 导好 %d 个（期望 0）、文件留着", n8);
+      unlink(a8); s2arm_pack(T, a8, "s2arm.json", "pack/../evil");
+      CHECK(s2a_import_pending_for(d8, A) == 1, "⑧ A 款坏包导之前：问 A 应 1");
+      n8 = s2a_img_scan_game(d8, A);
+      CHECK(n8 == 0 && stat(a8, &s8) == 0 && s2a_import_pending_for(d8, A) == 0, "⑧ A 款坏包：导好 %d 个（期望 0）、文件留着、导失败后问 A 应 0", n8);
+      unlink(a8); unlink(b8); unlink(c8); }
 }
 // 两路同时解同一款（11-19 Duo：游戏库与资源导入闸门各起一路，后一路打开已被前一路解完删掉的 tar 回 errno 2、按失败收场）。
 //   A 解完第 1 个包时（进度回调）起 B，A 再停 300 毫秒：串行时 B 等 A 做完、见待解包已空且 .applied = 清单号 → 直接成功；
@@ -328,6 +363,21 @@ static void pair_cases(const char *T) {
     #undef S2
     #undef PLACED
 }
+// 权限类用例在 root 下（Linux 门禁以 root 跑，目录权限拦不住 root）降到 nobody 真测（12-20）：整棵临时树先交给 nobody，子进程降权后跑 fn，跑完树收回给 root。
+//   不是 root 时直接跑 fn。fn 的返回值经退出码带回（-128..126）；降不下来、还能升回 root、子进程异常 → 返回 AS_NOBODY_FAIL
+#define AS_NOBODY_FAIL (-1000)
+static int as_nobody(const char *tree, int (*fn)(void *), void *arg) {
+    if (geteuid() != 0) return fn(arg);
+    char c[1200]; snprintf(c, sizeof c, "chown -R 65534:65534 '%s'", tree); if (system(c) != 0) return AS_NOBODY_FAIL;
+    fflush(NULL); pid_t p = fork();
+    if (p == 0) { if (setgroups(0, NULL) || setgid(65534) || setuid(65534) || geteuid() != 65534 || setuid(0) == 0) _exit(255);
+                  int r = fn(arg); _exit(r < -128 || r > 126 ? 255 : r + 128); }
+    int st = 0, ok = p > 0 && waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) != 255;
+    snprintf(c, sizeof c, "chown -R 0:0 '%s'", tree); if (system(c) != 0) ok = 0;
+    return ok ? WEXITSTATUS(st) - 128 : AS_NOBODY_FAIL;
+}
+static int locked_apply(void *docs) { s2a_pack_repair_self_override = (unsigned)getuid() + 1; int r = s2a_pack_apply((const char *)docs); s2a_pack_repair_self_override = 0; return r; }
+static int migrate_one(void *g) { return s2a_pack_migrate_one((const char *)g); }
 int main(void) {
     char T[] = "/tmp/s2a_t_pack_XXXXXX"; if (!mkdtemp(T)) return 1;
     boundary_cases(T);
@@ -409,8 +459,9 @@ int main(void) {
         "cd src4 && COPYFILE_DISABLE=1 tar " TAR_OPTIONS " -cf ../docs/资源包/.incoming/3_002.tar locked/e.bin", T);
     CHECK(sh(c) == 0, "造只读目录包失败");
     { char lg[1100]; snprintf(lg, sizeof lg, "%s/host_locked.log", T); int lfd = open(lg, O_WRONLY | O_CREAT | O_TRUNC, 0644), keep = g_s2a_logfd; g_s2a_logfd = lfd;
-      s2a_pack_repair_self_override = (unsigned)getuid() + 1;   // 这条测「别人的只读目录」写失败带现场：自己的只读目录现在会被补回写权限（D-A76N）
-      CHECK(s2a_pack_apply(docs) != 0, "只读目录应判失败"); s2a_pack_repair_self_override = 0; g_s2a_logfd = keep; close(lfd);
+      // 这条测「别人的只读目录」写失败带现场：自己的只读目录现在会被补回写权限（D-A76N），按别人的目录判
+      { int r = as_nobody(T, locked_apply, docs); CHECK(r != AS_NOBODY_FAIL, "只读目录：root 下降到 nobody 失败"); CHECK(r != 0, "只读目录应判失败"); }
+      g_s2a_logfd = keep; close(lfd);
       snprintf(c, sizeof c, "tail -1 %s/docs/unpack.log | grep -q '返回 -4.*现场：建临时文件 .*/资源包/locked/e.bin.part：errno 13'", T); CHECK(sh(c) == 0, "失败行应含「返回 -4」与建临时文件现场（errno 13）");
       snprintf(c, sizeof c, "grep -q '资源包收推送：失败.*现场：建临时文件 .*locked/e.bin.part：errno 13' %s", lg); CHECK(sh(c) == 0, "host 日志的失败行也应带现场（errno 原文）"); }
     snprintf(c, sizeof c, "cd %s && chmod 0755 docs/资源包/locked && rm -rf docs/资源包/locked docs/资源包/.incoming/*.tar", T); sh(c);
@@ -720,6 +771,7 @@ int main(void) {
             snprintf(qc, sizeof qc, "test ! -e '%s/.transfer'", qr); CHECK(sh(qc) == 0, "解开成功后 .transfer 已删");
             CHECK(s2a_game_install_state(pd, "0100FD70134FA000") == 1, "解开后 → 1 就绪"); } }
     }
+    // 取文件长 / 修改时间先试 GNU stat -c、不行再 BSD stat -f（12-20）：GNU 的 stat -f 是「文件系统状态」，%z 不认也退 0，原先 BSD 在前时 Linux 上取到「?」不走后备
     // ⑬ 单一 IMG v1（资源包根 game.img，pack/img.py 写）：exefs / ctl 等小文件一次性解到资源包根。夹具现造（不含 RomFS 段，不要 dotnet），期望 = 夹具文件本身：
     //   a 应用前导入状态 = 待导入（IMG 到了、小文件没解）；b s2a_pack_apply 成功、小文件逐字节同夹具、romfs.list 不解、.applied = manifest 的 index_sha256；
     //   c 解出的文件没被「清掉不在 index.tsv 里的旧文件」删掉，应用后状态就绪；d 再应用一次不重写（修改时间不变）；e 格式号 9 → 解包失败、原因带「格式号」
@@ -728,7 +780,7 @@ int main(void) {
       snprintf(c, sizeof c, "mkdir -p '%s/src' '%s/shaders/direct' && head -c 5000 /dev/urandom > '%s/src/npdm' && printf NACP > '%s/src/nacp' && printf k > '%s/shaders/direct/keys.tsv'"
                " && printf 'exefs/main.npdm\t%s/src/npdm\nctl/control.nacp\t%s/src/nacp\n' > '%s/src/others.tsv'"
                " && python3 '%s/pack/img.py' build - '%s/src/others.tsv' '%s/game.img' --gid 0100abcd00000000 --pack-id img123 > /dev/null"
-               " && printf 'game.img\t%%s\tx\nshaders/direct/keys.tsv\t1\tx\n' $(stat -f %%z '%s/game.img' 2>/dev/null || stat -c %%s '%s/game.img') > '%s/index.tsv'"
+               " && printf 'game.img\t%%s\tx\nshaders/direct/keys.tsv\t1\tx\n' $(stat -c %%s '%s/game.img' 2>/dev/null || stat -f %%z '%s/game.img') > '%s/index.tsv'"
                " && printf '{\"version\":3,\"format\":\"img\",\"imgFile\":\"game.img\",\"index_sha256\":\"img123\"}' > '%s/manifest.json'",
                D, G, D, D, G, D, D, D, R, D, G, G, G, G, G); CHECK(sh(c) == 0, "⑬ 造 IMG 夹具");
       CHECK(s2a_import_state(D) == 1, "⑬a 应用前 → 待导入（状态 %d）", s2a_import_state(D));
@@ -738,7 +790,7 @@ int main(void) {
       CHECK(s2a_import_state(D) == 0, "⑬c 应用后 → 就绪（状态 %d，解出的文件没被清旧文件删掉）", s2a_import_state(D));
       snprintf(c, sizeof c, "touch -t 202001010000 '%s/exefs/main.npdm'", G); sh(c);
       CHECK(s2a_pack_apply(D) == 0, "⑬d 再应用一次成功");
-      snprintf(c, sizeof c, "test \"$(stat -f %%m '%s/exefs/main.npdm' 2>/dev/null || stat -c %%Y '%s/exefs/main.npdm')\" = \"$(date -j -f %%Y%%m%%d%%H%%M%%S 20200101000000 +%%s 2>/dev/null || date -d 2020-01-01T00:00 +%%s)\"", G, G);
+      snprintf(c, sizeof c, "test \"$(stat -c %%Y '%s/exefs/main.npdm' 2>/dev/null || stat -f %%m '%s/exefs/main.npdm')\" = \"$(date -j -f %%Y%%m%%d%%H%%M%%S 20200101000000 +%%s 2>/dev/null || date -d 2020-01-01T00:00 +%%s)\"", G, G);
       CHECK(sh(c) == 0, "⑬d 已在且长度对的不重写（修改时间不变）");
       snprintf(c, sizeof c, "printf '\\011' | dd of='%s/game.img' bs=1 seek=8 conv=notrunc 2>/dev/null && rm -rf '%s/exefs' && printf '' > '%s/.applied'", G, G, G); sh(c);
       CHECK(s2a_pack_apply(D) == 0, "⑬e 格式号 9（维护者 11-17：版本号不认不再整个拒绝）→ 打一行后按格式 1 照常解开");
@@ -746,7 +798,7 @@ int main(void) {
       //   机上旧的那份原先按「长度对就跳过」留着，宿主照读旧 NACP。期望 = 新夹具文件本身：同长度不同内容要换成新内容，.applied = 新清单号
       snprintf(c, sizeof c, "printf NACQ > '%s/src/nacp2' && printf 'exefs/main.npdm\t%s/src/npdm\nctl/control.nacp\t%s/src/nacp2\n' > '%s/src/others2.tsv'"
                " && python3 '%s/pack/img.py' build - '%s/src/others2.tsv' '%s/game.img' --gid 0100abcd00000000 --pack-id img124 > /dev/null"
-               " && printf 'game.img\t%%s\tx\nshaders/direct/keys.tsv\t1\tx\n' $(stat -f %%z '%s/game.img' 2>/dev/null || stat -c %%s '%s/game.img') > '%s/index.tsv'"
+               " && printf 'game.img\t%%s\tx\nshaders/direct/keys.tsv\t1\tx\n' $(stat -c %%s '%s/game.img' 2>/dev/null || stat -f %%z '%s/game.img') > '%s/index.tsv'"
                " && printf '{\"version\":3,\"format\":\"img\",\"imgFile\":\"game.img\",\"index_sha256\":\"img124\"}' > '%s/manifest.json'",
                D, D, D, D, R, D, G, G, G, G, G); CHECK(sh(c) == 0, "⑬g 造同长度新 IMG 夹具");
       CHECK(s2a_pack_apply(D) == 0, "⑬g 应用新 IMG 成功");
@@ -759,7 +811,7 @@ int main(void) {
       CHECK(s2a_import_state(D) == 1, "⑬h 没有按内容解过的标记 → 待导入（状态 %d）", s2a_import_state(D));
       CHECK(s2a_pack_apply(D) == 0, "⑬h 首启再解一遍成功");
       snprintf(c, sizeof c, "cmp -s '%s/src/nacp2' '%s/ctl/control.nacp' && test \"$(cat '%s/.img_extracted')\" = img124"
-               " && test \"$(stat -f %%m '%s/exefs/main.npdm' 2>/dev/null || stat -c %%Y '%s/exefs/main.npdm')\" = \"$(date -j -f %%Y%%m%%d%%H%%M%%S 20200101000000 +%%s 2>/dev/null || date -d 2020-01-01T00:00 +%%s)\"",
+               " && test \"$(stat -c %%Y '%s/exefs/main.npdm' 2>/dev/null || stat -f %%m '%s/exefs/main.npdm')\" = \"$(date -j -f %%Y%%m%%d%%H%%M%%S 20200101000000 +%%s 2>/dev/null || date -d 2020-01-01T00:00 +%%s)\"",
                D, G, G, G, G);
       CHECK(sh(c) == 0, "⑬h 旧 ctl 被纠正、标记 = img124、内容相同的 main.npdm 没重写");
       CHECK(s2a_import_state(D) == 0, "⑬h 纠正后就绪（状态 %d）", s2a_import_state(D));
@@ -774,7 +826,7 @@ int main(void) {
             char D8[1300], G8[1400]; snprintf(D8, sizeof D8, "%s/img_docs8_%d", T, v); snprintf(G8, sizeof G8, "%s/资源包", D8);
             snprintf(c, sizeof c, "mkdir -p '%s' && : > '%s/src/empty' && printf 'exefs/main.npdm\t%s/src/npdm\nctl/control.nacp\t%s/src/nacp\n%s\t%s/src/empty\n' > '%s/src/others_bad%d.tsv'"
                      " && python3 '%s/pack/img.py' build - '%s/src/others_bad%d.tsv' '%s/game.img' --gid 0100abcd0000000a --pack-id img8 > /dev/null"
-                     " && printf 'game.img\t%%s\tx\n' $(stat -f %%z '%s/game.img' 2>/dev/null || stat -c %%s '%s/game.img') > '%s/index.tsv'"
+                     " && printf 'game.img\t%%s\tx\n' $(stat -c %%s '%s/game.img' 2>/dev/null || stat -f %%z '%s/game.img') > '%s/index.tsv'"
                      " && printf '{\"version\":3,\"format\":\"img\",\"imgFile\":\"game.img\",\"index_sha256\":\"img8\"}' > '%s/manifest.json'",
                      G8, D, D, D, bad8[v], D, D, v, R, D, v, G8, G8, G8, G8, G8);
             int built = sh(c) == 0;
@@ -885,7 +937,7 @@ int main(void) {
         CHECK(s2a_img_scan(Di) == 1, "⑭i 认领");
         char gi[1500]; snprintf(gi, sizeof gi, "%s/games/0100ABCD0000000C", Di);
         CHECK(s2a_pack_apply(gi) == 0, "⑭i 解开（%s）", s2a_pack_apply_failure());
-        snprintf(c, sizeof c, "set -e; g='%s/资源包'; s=$(stat -f %%z \"$g/game.img\"); test \"$s\" -lt %lld"
+        snprintf(c, sizeof c, "set -e; g='%s/资源包'; s=$(stat -c %%s \"$g/game.img\" 2>/dev/null || stat -f %%z \"$g/game.img\"); test \"$s\" -lt %lld"
                  " && python3 '%s/pack/img.py' ls \"$g/game.img\" | sort | cmp -s - '%s/orig.ls'"
                  " && python3 -c \"import sys,struct;b=open(sys.argv[1],'rb').read();sys.exit(0 if struct.unpack_from('<Q',b,128)[0]==len(b) else 1)\" \"$g/game.img\""
                  " && grep -q \"^game.img\t$s\t\" \"$g/index.tsv\" && grep -q '^shaders/a.metallib\t18\t-' \"$g/index.tsv\""
@@ -1246,7 +1298,7 @@ int main(void) {
         //   不留挪开的 .s2a-old-* 副本、旧位置那份也在、返回 -2（新位置此时是上一步换进来的那份：只有待解包、没有清单）。原先先删新位置再改名：这一步失败新位置就没了
         snprintf(c, sizeof c, "set -e; mkdir -p '%s/资源包'; printf '{\"index_sha256\": \"q7\"}' > '%s/资源包/manifest.json'; chmod 555 '%s'", G1, G1, G1);
         CHECK(sh(c) == 0, "⑮⑧c 造：旧位置清单 q7、上级只读");
-        int r8 = s2a_pack_migrate_one(G1);
+        int r8 = as_nobody(base, migrate_one, G1); CHECK(r8 != AS_NOBODY_FAIL, "⑮⑧c root 下降到 nobody 失败");
         snprintf(c, sizeof c, "chmod 755 '%s'; test -s '%s/.incoming/1_000.tar' && test ! -e '%s/manifest.json' && ! ls -d '%s'.s2a-old-* >/dev/null 2>&1 && grep -q q7 '%s/资源包/manifest.json'", G1, N1, N1, N1, G1);
         CHECK(r8 == -2 && sh(c) == 0, "⑮⑧c 第二步改名失败：返回 -2（实际 %d）、新位置原样（待解包在、没有清单）、没留挪开的副本、旧位置在", r8);
         snprintf(c, sizeof c, "rm -rf '%s/资源包'", G1); sh(c);
@@ -1289,6 +1341,35 @@ int main(void) {
       char want[64]; snprintf(want, sizeof want, "属主 uid %u", (unsigned)getuid());
       CHECK(n0 == 0 && b0 == 0, "清点：全是自己的 → 0 个、0 字节（实际 %u、%llu）", n0, (unsigned long long)b0);
       CHECK(n1 == 4 && b1 >= 4096 && strstr(l1, want) && strstr(l1, "4 个"), "清点：把自己当外人 → 4 个、≥4096 字节、读数行带属主（实际 %u、%llu「%s」）", n1, (unsigned long long)b1, l1); }
+    { // 外来条目清点按装机代次沿用（12-15：87 万个文件时每次启动整棵遍历十几秒）。期望手写：
+      //   手写缓存「K1 / 7 8192 / X」→ 用 K1 调：返回 7、8192 字节、读数行 X、沿用 = 1（不扫：样本树里全是自己的，真扫只会是 0）；
+      //   换 K2 调：真扫 → 0 个、0 字节、沿用 = 0，缓存文件改成「K2 / 0 0 / 读数行」；再用 K2 调：沿用 = 1、0 个；缓存文件不存在：真扫、沿用 = 0
+      char F[1200], C[1300], buf[4096]; snprintf(F, sizeof F, "%s/foreign_cached", T); snprintf(C, sizeof C, "%s/cache.txt", F);
+      snprintf(c, sizeof c, "mkdir -p '%s/a' && printf 'K1\\n7 8192\\nX\\n' > '%s'", F, C); CHECK(sh(c) == 0, "造缓存样本");
+      uint64_t b = 0; char l[1600]; int ru = -1; unsigned n = s2a_foreign_scan_cached(F, "K1", C, &b, l, sizeof l, &ru);
+      CHECK(n == 7 && b == 8192 && !strcmp(l, "X") && ru == 1, "清点沿用：同 key 读缓存 7 / 8192 / X（实际 %u / %llu /「%s」/ 沿用 %d）", n, (unsigned long long)b, l, ru);
+      n = s2a_foreign_scan_cached(F, "K2", C, &b, l, sizeof l, &ru);
+      CHECK(n == 0 && b == 0 && ru == 0, "清点沿用：换 key 真扫 0 / 0 / 不沿用（实际 %u / %llu / %d）", n, (unsigned long long)b, ru);
+      FILE *cf = fopen(C, "r"); size_t got = cf ? fread(buf, 1, sizeof buf - 1, cf) : 0; buf[got] = 0; if (cf) fclose(cf);
+      CHECK(!strncmp(buf, "K2\n0 0\n", 7), "清点沿用：缓存改记 K2 与 0 0（实际「%.40s」）", buf);
+      n = s2a_foreign_scan_cached(F, "K2", C, &b, l, sizeof l, &ru); CHECK(n == 0 && ru == 1, "清点沿用：再用 K2 沿用（实际 %u / %d）", n, ru);
+      unlink(C); n = s2a_foreign_scan_cached(F, "K2", C, &b, l, sizeof l, &ru); CHECK(n == 0 && ru == 0, "清点沿用：没缓存文件 → 真扫（实际 %u / %d）", n, ru);
+      snprintf(c, sizeof c, "rm -rf '%s'", F); sh(c); }
+    { // 手机出包旧运行根清理（12-15：14 个旧根 30.5 GB 没人删）。期望手写：<H>/Library/Caches/S2Arm 下 run（缺省根）、run_a、run_b/x/f、run_c（普通文件）、other：
+      //   本进程根给相对 Library/Caches/S2Arm/run_b → 删 run_a 一个，其余都在；给绝对路径且带结尾斜杠的 run_b/ → 一个不删；不给 → 删 run_b，run / run_c / other 在；
+      //   没有这个目录 → 0、不崩
+      char H[1200], S[1300], p[1500]; snprintf(H, sizeof H, "%s/rr_home", T); snprintf(S, sizeof S, "%s/Library/Caches/S2Arm", H);
+      snprintf(c, sizeof c, "mkdir -p '%s/run' '%s/run_a/q' '%s/run_b/x' '%s/other' && echo f > '%s/run_b/x/f' && echo f > '%s/run_a/q/f' && echo c > '%s/run_c'", S, S, S, S, S, S, S);
+      CHECK(sh(c) == 0, "造运行根样本");
+      struct stat st; int k = s2a_run_root_gc(H, "Library/Caches/S2Arm/run_b");
+      #define RR_HAS(nm) (snprintf(p, sizeof p, "%s/%s", S, nm), !lstat(p, &st))
+      CHECK(k == 1 && !RR_HAS("run_a") && RR_HAS("run_b/x/f") && RR_HAS("run") && RR_HAS("run_c") && RR_HAS("other"), "旧运行根：相对根 run_b → 只删 run_a（删 %d）", k);
+      snprintf(p, sizeof p, "%s/run_b/", S); char abs_b[1500]; snprintf(abs_b, sizeof abs_b, "%s", p);
+      k = s2a_run_root_gc(H, abs_b); CHECK(k == 0 && RR_HAS("run_b/x/f"), "旧运行根：绝对路径带斜杠的 run_b/ → 不删（删 %d）", k);
+      k = s2a_run_root_gc(H, NULL); CHECK(k == 1 && !RR_HAS("run_b") && RR_HAS("run") && RR_HAS("run_c") && RR_HAS("other"), "旧运行根：不给根 → 删 run_b，run / run_c / other 在（删 %d）", k);
+      #undef RR_HAS
+      snprintf(c, sizeof c, "rm -rf '%s'", H); sh(c);
+      CHECK(s2a_run_root_gc(H, NULL) == 0, "旧运行根：目录不在 → 0"); }
     { // 资源包里 App 自己的、缺写权限的目录 / 文件补回属主读写（D-A76N）。期望手写：
       //   文档根 D（0555）、资源包根 R 下子目录 s（0555）、文件 s/f（0444）、文件 g（0644）→ 按真 uid 补 3 个（D、s、s/f），D / s 变 0755、s/f 变 0644、g 不动；
       //   补完后在 s 里能建文件；把「自己」当成别的 uid 再跑 → 一个都不补

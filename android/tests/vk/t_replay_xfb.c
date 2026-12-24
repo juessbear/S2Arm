@@ -6,6 +6,7 @@
 //   段 2：Begin（从头写）→ 画 3..5 → Pause；段 3：Resume → 画 0..2（跨命令段从段 2 停下处接着写）
 //   段 4：End → DrawTransformFeedback（计数地址 = 控制缓冲槽 0，步长 16）：画 96 / 16 = 6 个点（xfb_points.vert：第 i 个点落在第 i 列）
 #include "rp_exec.h"
+#include "vk_die.h"
 #include "replay_pass_barrier_fixture.h"
 #include "replay_single_layer_fixture.h"
 #include "rp_state.h"
@@ -33,7 +34,8 @@ VkResult nvn_plat_vk_surface_create(VkInstance i,void *w,VkSurfaceKHR *s){(void)
 int nvn_plat_window_size(void *w,uint32_t *x,uint32_t *y){(void)w;(void)x;(void)y;return 0;}
 void nvn_plat_safepoint(void){}
 int nvn_plat_flag(const char *n,int d){(void)n;return d;}
-void nvn_plat_log(int l,const char *c,const char *s){(void)l;fprintf(stderr,"[%s] %s\n",c?c:"",s?s:"");}
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
+void nvn_plat_log(int l,const char *c,const char *s){(void)l;s2a_test_logf("[%s] %s\n",c?c:"",s?s:"");}
 // 独立夹具没有平台抓帧目录。
 const char *nvn_plat_dir(int which) { (void)which; return NULL; }
 static void done(void *u,const nvn_gpu_done *d){(void)u;(void)d;}
@@ -87,6 +89,7 @@ int rp_shader_resolve_compute(const struct rp_prog **out) { *out = NULL; return 
 int rp_depth_zero(void){return 0;}int rp_origin_lower_left(void){return 1;}
 uint64_t rp_frame(void){return 1;}   // 固定帧号，与其他独立回放夹具一致
 void rp_perf_add(int i,uint64_t n){(void)i;(void)n;}uint64_t rp_seg_serial(void){return serial;}
+int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）
 uint64_t rp_sub_serial(void){return serial;}uint64_t rp_sub_fence(void){return 1;}
 int rp_fence_done(uint64_t f){(void)f;return 1;}
 nvn_gpu_cmd rp_xfer_cmd(uint64_t *last){rp_pass_flush(active);*last=serial;return active;}
@@ -115,6 +118,7 @@ nvn_gpu_view rp_view_by_id_decl(int i,uint8_t t,uint8_t k,int e,nvn_gpu_cmd c,te
 nvn_gpu_view rp_view_by_ubo_handle_decl(int i,uint8_t t,uint8_t k,nvn_gpu_cmd c,tex_t *o){return rp_view_by_id_decl(i,t,k,0,c,o);}   // 夹具不另判「没登记」：同 rp_view_by_id_decl 替身
 void rp_decl_probe_begin(void){} int rp_decl_probe_end(void){return 0;}
 nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c,int samp,int base,uint32_t n,uint8_t dtt,uint8_t dcls,const char **why){(void)c;(void)samp;(void)base;(void)n;(void)dtt;(void)dcls;if(why)*why="pool_table_unresolved";return NULL;}   // 本夹具不出整池数组
+nvn_gpu_buf rp_pool_mark_buf(void){return NULL;} void rp_pool_unmarked_note(void){}   // 本夹具不出整池数组：已读标记缓冲没有
 nvn_gpu_samp rp_samp_by_id(int i){(void)i;return NULL;}
 nvn_gpu_samp rp_samp_for_tex(int sid,int tid){(void)tid;return rp_samp_by_id(sid);}
 nvn_gpu_samp rp_samp_or_default(int sid, int tid) { return rp_samp_for_tex(sid, tid); }   // 同 rp_samp_for_tex：替身不给默认采样器（产品 rp_res.c 没登记的号绑默认采样器）
@@ -133,6 +137,7 @@ int rp_pass_parked(void){return 0;}void rp_pass_prepare_draw(nvn_gpu_cmd c,uint3
 void rp_pass_force_feedback(void) {}   // 高级混合每笔强制重拍（rp_draw.c）：本夹具不链 rp_pass.c，同 rp_pass_prepare_draw 补桩
 static void pass(nvn_gpu_cmd c,int clear){nvn_gpu_pass_desc p={0};p.ncolor=1;p.color[0].view=target_view;p.color[0].load=clear?NVN_GPU_LOAD_CLEAR:NVN_GPU_LOAD_LOAD;p.color[0].store=NVN_GPU_STORE_STORE;p.color[0].clear.f[3]=1;p.w=p.h=64;p.layers=1;nvn_gpu_pass_begin(c,&p);pass_open=1;}
 int rp_pass_begin(nvn_gpu_cmd c){if(!pass_open)pass(c,0);return 1;}void rp_pass_flush(nvn_gpu_cmd c){if(pass_open){nvn_gpu_pass_end(c);pass_open=0;}}
+void rp_pass_flush_for(nvn_gpu_cmd c,const tex_t*const*texs,int ntex,const uint64_t*spans,int nspan,const rp_pass_read*reads,int nread){(void)texs;(void)ntex;(void)spans;(void)nspan;(void)reads;(void)nread;rp_pass_flush(c);}   // 替身：按资源落地不在这里测，一律整体落地（同旧行为）
 
 static void tf_state(int what){p_tf_state s={what,0,(uint64_t)(uintptr_t)(guest+CTL_OFF)};REQUIRE(rp_state_op(OP_TF_STATE,&s,sizeof s));}
 static void use(struct rp_prog *p){cur=p;rp_pso_dirty=1;for(int i=0;i<6;i++)rp_args_dirty[i]=1;}
@@ -198,7 +203,7 @@ int main(int argc,char **argv){
  if(emitted!=8||skipped||tf_reg<3){fprintf(stderr,"FAIL: draws emitted %u (want 8), transform_feedback_active skips %u, writeback registrations %u (want >= 3)\n",emitted,skipped,tf_reg);bad++;}
  rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prognx.sh[0]);nvn_gpu_shader_release(prog7.sh[0]);nvn_gpu_shader_release(prog9.sh[0]);nvn_gpu_shader_release(progp.sh[0]);nvn_gpu_buf_release(pb,NULL,NULL);nvn_gpu_shader_release(prog7.sh[1]);nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);
  int t=atomic_load(&retired)+1;nvn_gpu_buf_release(rb,retirement,NULL);struct timespec pause={0,1000000};for(int i=0;i<5000&&atomic_load(&retired)<t;i++)nanosleep(&pause,NULL);
- GPU(nvn_gpu_close(5000000000ull,&err));REQUIRE(!s2a_vk_device_destroy(&d,1));
+ GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));REQUIRE(!s2a_vk_device_destroy(&d,1));
  printf("%s replay transform feedback: %u bad entries, draws %u, writeback registrations %u, Begin/End calls %u with null counter buffers %u, unbound counter slots %u\n",bad?"FAIL":"PASS",bad,emitted,tf_reg,tf_ctr_calls,tf_ctr_null,tf_ctr_unbound);
  return bad?1:0;
 }

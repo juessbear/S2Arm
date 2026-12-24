@@ -6,11 +6,12 @@
 #   ⑤ 树外往 --watch 目录里不停新建文件 → 不杀、跑完退 0；⑥ 树外往命令的日志（标准输出重定向的文件）追加 → 不杀、退 0；
 #   ⑦ 树里有个叫 metal 的子进程活着（编译子进程）→ 不杀、退 0；
 #   ⑧ 反证：盯着目录和日志、但都没人写，树里只有 sleep（不是编译器）→ 照样停、退 124
-#   ⑧b 卡住的 sh → sleep 两层：停之前给树里两个进程都抓了调用栈，写进被盯目录 nostall_stacks.<进程号>.log、红行写明路径；sleep 那段停在 nanosleep（11-02 无主之地3 抽取卡死只剩一行红）
+#   ⑧c 没有被盯目录时栈写进 S2A_NOSTALL_STACKS_DIR（门禁步级）；⑧b 卡住的 sh → sleep 两层：停之前给树里两个进程都抓了调用栈，写进被盯目录 nostall_stacks.<进程号>.log、红行写明路径；sleep 那段停在 nanosleep（11-02 一款大型 3D 游戏 抽取卡死只剩一行红）
 #   ⑩ 11-04 巫师3 c1104_w3astc 现场（抽取工作进程整 600 秒停在 mmap 缺页读、CPU 不涨、没写输出，被误杀）：树内 CPU 不涨、没人写、无编译器，
 #     只有磁盘读字节在涨 → 不杀、退 0；⑩反：读写字节停在一个非零值不动（不是「有过读」就算）→ 照样停，发停时刻 = 最后一次涨（0.5）+ 2 = 2.5
 #     ⑩ 读数来源（真进程）：子进程用 F_NOCACHE（绕过页缓存，次次真读盘）读回 8 MB，读数之间磁盘读写字节涨 ≥ 8 MB
 #   ⑪ #1560：编译子进程一直活着、CPU 一直涨，但产出（被盯路径 / 日志 / S2A_PROGRESS 出包进度）连续 窗口 × 6 秒不动 → 照样停（在动不等于在前进）
+#   ⑭ 12-16 D-N2YW（Mac 出包收尾一小时没产出，玩家取消 / 退出时一份栈都没有）：进程在忙、产出连续一个窗口不动 → 先抓一次栈、不停；产出前进后的下一段停顿再抓；一次运行至多 3 份
 #   ⑨ 10-31 符文工房5 现场：盯外层目录，写入落在其下一层平铺 2 万个文件的 b-x/ 里 → 不杀、退 0；算一次目录指纹 stat < 100 次（只看目录自身与前 64 项，不随文件数涨；旧版逐个 stat 2 万个文件）
 # 怎么测（11-02 合入线：main 无缓存全套 361 步并发、gate-host 负载 20+ 时 ②⑤⑧ 反复红——② 忙循环 2 秒窗口里没拿到 CPU 被判挂死、⑤ 喂文件进程 2 秒没被调度、
 #   ⑧ 停树 + 抓栈用了 11–17 秒超「< 10 秒」）：判挂死本来就按墙钟窗口，真进程 + 2 秒窗口 = 赌调度。拆成两半：
@@ -38,10 +39,21 @@ ck "⑧ 反证（真进程）：盯着目录和日志但没人写、无编译器
 #   （12-07 墙钟判据清单第 58 项：原窗口 2 秒、每秒写一行，进程树停 2 秒就把正例当挂死杀掉；窗口 4 秒容停 3 秒）
 o=$(env -u S2A_PROGRESS python3 "$H/tools/nostall.py" --watch "$T/out" 4 -- sh -c 'i=0; while [ $i -lt 26 ]; do echo "$(date +%s)	x	$i	26" >> "$S2A_PROGRESS"; sleep 1; i=$((i+1)); done' 2>&1 >> "$T/log"); r12=$?
 ck "⑫ 没设 S2A_PROGRESS、子进程只写出包进度 26 秒（窗口 4）→ rc=${r12}（0）" '[ $r12 = 0 ]'
+# ⑮d 真进程：调用方给了 S2A_PROGRESS → 子进程看到的是看门狗自己那份（不是调用方的），S2A_PROGRESS_WAIT = 调用方那份 + .wait（内存准入排队行照旧写在调用方旁边）；
+#   子进程写的进度行退出前抄进调用方那份
+: > "$T/up15.tsv"
+o=$(S2A_PROGRESS="$T/up15.tsv" python3 "$H/tools/nostall.py" 20 -- sh -c 'printf "%s|%s\n" "$S2A_PROGRESS" "$S2A_PROGRESS_WAIT"; printf "1\ty\t1\t1\n" >> "$S2A_PROGRESS"' 2> /dev/null); r15=$?
+ck "⑮d 子进程的进度文件 ${o%%|*}（不是调用方的）、排队文件 ${o#*|}（= 调用方 .wait）、调用方收到 $(wc -l < "$T/up15.tsv" | tr -d ' ') 行（1）" '[ $r15 = 0 ] && [ "${o%%|*}" != "$T/up15.tsv" ] && [ "${o#*|}" = "$T/up15.tsv.wait" ] && [ "$(cat "$T/up15.tsv")" = "$(printf "1\ty\t1\t1")" ]'
 rm -f "$T/out"/nostall_stacks.*.log; mkdir "$T/st"
 o=$(python3 "$H/tools/nostall.py" --watch "$T/st" 2 -- sh -c "sleep 30; true" 2>&1); r8b=$?   # 「; true」让 sh 不直接 exec 成 sleep：树里两个进程
 SF=$(ls "$T/st"/nostall_stacks.*.log 2> /dev/null | head -1)
 ck "⑧b 停前抓栈：rc=${r8b}、${SF:-没写}，进程段 $(grep -c '^== 进程' "${SF:-/dev/null}") 个" '[ $r8b = 124 ] && [ -n "$SF" ] && grep -qF "$SF" <<< "$o" && [ "$(grep -c "^== 进程" "$SF")" = 2 ] && grep -q "（sh，" "$SF" && grep -q "（sleep，" "$SF" && grep -q "nanosleep" "$SF"'
+# ⑧c 12-15 没有被盯目录（门禁步级只盯日志）、给了 S2A_NOSTALL_STACKS_DIR → 栈写进那个目录、红行写明路径；目录里旧的只留最近 20 份（先放 25 份假的）
+#   反证（旧实现）：没目录就不抓，目录里一份新栈都没有
+mkdir -p "$T/kd"; for i in $(seq 1 25); do : > "$T/kd/nostall_stacks.old$i.log"; done
+o=$(S2A_NOSTALL_STACKS_DIR="$T/kd" python3 "$H/tools/nostall.py" 2 -- sh -c "sleep 30; true" 2>&1); r8c=$?
+KF=$(ls "$T/kd"/nostall_stacks.*.log 2> /dev/null | grep -v '/nostall_stacks.old' | head -1); KN=$(ls "$T/kd"/nostall_stacks.*.log | wc -l | tr -d ' ')
+ck "⑧c 无被盯目录、给了栈目录：rc=${r8c}（124）、新栈 ${KF:-没写}、目录里共 ${KN} 份（20）" '[ $r8c = 124 ] && [ -n "$KF" ] && grep -qF "$KF" <<< "$o" && grep -q "（sleep" "$KF" && [ "$KN" = 20 ]'
 printf '#include <unistd.h>\nint main(int c,char**v){sleep(c>1?atoi(v[1]):6);return 0;}\n' | cc -include stdlib.h -x c - -o "$T/metal"   # 拷系统 sleep 会因签名被杀，现编一个叫 metal 的
 mkdir -p "$T/ms/b-x"; python3 -c "import os,sys; [open(os.path.join(sys.argv[1], f'k{i}_b.json'), 'w').close() for i in range(20000)]" "$T/ms/b-x"
 python3 - "$H/tools" "$T" <<'PY'
@@ -126,7 +138,7 @@ class FakeProc:
         Clock.t = nt; self.polls += 1; self.work(self.polls)
         raise subprocess.TimeoutExpired('fake', timeout)
 
-def run(args, exit_at, work=lambda k: None, cpu=lambda t: 0.0, names=('sleep',), stdout_log=None, io=lambda t: 0):
+def run(args, exit_at, work=lambda k: None, cpu=lambda t: 0.0, names=('sleep',), stdout_log=None, io=lambda t: 0, shots=None):
     """→ (退出码, 假进程, 标准错误)。cpu(t)：假时刻 t 时整棵树的 CPU 秒；io(t)：假时刻 t 时根进程的磁盘读写字节；names：树里各进程名；stdout_log：把标准输出临时接到这个文件（看门狗会盯它）"""
     Clock.t = 0.0
     p = FakeProc(exit_at, work)
@@ -141,7 +153,7 @@ def run(args, exit_at, work=lambda k: None, cpu=lambda t: 0.0, names=('sleep',),
     try:
         if stdout_log:
             sys.stdout.flush(); lf = os.open(stdout_log, os.O_WRONLY | os.O_APPEND); os.dup2(lf, 1); os.close(lf)
-        N.tree, N.diskio, N.stacks = tree, diskio, (lambda t, dest: None)   # 抓栈由真进程 ⑧b 证
+        N.tree, N.diskio, N.stacks = tree, diskio, (lambda t, dest: (shots.append((Clock.t, os.path.basename(dest), p.term_at)) if shots is not None else None))   # 真抓栈由真进程 ⑧b 证；shots 记「何时、写哪份、当时停没停」
         subprocess.Popen, time.time, os.kill = (lambda cmd: p), (lambda: Clock.t), kill
         sys.argv, sys.stderr = ['nostall.py', *args, '--', 'fake'], errf
         rc = N.main()
@@ -163,6 +175,10 @@ def append(path):
     def w(k):
         with open(path, 'a') as f: f.write(f'{k}\n')
     return w
+def _thrash_line():
+    with open(os.environ['S2A_PROGRESS'], 'a') as f: f.write('30\t抽取·S2Arm\t146\t147\n')
+def own_line(k, total=99):   # 子进程按出包进度协议写一行：写进它看到的 S2A_PROGRESS（看门狗给它的那份自己的文件，main() 起子进程前设好）
+    with open(os.environ['S2A_PROGRESS'], 'a') as f: f.write(f'{k}\tx\t{k}\t{total}\n')
 
 # 期望（按规则：每 0.5 秒看一次、连续 2 秒一条进展都没有才判挂死）：跑 4 秒的命令要被看 7 次（0.5 … 3.5），跨过 2 秒窗口；
 #   停的时刻 ∈ [2, 2.5]：窗口满 2 秒之后的第一次轮询
@@ -191,11 +207,68 @@ ck(f'⑪ 编译器一直活着、CPU 一直涨、产出 30 秒不动（假时钟
    rc == 124 and p.term_at is not None and 12.0 <= p.term_at <= 12.5 and '产出没有前进' in err)
 prog = os.path.join(T, 'progress.tsv'); open(prog, 'w').close(); os.environ['S2A_PROGRESS'] = prog
 try:
-    rc, p, _ = run(['--watch', os.path.join(T, 'out'), '2'], 30.0, work=append(prog), cpu=lambda t: t * 0.8, names=('sh', 'metal'), stdout_log=log6)
+    rc, p, _ = run(['--watch', os.path.join(T, 'out'), '2'], 30.0, work=own_line, cpu=lambda t: t * 0.8, names=('sh', 'metal'), stdout_log=log6)
     ck(f'⑪b 同样忙、出包进度文件每格写一行（假时钟）→ rc={rc}（0）、发停时刻 {p.term_at}（None）', rc == 0 and p.term_at is None)
-    rc, p, _ = run(['--watch', os.path.join(T, 'out'), '2'], 30.0, work=lambda k: k % 20 == 0 and append(prog)(k), cpu=lambda t: t * 0.8, names=('sh', 'metal'), stdout_log=log6)
+    rc, p, _ = run(['--watch', os.path.join(T, 'out'), '2'], 30.0, work=lambda k: k % 20 == 0 and newfile(os.path.join(T, 'out'))(k), cpu=lambda t: t * 0.8, names=('sh', 'metal'), stdout_log=log6)
     ck(f'⑪c 产出每 10 秒前进一次（假时钟）→ rc={rc}（0）、发停时刻 {p.term_at}（None）', rc == 0 and p.term_at is None)
 finally: del os.environ['S2A_PROGRESS']
+# ⑭ 期望（按规则手写，窗口 2 秒 → 产出上限 12 秒）：同 ⑪ 忙而无产出 30 秒 → 第一次抓栈在 [2, 2.5]、名字带 slow1、当时没停；停树在 [12, 12.5]、再抓一份不带 slow 的；
+#   共 2 次、红行前有一行【黄】。反证（旧实现）：停树之前一次都不抓
+shots = []
+rc, p, err = run(['--watch', os.path.join(T, 'out'), '2'], 30.0, cpu=lambda t: t * 0.8, names=('sh', 'metal'), stdout_log=log6, shots=shots)
+ck(f'⑭ 忙而无产出 30 秒（假时钟）→ 抓栈 {shots}：先 slow1 ∈ [2, 2.5] 未停、后停树那份 ∈ [12, 12.5]；rc={rc}（124）、有【黄】',
+   rc == 124 and len(shots) == 2 and 2.0 <= shots[0][0] <= 2.5 and shots[0][1] == f'nostall_stacks.{FakeProc.pid}.slow1.log' and shots[0][2] is None
+   and 12.0 <= shots[1][0] <= 12.5 and shots[1][1] == f'nostall_stacks.{FakeProc.pid}.log' and '【黄】无进展看门狗' in err and err.index('【黄】') < err.index('【红】'))
+# ⑭b 产出每 10 秒前进一次（同 ⑪c，不停）、跑 50 秒 → 每段停顿抓一次（各段第 2 秒起），5 段只抓 3 份（slow1..3）、时刻分落在 3 段里、rc=0
+prog = os.path.join(T, 'progress14.tsv'); open(prog, 'w').close(); os.environ['S2A_PROGRESS'] = prog
+try:
+    shots = []
+    rc, p, _ = run(['--watch', os.path.join(T, 'out'), '2'], 50.0, work=lambda k: k % 20 == 0 and newfile(os.path.join(T, 'out'))(k), cpu=lambda t: t * 0.8, names=('sh', 'metal'), stdout_log=log6, shots=shots)
+    ck(f'⑭b 产出每 10 秒前进、跑 50 秒（假时钟）→ rc={rc}（0）、抓栈 {[(t, n) for t, n, _ in shots]}：3 份 slow1..3、分在 3 段（[2,2.5] [12,12.5] [22,22.5]）',
+       rc == 0 and p.term_at is None and [n for _, n, _ in shots] == [f'nostall_stacks.{FakeProc.pid}.slow{i}.log' for i in (1, 2, 3)]
+       and all(10 * i + 2.0 <= shots[i][0] <= 10 * i + 2.5 for i in range(3)))
+finally: del os.environ['S2A_PROGRESS']
+# ⑭c 一直在前进（同 ⑪b，每格写进度）→ 一次都不抓
+shots = []; os.environ['S2A_PROGRESS'] = prog
+try: rc, p, _ = run(['--watch', os.path.join(T, 'out'), '2'], 30.0, work=own_line, cpu=lambda t: t * 0.8, names=('sh', 'metal'), stdout_log=log6, shots=shots)
+finally: del os.environ['S2A_PROGRESS']
+ck(f'⑭c 产出一直前进（假时钟）→ rc={rc}（0）、抓栈 {len(shots)} 次（0）', rc == 0 and shots == [])
+# ⑮ 12-19 #3323（鸿蒙抽取在换页里转，CPU / 读盘一直涨，600 秒那道永远不判、只剩 3600 秒产出上限，玩家看到「卡住不报错」）：
+#   命令按出包进度协议报过进度之后，它自己的进度连续一个窗口没新行 → 不管忙不忙都判卡死，红行写停在哪一行。期望（按规则手写，窗口 2 秒、每 0.5 秒看一次）：
+#   第 1 格（假时刻 0.5）写一行「x 3/9」，之后 CPU 一直涨、编译子进程一直活着、被盯目录 / 日志不动 → 0.5 那一格看到新行，
+#   0.5 + 2 = 2.5 发 TERM、rc=124、红行带「停在「x 3/9」」。反证（旧实现）：只有产出上限 2 × 6 = 12 秒那道，发停时刻 12
+prog15 = os.path.join(T, 'progress15.tsv'); open(prog15, 'w').close(); os.environ['S2A_PROGRESS'] = prog15
+try:
+    rc, p, err = run(['--watch', os.path.join(T, 'out'), '2'], 30.0, work=lambda k: k == 1 and own_line(3, 9), cpu=lambda t: t * 0.8, names=('sh', 'metal'), stdout_log=log6)
+    up = open(prog15).read()
+finally: del os.environ['S2A_PROGRESS']
+ck(f'⑮ 报过进度后进度不动、进程一直忙（假时钟）→ rc={rc}（124）、假时刻 {p.term_at} 发 TERM（2.5）、红行写停在「x 3/9」',
+   rc == 124 and p.term_at == 2.5 and '停在「x 3/9」' in err)
+ck(f'⑮b 自己那份的进度行转抄进调用方的进度文件：调用方文件 {up!r}（应正好一行 3\tx\t3\t9）', up == '3\tx\t3\t9\n')
+# ⑮e 出包链真口径（窗口 600 秒、每 30 秒看一次）模拟换页空转：第 1 格（假时刻 30）报一行「抽取·S2Arm 146/147」，之后 CPU 每秒涨 0.9 秒、
+#   读盘字节一直涨、被盯目录 / 日志不动，跑 30 分钟。期望（按规则手写）：30 + 600 = 630 发 TERM、rc=124、红行停在「抽取·S2Arm 146/147」。
+#   负对照（旧判据：CPU / 读盘在涨就算进展，只剩 600 × 6 = 3600 秒产出上限）：30 分钟内不发停，命令跑完退 0
+os.environ['S2A_NOSTALL_POLL'] = '30'; os.environ['S2A_PROGRESS'] = prog15
+try:
+    rc, p, err = run(['--watch', os.path.join(T, 'out'), '600'], 1800.0, work=lambda k: k == 1 and _thrash_line(),
+                     cpu=lambda t: t * 0.9, io=lambda t: int(t * 50e6), stdout_log=log6)
+finally: os.environ['S2A_NOSTALL_POLL'] = '0.5'; del os.environ['S2A_PROGRESS']
+ck(f'⑮e 换页空转（窗口 600、每 30 秒看、跑 30 分钟，假时钟）：CPU / 读盘一直涨、进度停在 146/147 → rc={rc}（124）、假时刻 {p.term_at} 发 TERM（630）、红行停在「抽取·S2Arm 146/147」',
+   rc == 124 and p.term_at == 630.0 and '停在「抽取·S2Arm 146/147」' in err)
+# ⑮f 计满之后的收尾不按进度判：第 1 格报一行「x 9/9」（计满）之后一直忙、没新行，窗口 2 秒、跑 10 秒 → 进度判据不管它（< 产出上限 12 秒），不停、rc=0
+os.environ['S2A_PROGRESS'] = prog15
+try: rc, p, _ = run(['--watch', os.path.join(T, 'out'), '2'], 10.0, work=lambda k: k == 1 and own_line(9, 9), cpu=lambda t: t * 0.8, names=('sh', 'metal'), stdout_log=log6)
+finally: del os.environ['S2A_PROGRESS']
+ck(f'⑮f 计满后收尾、一直忙、10 秒没新行（假时钟）→ rc={rc}（0）、发停时刻 {p.term_at}（None）', rc == 0 and p.term_at is None)
+# ⑮c 转抄只抄整行：写到一半的行（没有换行）不抄，补完换行后下一次才抄；调用方文件不出现半行
+R = os.path.join(T, 'r15'); os.mkdir(R); o15, u15 = os.path.join(R, 'own'), os.path.join(R, 'up'); open(o15, 'w').close(); open(u15, 'w').close()
+rl = N.Relay(o15, u15)
+with open(o15, 'a') as f: f.write('1\ta\t1\t4\n2\ta\t2')
+rl.pump(); u_half = open(u15).read(); last_half = rl.last
+with open(o15, 'a') as f: f.write('\t4\n')
+rl.pump(); u_full = open(u15).read()
+ck(f'⑮c 只抄整行：半行时调用方 {u_half!r}、最后一行 {last_half!r}；补完后 {u_full!r}、停在「{rl.where()}」',
+   u_half == '1\ta\t1\t4\n' and last_half == '1\ta\t1\t4' and u_full == '1\ta\t1\t4\n2\ta\t2\t4\n' and rl.where() == 'a 2/4')
 rc, p, _ = run(['--watch', os.path.join(T, 'ms'), '2'], 4.0, work=newfile(os.path.join(T, 'ms', 'b-x')))
 n = [0]; st = os.stat
 def counting(*a, **k): n[0] += 1; return st(*a, **k)

@@ -16,6 +16,7 @@
 #undef nvn_plat_flag
 #undef __wrap_vkCreateGraphicsPipelines
 #undef main
+#include <pthread.h>
 #include "rp_shader.h"
 #include "rp_rec.h"
 #include "nvk_session.h"
@@ -60,9 +61,11 @@ const prog_t *nvn_prog_snap_get(uint64_t serial, uint8_t keys[6][8], uint8_t *ok
     *ok = (uint8_t)((1u << guest_program.nstage) - 1);
     return &guest_program;
 }
-int rp_depth_zero(void) { return !g_dev.depth_clip_control_enabled; }
+static int guest_near_neg1;   // S2A_TEST_ZREMAP_WINDOW：客体按 near = -w（深度闸），无 DCC 时取库要 VS 深度重映射
+int rp_depth_zero(void) { return guest_near_neg1 ? 0 : !g_dev.depth_clip_control_enabled; }
 int rp_origin_lower_left(void) { return 0; }
 void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
+int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）
 uint64_t rp_frame(void) { return 1; }
 uint64_t rp_seg_serial(void) { return serial_no; }
 uint64_t rp_sub_serial(void) { return serial_no; }
@@ -110,6 +113,7 @@ nvn_gpu_view rp_view_by_id_decl(int id, uint8_t tt, uint8_t cls, int elem, nvn_g
 nvn_gpu_view rp_view_by_ubo_handle_decl(int i, uint8_t t, uint8_t k, nvn_gpu_cmd c, tex_t *o) { return rp_view_by_id_decl(i, t, k, 0, c, o); }
 void rp_decl_probe_begin(void) {} int rp_decl_probe_end(void) { return 0; }
 nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, uint8_t dtt, uint8_t dcls, const char **why) { (void)c; (void)samp; (void)base; (void)n; (void)dtt; (void)dcls; if (why) *why = "pool_table_unresolved"; return NULL; }
+nvn_gpu_buf rp_pool_mark_buf(void){return NULL;} void rp_pool_unmarked_note(void){}   // 本夹具不出整池数组：已读标记缓冲没有
 nvn_gpu_samp rp_sampler_for_query(void) { return NULL; }
 nvn_gpu_samp rp_samp_by_id(int id) { (void)id; return NULL; }
 nvn_gpu_samp rp_samp_for_tex(int sid, int tid) { (void)tid; return rp_samp_by_id(sid); }
@@ -140,6 +144,7 @@ static void pass_begin_now(nvn_gpu_cmd c) {
 }
 int rp_pass_begin(nvn_gpu_cmd c) { if (!pass_open) pass_begin_now(c); return 1; }
 void rp_pass_flush(nvn_gpu_cmd c) { if (pass_open) { nvn_gpu_pass_end(c); pass_open = 0; } }
+void rp_pass_flush_for(nvn_gpu_cmd c,const tex_t*const*texs,int ntex,const uint64_t*spans,int nspan,const rp_pass_read*reads,int nread){(void)texs;(void)ntex;(void)spans;(void)nspan;(void)reads;(void)nread;rp_pass_flush(c);}   // 替身：按资源落地不在这里测，一律整体落地（同旧行为）
 nvn_gpu_cmd rp_xfer_cmd(uint64_t *last) { rp_pass_flush(active); *last = serial_no; return active; }
 
 static char profile_json[320];
@@ -274,7 +279,7 @@ static void close_session(const char *tag) {
     rp_shader_reset();   // 本会话载入的着色器必须在关会话之前放掉：留到下一个用例再放就是在别的后端上销毁旧句柄
     nvn_gpu_view_release(target_view); nvn_gpu_tex_release(target_tex_backend);
     rp_buf_reset(); rp_draw_reset();
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "%s: close session", tag);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "%s: close session", tag);
 }
 static void bind_program(const char *tag, int geometry) {
     rp_buf_reset(); rp_draw_reset(); rp_shader_reset(); rp_state_reset(); nw = 0;
@@ -504,41 +509,66 @@ static int canon_test_stopping(void *unused) { (void)unused; return 0; }
 
 static int canon_capture, canon_expect_dcc, canon_skipped_old;
 static unsigned canon_dcc, canon_depth, canon_d32f, canon_specialized, canon_remapped;
-static VkRenderPass canon_depth_pass[8];
-static unsigned canon_depth_pass_count;
 static int canon_capture_recipes, canon_fail_rg16;
 static struct {
-    VkRenderPass pass;
-    VkFormat format[8];
-    unsigned active, depth, sparse, zero_rt, rg16_blend, injected_failure;
+    unsigned sparse, zero_rt, rg16_blend, injected_failure;
     unsigned inst_full, inst_pruned;
 } canon_recipes;
+
+// 共享的兼容通道可能在前一轮就建好。按存活句柄查附件，不能用最近一次创建代替。
+typedef struct {
+    VkRenderPass pass;
+    VkFormat color0, depth;
+    unsigned active;
+} CanonPass;
+static CanonPass canon_passes[128];
+static size_t canon_pass_count;
+static pthread_mutex_t canon_pass_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static CanonPass canon_pass_lookup(VkRenderPass pass) {
+    CanonPass found = {0};
+    pthread_mutex_lock(&canon_pass_lock);
+    for (size_t i = 0; i < canon_pass_count; i++)
+        if (canon_passes[i].pass == pass) { found = canon_passes[i]; break; }
+    pthread_mutex_unlock(&canon_pass_lock);
+    CHECK(found.pass != VK_NULL_HANDLE, "graphics Canon pipeline references a live render pass");
+    return found;
+}
+
+VKAPI_ATTR void VKAPI_CALL __real_vkDestroyRenderPass(VkDevice, VkRenderPass, const VkAllocationCallbacks *);
+VKAPI_ATTR void VKAPI_CALL __wrap_vkDestroyRenderPass(VkDevice device, VkRenderPass pass,
+                                                       const VkAllocationCallbacks *a) {
+    pthread_mutex_lock(&canon_pass_lock);
+    for (size_t i = 0; i < canon_pass_count; i++)
+        if (canon_passes[i].pass == pass) {
+            canon_passes[i] = canon_passes[--canon_pass_count];
+            break;
+        }
+    pthread_mutex_unlock(&canon_pass_lock);
+    __real_vkDestroyRenderPass(device, pass, a);
+}
 VKAPI_ATTR VkResult VKAPI_CALL __real_vkCreateRenderPass(VkDevice, const VkRenderPassCreateInfo *,
                                                           const VkAllocationCallbacks *, VkRenderPass *);
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateRenderPass(VkDevice device, const VkRenderPassCreateInfo *ci,
                                                           const VkAllocationCallbacks *a, VkRenderPass *out) {
     const VkResult result = __real_vkCreateRenderPass(device, ci, a, out);
-    if (canon_capture && result == VK_SUCCESS && ci->subpassCount) {
-        const VkAttachmentReference *depth = ci->pSubpasses[0].pDepthStencilAttachment;
-        if (depth && depth->attachment < ci->attachmentCount &&
-            ci->pAttachments[depth->attachment].format == VK_FORMAT_D32_SFLOAT) {
-            const size_t capacity = sizeof canon_depth_pass / sizeof canon_depth_pass[0];
-            CHECK(canon_depth_pass_count < capacity, "graphics Canon depth pass capture capacity");
-            if (canon_depth_pass_count < capacity) canon_depth_pass[canon_depth_pass_count++] = *out;
-        }
-    }
-    if (canon_capture_recipes && result == VK_SUCCESS && ci->subpassCount) {
+    if (result == VK_SUCCESS && ci->subpassCount) {
         const VkSubpassDescription *subpass = &ci->pSubpasses[0];
-        canon_recipes.pass = *out;
-        canon_recipes.active = 0;
-        canon_recipes.depth = subpass->pDepthStencilAttachment &&
-            subpass->pDepthStencilAttachment->attachment != VK_ATTACHMENT_UNUSED;
+        CanonPass info = {.pass = *out};
+        const VkAttachmentReference *depth = subpass->pDepthStencilAttachment;
+        if (depth && depth->attachment < ci->attachmentCount)
+            info.depth = ci->pAttachments[depth->attachment].format;
         for (unsigned i = 0; i < subpass->colorAttachmentCount; ++i) {
             const uint32_t attachment = subpass->pColorAttachments[i].attachment;
             if (attachment == VK_ATTACHMENT_UNUSED) continue;
-            canon_recipes.active |= 1u << i;
-            canon_recipes.format[i] = ci->pAttachments[attachment].format;
+            info.active |= 1u << i;
+            if (!i) info.color0 = ci->pAttachments[attachment].format;
         }
+        const size_t capacity = sizeof canon_passes / sizeof canon_passes[0];
+        pthread_mutex_lock(&canon_pass_lock);
+        CHECK(canon_pass_count < capacity, "graphics Canon live pass capture capacity");
+        if (canon_pass_count < capacity) canon_passes[canon_pass_count++] = info;
+        pthread_mutex_unlock(&canon_pass_lock);
     }
     return result;
 }
@@ -569,8 +599,7 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDevice device,
                 canon_dcc += dcc->negativeOneToOne != VK_FALSE;
             }
         }
-        for (unsigned pass = 0; pass < canon_depth_pass_count; pass++)
-            if (canon_depth_pass[pass] == ci[i].renderPass) { canon_d32f++; break; }
+        canon_d32f += canon_pass_lookup(ci[i].renderPass).depth == VK_FORMAT_D32_SFLOAT;
         const VkPipelineDepthStencilStateCreateInfo *ds = ci[i].pDepthStencilState;
         canon_depth += ds->depthTestEnable && ds->depthWriteEnable && ds->depthCompareOp == VK_COMPARE_OP_LESS_OR_EQUAL;
         for (uint32_t st = 0; st < ci[i].stageCount; ++st) {
@@ -586,13 +615,13 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDevice device,
         }
     }
     if (canon_capture_recipes) for (uint32_t i = 0; i < n; ++i) {
-        if (ci[i].renderPass != canon_recipes.pass) continue;
+        const CanonPass pass = canon_pass_lookup(ci[i].renderPass);
         const VkPipelineColorBlendStateCreateInfo *color = ci[i].pColorBlendState;
-        const unsigned active = canon_recipes.active;
+        const unsigned active = pass.active;
         canon_recipes.sparse += active == 0xa && color && color->attachmentCount == 4 &&
             color->pAttachments[0].colorWriteMask == 0 && color->pAttachments[2].colorWriteMask == 0;
-        canon_recipes.zero_rt += !active && canon_recipes.depth && (!color || !color->attachmentCount);
-        if (active == 1 && canon_recipes.format[0] == VK_FORMAT_R16G16_UNORM &&
+        canon_recipes.zero_rt += !active && pass.depth && (!color || !color->attachmentCount);
+        if (active == 1 && pass.color0 == VK_FORMAT_R16G16_UNORM &&
             color && color->pAttachments[0].blendEnable &&
             color->pAttachments[0].srcColorBlendFactor == VK_BLEND_FACTOR_SRC_ALPHA &&
             color->pAttachments[0].dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA) {
@@ -705,7 +734,6 @@ static void test_gfx_canon(void) {
     const unsigned destroys = __atomic_load_n(&canon_destroyed, __ATOMIC_RELAXED);
     const uint64_t hits = s2a_libpack_hits(), misses = s2a_libpack_misses(), rejects = s2a_libpack_rejects();
     canon_dcc = canon_depth = canon_d32f = canon_specialized = canon_remapped = 0;
-    canon_depth_pass_count = 0;
     canon_base_fs = VK_NULL_HANDLE;
     canon_capture = 1;
     for (int i = 0; i < count; i++) nvk_gfx_warm_build(plan, (size_t)i);
@@ -1018,7 +1046,9 @@ done:
 
 // 只要绑定反射（rp_shader_reflect_compute，张量核网络顶替）：同 cs-old-unaligned 的局面（旧库无窗口合同 + 非对齐基址，执行取库必拒）。
 //   反射只要绑定表，库里这份记录就该给出绑定：返回 0、不现编、库命中 +1、不派发（客体逐字节不变）、绑定表里有 NVN 存储槽 0（夹具绑的那个槽）。
-static void run_cs_reflect_case(const char *tag, uint32_t dev_align, uint32_t rem) {
+//   failed_first：反射之前先走一次执行解析（rp_shader_resolve_compute：拒库 → 现编被拒 → 发布失败项进 g_progs），同真机上
+//   推演取库线程抢先现编这份网络层被拒（#3130：张量程序带 HMMA，现编译不出）。失败项是「本设备执行不了」，不是「没有绑定表」：反射照样要从库里拿到。
+static void run_cs_reflect_case(const char *tag, uint32_t dev_align, uint32_t rem, int failed_first) {
     if (!open_session(tag, dev_align, dev_align)) return;
     make_library_cs(tag, &csrc, V_OLD_ABI);
     const uint64_t B_off = SB_BASE + dev_align + rem, gbase = (uint64_t)(uintptr_t)guest;
@@ -1028,6 +1058,12 @@ static void run_cs_reflect_case(const char *tag, uint32_t dev_align, uint32_t re
     memcpy(rp_S.skey[5], guest_keys[0], 8); rp_S.skey_ok |= 1u << 5;
     p_bind_buf ubo = {5, 0, gbase + UBO_OFF, 16}, s0 = {5, 0, gbase + B_off, SB_BOUND};
     CHECK(rp_state_op(OP_BIND_UBO, &ubo, sizeof ubo) && rp_state_op(OP_BIND_SSBO, &s0, sizeof s0), "%s: CS UBO 0 / SSBO 0 bound", tag);
+    if (failed_first) {
+        compile_calls = 0;
+        const struct rp_prog *fp = NULL;
+        const int frc = rp_shader_resolve_compute(&fp);
+        CHECK(frc != 0 && !fp && compile_calls == 1, "%s: execution resolve refuses the library, live compile rejected (rc %d, compiles %d)", tag, frc, compile_calls);
+    }
     const uint64_t h0 = s2a_libpack_hits();
     compile_calls = 0;
     const struct rp_prog *p = NULL;
@@ -1241,6 +1277,33 @@ int main(int argc, char **argv) {
     printf("real minStorageBufferOffsetAlignment=%u\n", real_align);
     if (real_align > 16) { fprintf(stderr, "FAIL: fixture expects the base device to report 16, got %u\n", real_align); return 2; }
 
+    // 深度叠存储窗口（S2A_TEST_ZREMAP_WINDOW=1，配 S2A_TEST_CANON_DCC=0）：无 DCC、客体 near = -w，顶点+片元程序同时挡深度闸与不对齐闸
+    //   （余数 0 时只挡深度闸）。期望：都从库取到（不现编、不拒）、取用时顶点段做了一次 VS 深度重映射、窗口掩码照样固化——
+    //   客体字节与手算期望逐字节相同（同正档 A×rem 的 12 档）。原先「zremap 叠 require_ssbo_window 就拒」时余数非 0 的 9 档红在 library hit。
+    const char *zw = getenv("S2A_TEST_ZREMAP_WINDOW");
+    if (zw && atoi(zw)) {
+        CHECK(!g_dev.depth_clip_control_enabled, "zremap-window: fixture presents no depth clip control");
+        guest_near_neg1 = 1;
+        static const uint32_t zt[3] = {16, 64, 256};
+        int cases = 0;
+        for (int t = 0; t < 3; t++) {
+            const uint32_t A = zt[t], rems[4] = {0, 4, A / 2, A - 4};
+            for (int k = 0; k < 4; k++) {
+                char tag[48]; snprintf(tag, sizeof tag, "zw-A%u-rem%u", A, rems[k]);
+                compile_calls = 0;
+                const uint64_t p0 = s2a_libpack_vs_depth_patches();
+                struct result r = run_case(tag, A, A, rems[k], V_WINDOW, -1);
+                const uint64_t patched = s2a_libpack_vs_depth_patches() - p0;
+                CHECK(r.hit == 1 && r.rej == 0 && compile_calls == 0, "%s library hit (hits+%d rejects+%d, live compiles %d)", tag, r.hit, r.rej, compile_calls);
+                CHECK(patched == 1, "%s VS depth remap applied once (%llu)", tag, (unsigned long long)patched);
+                CHECK(r.drew && r.mismatches == 0, "%s guest bytes with depth remap mismatches=%d", tag, r.mismatches);
+                cases++;
+            }
+        }
+        s2a_vk_device_destroy(&g_dev, 1);
+        printf("libpack zremap window: cases=%d failures=%d\n", cases, g_fail);
+        return !!g_fail;
+    }
     const char *markers_only = getenv("S2A_TEST_DRIVER_MARKERS_ONLY");
     if (argc == 6 || (markers_only && *markers_only)) {
         if (argc == 6) roll_warm2(argv[4], !strcmp(argv[5], "grow"));
@@ -1317,7 +1380,8 @@ int main(int argc, char **argv) {
         struct result b = run_cs_case("cs-old-unaligned", 64, 4, V_OLD_ABI);
         CHECK(b.hit == 0 && b.mismatches != 0 && compile_calls == 1, "old CS library, unaligned base: library refused, live compile requested (hit %d compiles %d)", b.hit, compile_calls);
     }
-    run_cs_reflect_case("cs-old-unaligned-reflect", 64, 4);
+    run_cs_reflect_case("cs-old-unaligned-reflect", 64, 4, 0);
+    run_cs_reflect_case("cs-reflect-after-failed", 64, 4, 1);
     // 门：旧库（无窗口合同）。对齐基址照旧用库；非对齐基址必须拒库、走现编（现编桩无结果 = 不画），不返回成功兜底
     {
         compile_calls = 0;

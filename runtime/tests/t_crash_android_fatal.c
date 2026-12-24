@@ -1,7 +1,7 @@
 // 宿主单测：Android fatal 行写完后链回旧处置（不拆自己的处理器）或恢复处置并重放 / 重投，
 // 子进程必须按原信号终止（WIFSIGNALED），而不是 _exit(128 + sig)；安装前已有处理器
 //（系统 debuggerd handler / NativeAOT NRE 转换的替身）时必须优先链回，且链回后本库处置仍在位
-//（11-05 BotW qbotw8e：fatal 拆处置后，另一线程的例行缺页顶罪成死因）。
+//（11-05 一款开放世界游戏：fatal 拆处置后，另一线程的例行缺页顶罪成死因）。
 // 链回按内核投递语义补掩码（sa_mask ∪ 本信号，SA_NODEFER 不加），旧处理器改写 ucontext /
 // signal(SIG_DFL) 后返回、非 SA_SIGINFO 形态都要兜住；fatal 行只压「与上一行完全相同
 // (sig,addr,pc)」的重复（自环形态），不耗预算。异步投递（raise / kill，si_code <= 0）
@@ -301,7 +301,7 @@ static pid_t child_crash(int sig, int trigger, int mode, int fd) {
     if (mode == MODE_CONVERT) {
         alarm(3);   // 转换链断档时不能让测试挂死
         // 旧处置「认领」故障后进程存活（NRE 转换语义）：后续同信号必须仍走本库 fatal——
-        // 若本库处置被拆掉，第二次缺页直接进旧处理器，没有第二行 fatal（BotW qbotw8e 顶罪机制）。
+        // 若本库处置被拆掉，第二次缺页直接进旧处理器，没有第二行 fatal（同一顶罪机制）。
         // 去重只压「与上一行完全相同」：同址紧挨的第 4 次缺页没行；不同址的第 2 / 3 次各有行。
         switch (sigsetjmp(g_recover, 1)) {
         case 0: segv_write(); _exit(94);      // (11, addr 0)     → 行 1
@@ -396,14 +396,37 @@ static void check_fatal_note(char *out, size_t cap) {
     s2a_fatal_note("cpipe cs=0102030405060708");
     emit_line(out, cap, 0x7000000080, 1, 0, NULL, 0);
     eq("注记：doing= 在 chained 之前", 1, count_str(out, " doing=cpipe cs=0102030405060708 chained"));
+    // 图形管线注记带管线状态摘要（android/native/nvn/nvn_vk_pipe_note.h，最坏 405 字节 + 键前缀约 120）：500 字节的注记要整段出现在致命行里
+    char longnote[501];
+    memset(longnote, 'q', 500); memcpy(longnote, "pipe vs=0011223344556677 st ", 28); longnote[499] = 'Z'; longnote[500] = 0;
+    s2a_fatal_note(longnote);
+    emit_line(out, cap, 0x7000000080, 0, 0, NULL, 0);
+    eq("注记：500 字节注记整段进致命行（不截断）", 1, count_str(out, longnote));
     s2a_fatal_note(NULL);
 }
 
 // 建计算管线时驱动崩（Mali 族 doing=cpipe）：本线程挂的 SPIR-V 跟在致命行后按十六进制分行写出，玩家诊断包里就有那条着色器
-//   期望值手算：3 字节 01 ab ff → 一行 "[s2a] fatal spv cs=… 1/1 01abff"；2500 字节按每行 1024 字节分 3 行
+//   期望值手算：3 字节 01 ab ff → 一行 "[s2a] fatal spv cs=… 1/1 01abff"；2500 字节按每行 1024 字节分 3 行；
+//   每 16 字节一组空一格（诊断包脱敏把 ≥40 / ≥64 位连续十六进制涂掉），所以最长连续十六进制 = 32，去掉空格逐字节拼回原样
 static const unsigned char g_blob3[3] = {0x01, 0xab, 0xff};
 static unsigned char g_blob_big[2500];
 static void *blob_other_thread(void *arg) { (void)arg; s2a_fatal_note("cpipe cs=ffffffffffffffff"); s2a_fatal_note_blob(g_blob3, sizeof g_blob3); return NULL; }
+// fatal spv 各行第 6 个空格之后是十六进制组：拼回字节写进 dst，返回字节数；顺带量最长连续十六进制
+static size_t spv_rows_join(const char *out, unsigned char *dst, size_t cap, size_t *max_run) {
+    size_t n = 0; *max_run = 0;
+    for (const char *p = strstr(out, "[s2a] fatal spv"); p; p = strstr(p + 1, "[s2a] fatal spv")) {
+        const char *q = p; for (int sp = 0; sp < 6 && *q && *q != '\n'; ++q) if (*q == ' ') ++sp;
+        size_t run = 0; int hi = -1;
+        for (; *q && *q != '\n'; ++q) {
+            if (*q == ' ') { run = 0; continue; }
+            const int v = *q >= 'a' ? *q - 'a' + 10 : *q - '0';
+            if (++run > *max_run) *max_run = run;
+            if (hi < 0) hi = v; else { if (n < cap) dst[n] = (unsigned char)(hi << 4 | v); ++n; hi = -1; }
+        }
+    }
+    return n;
+}
+static unsigned char g_blob_back[4096];
 static void check_fatal_spv(char *out, size_t cap) {
     s2a_fatal_note("cpipe cs=0102030405060708");
     s2a_fatal_note_blob(g_blob3, sizeof g_blob3);
@@ -416,6 +439,11 @@ static void check_fatal_spv(char *out, size_t cap) {
     eq("SPIR-V：2500 字节分 3 行", 3, count_str(out, "[s2a] fatal spv cs=0102030405060708 bytes=2500 "));
     eq("SPIR-V：末行编号 3/3", 1, count_str(out, " 3/3 "));
     eq("SPIR-V：首行以 000102 开头", 1, count_str(out, " 1/3 000102"));
+    eq("SPIR-V：首行 16 字节一组、组间一个空格", 1, count_str(out, " 1/3 000102030405060708090a0b0c0d0e0f 101112131415161718191a1b1c1d1e1f 2021"));
+    { size_t run = 0; const size_t got = spv_rows_join(out, g_blob_back, sizeof g_blob_back, &run);
+      eq("SPIR-V：最长连续十六进制 32 位（低于脱敏的 40 / 64 位门槛）", 32, (long long)run);
+      eq("SPIR-V：三行去空格拼回 2500 字节", 2500, (long long)got);
+      eq("SPIR-V：拼回逐字节等于原件", 0, memcmp(g_blob_back, g_blob_big, sizeof g_blob_big)); }
     s2a_fatal_note(NULL);
     emit_line(out, cap, 0x7000000080, 0, 0, NULL, 0);
     eq("SPIR-V：注记清掉后不再写", 0, count_str(out, "fatal spv"));
@@ -482,9 +510,20 @@ int main(void) {
         eq("㉓ pc 所在段是测试程序自身", 1, en > 0 && se && (size_t)(se - s) >= (size_t)en && memmem(s, (size_t)(se - s), exe, (size_t)en) != NULL);
     }
     eq("㉓ 故障地址 0 不在任何段", 1, strstr(out, "[s2a] fatal seg addr: 未映射\n") != NULL);
+#if defined(__aarch64__)
+    {   // ㉞ 返回地址所在段（12-17，D-F9JD：崩在 libc memcpy、fp=0，调用方只剩 lr）：segv_write 由测试程序调用，lr 落在测试程序自身
+        char exe[4096]; ssize_t en = readlink("/proc/self/exe", exe, sizeof exe - 1);
+        const char *s = strstr(out, "[s2a] fatal seg lr: "), *se = s ? strchr(s, '\n') : NULL;
+        if (en > 0) exe[en] = 0;
+        eq("㉞ 有 lr 段行，lr 所在段是测试程序自身", 1, en > 0 && se && memmem(s, (size_t)(se - s), exe, (size_t)en) != NULL);
+    }
+#endif
 #else
     eq("㉓ 没有 /proc/self/maps 的平台：段行如实写 maps 不可得", 1,
        strstr(out, "[s2a] fatal seg pc: maps 不可得\n") && strstr(out, "[s2a] fatal seg addr: maps 不可得\n"));
+#if defined(__aarch64__)
+    eq("㉞ lr 段行照打（没有 maps 如实写 maps 不可得）", 1, strstr(out, "[s2a] fatal seg lr: maps 不可得\n") != NULL);
+#endif
 #endif
     // ③ 异步 raise(SIGFPE)：si_code <= 0，返回不会重放，必须原样重投
     ws = run_case(SIGFPE, TRIG_RAISE, MODE_DEFAULT, out, sizeof out);
@@ -573,6 +612,12 @@ int main(void) {
     }
     eq("⑭ 恰好 5 层", 5, count_frames(out));
     eq("⑭ 无 broken 标记", 0, count_str(out, "chain=broken"));
+    eq("⑭ 有帧链时不标 chain=none", 0, count_str(out, " chain=none"));
+    // ㉟ 帧指针为 0（12-17，D-F9JD：libc memcpy 叶子、驱动不带帧指针）：帧链为空要明说 chain=none，0 层、不标 broken
+    emit_line(out, sizeof out, 0x7000000080, 0, 0, mapsbuf, ml);
+    eq("㉟ fp=0 标 chain=none", 1, count_str(out, " chain=none"));
+    eq("㉟ fp=0 打 0 层", 0, count_frames(out));
+    eq("㉟ fp=0 不标 broken", 0, count_str(out, "chain=broken"));
     // ⑮ 负对照：起始 x29 即坏（未 16 对齐）→ 0 层 + chain=broken@0，pc/sp 照打不崩；
     //    链中途折返（fp 不严格递增）→ 打出 3 层后标 broken@3
     emit_line(out, sizeof out, 0x7000000080, 0, (uint64_t)&g_chain[0] + 8, mapsbuf, ml);

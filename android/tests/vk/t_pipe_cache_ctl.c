@@ -8,6 +8,7 @@
 //     - 关闭/隐藏扩展/隐藏特性/关管线缓存（mode=off/hide-ext/hide-feat/no-plc）：绝不传 FAIL_ON_COMPILE 标志，
 //       退回原后台路径，像素逐字节一致，VVL + SyncVal 0 错。
 #include <pthread.h>
+#include "../../../runtime/include/s2a_mono_wait.h"   // 测试里的等待截止按单调钟（12-22 去墙钟：WSL 墙钟约每 33 秒被校快 2 秒，按墙钟算的截止时刻会提前到）
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -255,6 +256,9 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_pipe_cache")) return g_no_plc ? 0 : dflt;
     if (!strcmp(name, "nvk_pipe_serial")) return g_serial_mode ? 1 : 0;
     if (!strcmp(name, "nvk_pipe_async")) return 1;
+    // 本夹具按「一次前台探测 = 驱动一次 FAIL_ON_COMPILE_REQUIRED」数探测次数；增量缓存模式下一次探测要查基础缓存 + 增量段两份，
+    //   探测语义不变、次数翻倍。增量模式自己的用例在 t_backend_vk C1218，这里钉整份缓存
+    if (!strcmp(name, "nvk_plc_delta")) return 0;
     return dflt;
 }
 void nvn_plat_log(int level, const char *cls, const char *text) {
@@ -583,7 +587,7 @@ int main(int argc, char **argv) {
         nvn_vk_pipe_demand_stop();
         nvn_gpu_shader_release(vs1);
         nvn_gpu_shader_release(fs1);
-        GPU(nvn_gpu_close(5000000000ull, &err));
+        GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
         s2a_vk_device_destroy(&dev1, 1);
         free(vspv);
         free(fspv);
@@ -607,7 +611,7 @@ int main(int argc, char **argv) {
     nvn_vk_pipe_demand_stop();
     nvn_gpu_shader_release(vs1);
     nvn_gpu_shader_release(fs1);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     s2a_vk_device_destroy(&dev1, 1);
 
     // ---- Session 2: 重开新会话加载同一盘上 VkPipelineCache（内存表全空） ----
@@ -669,9 +673,9 @@ int main(int argc, char **argv) {
         int kb = nvn_vk_pipe_demand_kick(&pd_b2, g_ident_b, &pb);
         REQUIRE(kb == NVK_DEMAND_PENDING && !pb);
         pthread_mutex_lock(&g_gate_mu);
-        struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 10;
+        struct timespec dl = s2a_mono_after_ns(10000000000ull);
         while (!g_hold_entered) {
-            if (pthread_cond_timedwait(&g_gate_cv, &g_gate_mu, &dl) != 0) break;
+            if (s2a_cond_wait_mono(&g_gate_cv, &g_gate_mu, &dl) != 0) break;
         }
         int entered = g_hold_entered;
         pthread_mutex_unlock(&g_gate_mu);
@@ -684,12 +688,10 @@ int main(int argc, char **argv) {
         pthread_cond_init(&sk.cv, NULL);
         pthread_t sk_th;
         REQUIRE(pthread_create(&sk_th, NULL, probe_kick_main, &sk) == 0);
-        struct timespec kdl; clock_gettime(CLOCK_REALTIME, &kdl);
-        kdl.tv_nsec += 500000000L;
-        if (kdl.tv_nsec >= 1000000000L) { kdl.tv_sec++; kdl.tv_nsec -= 1000000000L; }
+        struct timespec kdl = s2a_mono_after_ns(500000000ull);
         pthread_mutex_lock(&sk.mu);
         while (!sk.done) {
-            if (pthread_cond_timedwait(&sk.cv, &sk.mu, &kdl) != 0) break;
+            if (s2a_cond_wait_mono(&sk.cv, &sk.mu, &kdl) != 0) break;
         }
         int sk_done_before_release = sk.done;
         pthread_mutex_unlock(&sk.mu);
@@ -759,7 +761,7 @@ int main(int argc, char **argv) {
     nvn_vk_pipe_demand_stop();
     nvn_gpu_shader_release(vs2);
     nvn_gpu_shader_release(fs2);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     s2a_vk_device_destroy(&dev2, 1);
     free(vspv);
     free(fspv);

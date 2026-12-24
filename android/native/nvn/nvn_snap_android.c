@@ -5,6 +5,7 @@
 //   截图：nvn_snap_grab 取下一次出图的整张画面写 PNG（zlib），nvn_snap_thumb 用同一份像素出 cover-fit 缩略图（苹果 nvn_snap.inc 同名两个函数的安卓版）。
 // 其余弱引用（nvn_snap_guest_nvmaps / nvn_snap_redump）不在这里给：snapshot.c 调它们之前都判了空。nvn_be_drain 由回放核 rp_entry.c 给。
 #include "native.h"
+#include "direct/selection.h"
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -14,18 +15,28 @@
 int rp_snap_save(const char *dir);      // graphics/nvn/replay/rp_snap.inc
 int rp_snap_restore(const char *dir);   // 同上
 int rp_snap_grab(uint8_t **rgb, uint32_t *w, uint32_t *h, uint64_t wait_ns);   // 同上：等下一次出图交来每像素 3 字节 RGB
-// 弱链接[replay]：nvk_session_ready（android/native/gfx_plat/nvk_session.c；正常起局由服务启动时的 DirectSession.Activate() 打开，在恢复之前）
+// 弱引用 nvk_session_ready（android/native/gfx_plat/nvk_session.c；正常起局由服务启动时的 DirectSession.Activate() 打开，在恢复之前）
 int nvk_session_ready(void) __attribute__((weak));
 
 static int no_gfx(void) { const char *v = getenv("S2A_SNAP_NO_GFX"); return v && !strcmp(v, "1"); }
 
+// GL 直通（S2A_DIRECT_KIND_GL）的贴图 / 上下文在宿主 GLES 驱动里，回放核存不到：存下来的恢复后画面不对。拒存 / 拒恢复并说明原因
+const struct s2a_direct_selection *s2a_direct_selection_current(void) __attribute__((weak));   // 只链本文件的单测没有它
+static int gl_session(const char *what) {
+    const struct s2a_direct_selection *sel = s2a_direct_selection_current ? s2a_direct_selection_current() : NULL;
+    if (!sel || sel->mode != 1 || sel->kind != S2A_DIRECT_KIND_GL) return 0;
+    LOG("【红】%s：这款是 OpenGL 游戏（GL 直通），图形状态在系统 GLES 驱动里、还不支持即时存档", what); return 1;
+}
+
 int nvn_snap_save(const char *dir) {
     if (no_gfx()) { LOG("【红】即时存档：按调试开关 S2A_SNAP_NO_GFX 跳过图形层；这份快照恢复后画面不对"); return 0; }
+    if (gl_session("即时存档")) return -1;
     return rp_snap_save(dir);
 }
 
 int nvn_snap_restore(const char *dir) {
     if (no_gfx()) { LOG("【红】即时存档恢复：按调试开关 S2A_SNAP_NO_GFX 跳过图形层；恢复后画面不对"); return 0; }
+    if (gl_session("即时存档恢复")) return -1;
     if (!nvk_session_ready || !nvk_session_ready()) { LOG("【红】即时存档恢复：恢复时图形会话没开，图形状态载不回"); return -1; }
     return rp_snap_restore(dir);
 }

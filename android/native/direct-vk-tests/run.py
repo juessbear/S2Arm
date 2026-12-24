@@ -86,6 +86,7 @@ def main():
     compile(bridge, "bridge-test", "bridge_test.c", [NATIVE / "wsi_lease.c", NATIVE / "direct_choice.c"])
     run(common + [TESTS / "terminal_objects_test.c", "-o", out / "terminal-objects-test"], "compile-terminal-objects-test")
     run(common + [TESTS / "wsi_acquire_test.c", "-o", out / "wsi-acquire-test"], "compile-wsi-acquire-test")
+    run(common + [TESTS / "wsi_detach_test.c", NATIVE / "wsi_lease.c", NATIVE / "direct_choice.c", "-ldl", "-o", out / "wsi-detach-test"], "compile-wsi-detach-test")
     run(common + ["-DS2A_ANDROID_GAME_RUNTIME=1", TESTS / "shutdown_contract_test.c", "-o", out / "shutdown-contract-test"], "compile-shutdown-contract-test")
     run(common + [TESTS / "wsi_plan_test.c", "-o", out / "wsi-plan-test"], "compile-wsi-plan-test")
     compile(bridge, "driver-probe", "driver_probe.c", [])
@@ -99,15 +100,17 @@ def main():
     # direct_session.c 的 s2a_direct_lookup 引用 NVN 选择器（direct/selection.c 及其依赖），一并编入才链得上
     selection = [NATIVE / "direct" / name for name in
                  ("selection.c", "attempt.c", "graphics.c", "json.c", "s2a_direct_abi.c")] + [ROOT / "runtime/src/s2a_sha256.c"]
+    # 同上：s2a_direct_lookup / s2a_direct_stub 问 GL 直通的 GLES 层（gfx_plat/gles_host.c 及其两件）
+    gles = [NATIVE / "gfx_plat/gles_host.c", ROOT / "graphics/nvn/gfx/gles/gles_entry.c", ROOT / "graphics/nvn/gfx/gl/gl_names.c"]
     run(common + ["-DS2A_ANDROID_GAME_RUNTIME=1", bridge, NATIVE / "direct_session.c", NATIVE / "direct_choice.c", NATIVE / "direct_meta.c",
-        NATIVE / "wsi_lease.c", NATIVE / "vk_loader_shim.c", *selection, TESTS / "session_test.c", "-ldl", "-lm", "-o", out / "session-test"], "compile-session-test")
+        NATIVE / "wsi_lease.c", NATIVE / "vk_loader_shim.c", *selection, *gles, TESTS / "session_test.c", "-ldl", "-lm", "-o", out / "session-test"], "compile-session-test")
     def allocator_compile(name, asm=None, source=None):
         run(common + ["-DS2A_DIRECT_CALLBACK_TEST=1", source or bridge,
             NATIVE / "direct_callback.c", asm or NATIVE / "direct_callback.S",
             TESTS / "allocator_probe.c", *xstack, "-ldl", "-o", out / name], "compile-" + name)
     allocator_compile("allocator-probe")
     no_quarantine=out/"no-terminal-quarantine.c"
-    marker="if(atomic_load(&terminating)){terminal_free(memory);return;}"
+    marker="if(atomic_load(&terminating)||host_side||allocation_is_local(memory)){terminal_free(memory);return;}"
     if bridge.read_text().count(marker)!=1:raise RuntimeError("terminal quarantine mutation marker changed")
     no_quarantine.write_text(bridge.read_text().replace(marker,"/* negative control: invoke frozen guest */"))
     allocator_compile("no-terminal-quarantine",source=no_quarantine)
@@ -130,7 +133,7 @@ def main():
         "no-wrap": ("return host.wrap(name, (void *)adapted);", "return (void *)adapted;"),
         "no-extension-rewrite": ("name = VK_KHR_ANDROID_SURFACE_EXTENSION_NAME; nn = 1;", "nn = 1;"),
         "no-failed-surface-release": ("else release_surface_window();", "else { /* negative control */ }"),
-        "early-surface-release": ("destroy(i, s, adapted);", "release_surface_window(); destroy(i, s, adapted);"),
+        "early-surface-release": ("destroy(i, surface, surface_allocator);", "release_surface_window(); destroy(i, surface, surface_allocator);"),
         "no-block-begin": ("        host.block_begin(); \\", "        /* negative control */ \\"),
         "guest-allocator-forwarded": ("VkResult adaptation = adapt_allocator(pAllocator, &adapted);", "VkResult adaptation = VK_SUCCESS; adapted = pAllocator;"),
     }
@@ -152,7 +155,7 @@ def main():
             raise RuntimeError("device is not ARM64")
         receipt["model"] = model
         run(adb + ["shell", "mkdir", "-p", remote], "device-directory", private_prefix=3)
-        names = ["bridge-test", "terminal-objects-test", "wsi-acquire-test", "shutdown-contract-test", "wsi-plan-test", "driver-probe", "xstack-probe", "nvn-bigstack-probe", "session-test", *variants, "xstack-no-wrap",
+        names = ["bridge-test", "terminal-objects-test", "wsi-acquire-test", "wsi-detach-test", "shutdown-contract-test", "wsi-plan-test", "driver-probe", "xstack-probe", "nvn-bigstack-probe", "session-test", *variants, "xstack-no-wrap",
                  "allocator-probe", "no-terminal-quarantine", *callback_mutants, "callback-no-core"]
         for name in names:
             run(adb + ["push", out / name, remote + "/" + name], "push-" + name, private_prefix=3)
@@ -171,6 +174,7 @@ def main():
         device("bridge-test")
         device("terminal-objects-test")
         device("wsi-acquire-test")
+        device("wsi-detach-test")
         device("shutdown-contract-test", ["acquire"], label="shutdown-contract-acquire")
         device("shutdown-contract-test", ["present"], label="shutdown-contract-present")
         device("wsi-plan-test")

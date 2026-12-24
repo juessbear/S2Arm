@@ -127,6 +127,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_pipe_cache")) return g_flag_pipe_cache;
     if (!strcmp(name, "nvk_desc_range_bind") && g_flag_desc_range_bind >= 0) return g_flag_desc_range_bind;
     if (!strcmp(name, "nvk_playout_dedup") && g_flag_playout_dedup >= 0) return g_flag_playout_dedup;
+    if (!strcmp(name, "nvk_gpl_stage_sets")) return 0;   // legacy 2-set LibPack dynset fixture isolates from GPL 4-set stage split
     if (!strcmp(name, "nvk_gpl") && g_flag_no_gpl) return 0;
     return backend_fixture_flag(name, dflt);
 }
@@ -245,6 +246,7 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, 
     if (why) *why = "pool_table_unresolved";
     return NULL;
 }
+nvn_gpu_buf rp_pool_mark_buf(void){return NULL;} void rp_pool_unmarked_note(void){}   // 本夹具不出整池数组：已读标记缓冲没有
 nvn_gpu_samp rp_sampler_for_query(void) { return g_samp; }
 nvn_gpu_samp rp_samp_by_id(int id) { (void)id; return g_samp; }
 nvn_gpu_samp rp_samp_for_tex(int sid, int tid) { (void)sid; (void)tid; return g_samp; }
@@ -258,6 +260,8 @@ void rp_tex_mark_gpu_written(const tex_t *t) { (void)t; }
 int rp_tex_debug_state(uint64_t s) { (void)s; return 0; }
 nvn_gpu_tex rp_tex_backend_by_serial(uint64_t s) { (void)s; return NULL; }
 const char *nvn_plat_dir(int which) { (void)which; return NULL; }
+const void *nvn_dirty_span(const void *a, size_t n) { (void)a; (void)n; return NULL; }
+long nvn_dirty_page_gens(const void *s, const void *a, size_t l, uint64_t *g, size_t n) { (void)s; (void)a; (void)l; (void)g; (void)n; return -1; }
 const p_set_rt *rp_pass_target(void) { return &target; }
 int rp_pass_slot_attached(int i) { return i == 0; }
 void rp_pass_slot_size(int i, uint32_t *w, uint32_t *h) { (void)i; *w = 32; *h = 4; }
@@ -285,6 +289,7 @@ int rp_pass_begin(nvn_gpu_cmd c) {
 }
 int rp_pass_is_open(void) { return pass_began; }
 void rp_pass_flush(nvn_gpu_cmd c) { if (pass_began) nvn_gpu_pass_end(c); pass_began = 0; }
+void rp_pass_flush_for(nvn_gpu_cmd c,const tex_t*const*texs,int ntex,const uint64_t*spans,int nspan,const rp_pass_read*reads,int nread){(void)texs;(void)ntex;(void)spans;(void)nspan;(void)reads;(void)nread;rp_pass_flush(c);}   // 替身：按资源落地不在这里测，一律整体落地（同旧行为）
 
 static const char profile_json[] = "{\"schema\":\"s2a-direct-profile-v1\",\"profileHash\":\"sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"capabilities\":{\"storageBufferOffsetAlignment\":16}}";
 int s2a_direct_provider_compile_context(struct s2a_direct_compile_context *c) {
@@ -775,7 +780,7 @@ int main(int argc, char **argv) {
 
         run_draw_sequence("cache-step", cs_spv, cs_n);
         nvn_gpu_err ce = {0};
-        CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "cache-step close");
+        CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &ce)), "cache-step close");
         s2a_vk_device_destroy(&g_dev, 1);
         free(vs_spv); free(fa_spv); free(fb_spv); free(cs_spv);
         printf("libpack dynset cache-step (dynset=%d loaded=%d loaded_bytes=%zu persistent=%d warm=%d): failures=%d\n",
@@ -848,7 +853,7 @@ int main(int argc, char **argv) {
         nvn_gpu_view_release(g_tex_views[0]); nvn_gpu_view_release(target_view);
         nvn_gpu_tex_release(t0); nvn_gpu_tex_release(rt);
         nvn_gpu_err ce = {0};
-        CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "diag-flip close");
+        CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &ce)), "diag-flip close");
         unsigned long long lp_split = 0, lp_mixed = 0, lp_dyn = 0, lp_stc = 0, nonlib = 0, cs = 0, in = 0;
         unsigned long long rng_s01 = 0, rng_s1 = 0, rng_s0 = 0;
         unsigned long long ndyn = 0, co_stc = 0, mh = 0, mm = 0, rec_ns = 0, rec_cnt = 0;
@@ -890,7 +895,7 @@ int main(int argc, char **argv) {
                 CHECK(open_backend(), "%s open", tag);
                 run_draw_sequence(tag, cs_spv, cs_n);
                 nvn_gpu_err ce = {0};
-                CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "%s close", tag);
+                CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &ce)), "%s close", tag);
                 if (g_flag_ddiag) {
                     unsigned long long lp_split = 0, lp_mixed = 0, lp_dyn = 0, lp_stc = 0, nonlib = 0, cs = 0, in = 0;
                     unsigned long long rng_s01 = 0, rng_s1 = 0, rng_s0 = 0;
@@ -1006,7 +1011,7 @@ int main(int argc, char **argv) {
         nvn_gpu_view_release(g_tex_views[0]); nvn_gpu_view_release(target_view);
         nvn_gpu_tex_release(t0); nvn_gpu_tex_release(rt);
         nvn_gpu_err ce = {0};
-        CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "oom-no-mark-bad close");
+        CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &ce)), "oom-no-mark-bad close");
         s2a_vk_device_destroy(&g_dev, 1);
         free(vs_spv); free(fa_spv); free(fb_spv); free(cs_spv);
         printf("libpack dynset oom-no-mark-bad: failures=%d\n", g_fail);
@@ -1032,7 +1037,7 @@ int main(int argc, char **argv) {
             uint32_t got = nvn_vk_lp_dynset_limit();
             CHECK(got == cases[i].want, "%s limit got=%u want=%u", cases[i].name, got, cases[i].want);
             nvn_gpu_err ce = {0};
-            CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "%s close", cases[i].name);
+            CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &ce)), "%s close", cases[i].name);
         }
         if (argc == 3) {
             s2a_vk_device_destroy(&g_dev, 1);
@@ -1062,7 +1067,7 @@ int main(int argc, char **argv) {
                 CHECK(open_backend(), "%s open", tag);
                 run_draw_sequence(tag, cs_spv, cs_n);
                 nvn_gpu_err ce = {0};
-                CHECK(OK(nvn_gpu_close(5000000000ull, &ce)), "%s close", tag);
+                CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &ce)), "%s close", tag);
                 if (g_flag_ddiag) {
                     unsigned long long lp_split = 0, lp_mixed = 0, lp_dyn = 0, lp_stc = 0, nonlib = 0, cs = 0, in = 0;
                     unsigned long long rng_s01 = 0, rng_s1 = 0, rng_s0 = 0;

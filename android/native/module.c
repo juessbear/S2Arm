@@ -7,8 +7,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include "archangel_wings_01001b300b9be000.h"
+#include "../../runtime/rewriter/rewrite_gen.h"
 #include <sys/stat.h>
 #include <unistd.h>
+#include <time.h>
 
 #if defined(__OHOS__)
 #define S2A_MODULE_TARGET "ohos"
@@ -34,9 +37,7 @@ int s2a_key_page_writable(module_t *m) {
 #define UP16(x) (((x) + PAGE16 - 1) & ~(PAGE16 - 1))
 
 // 模块区（android/native/runtime/platform/vawin_android.inc）：开快照的局 / 恢复局里模块映像的固定落点。只链本文件的单测没有它，所以弱
-// 弱链接[androiddraw]：s2a_mod_arena_take
 __attribute__((weak)) void *s2a_mod_arena_take(uint64_t len);
-// 弱链接[androiddraw]：s2a_mod_arena_has
 __attribute__((weak)) int s2a_mod_arena_has(const void *p, uint64_t n);
 
 static const char *const key_name[S2A_KEY_N] = {"K18", "KTLS", "KTLR", "KGATE"};
@@ -128,7 +129,14 @@ int s2a_module_layout_mem(const char *text, size_t len, const char *what, struct
             continue;
         }
 #endif
-        if (!strcmp(key, "LOAD_BIAS")) l->load_bias = strtoull(v, NULL, 16);
+        if (!strcmp(key, "REWRITE_GEN")) {
+            unsigned long gen = strtoul(v, NULL, 10);
+            if (l->rewrite_gen || !gen) return fail(err, n, EINVAL, "%s: invalid or duplicate REWRITE_GEN", path);
+            if (gen > S2A_REWRITE_GEN)
+                return fail(err, n, ENOEXEC, "%s: rewrite generation %lu is newer than this app (%d): update S2Arm", path, gen, S2A_REWRITE_GEN);
+            l->rewrite_gen = (unsigned)gen;
+        }
+        else if (!strcmp(key, "LOAD_BIAS")) l->load_bias = strtoull(v, NULL, 16);
         else if (!strcmp(key, "PATCH_OFF")) l->patch_off = strtoll(v, NULL, 16);
         else if (!strcmp(key, "PATCH2_OFF")) l->patch2_off = strtoll(v, NULL, 16);
         else if (!strcmp(key, "PATCH2_LEN")) l->patch2_len = strtoull(v, NULL, 16);
@@ -155,6 +163,7 @@ int s2a_module_layout_mem(const char *text, size_t len, const char *what, struct
     }
     if (!target || !abi)
         return fail(err, n, ENOEXEC, "%s: missing " S2A_MODULE_TARGET " target or rewrite ABI", path);
+    if (!l->rewrite_gen) l->rewrite_gen = 1;   // 12-06 以前的改写器不写这一行
 #if defined(__OHOS__)
     if (!tsdoff) return fail(err, n, ENOEXEC, "%s: missing KEY_TSDOFF_IDX", path);
     if (fps_abi != fps_sha) return fail(err, n, ENOEXEC, "%s: incomplete FPS ABI/digest binding", path);
@@ -162,16 +171,16 @@ int s2a_module_layout_mem(const char *text, size_t len, const char *what, struct
     // 装载偏置（同 runtime/src/loader.c 苹果近布局）：只给近布局，4 KB 的整数倍、小于一页；键页、补丁区按「基址 − 偏置」的宿主页网格对齐
     if (l->load_bias % 0x1000 || l->load_bias >= PAGE16 || (l->load_bias && l->patch_off < 0))
         return fail(err, n, EINVAL, "%s: invalid LOAD_BIAS", path);
-    if (!l->patch_off || l->patch_off == INT64_MIN || l->key_page_off > SIZE_MAX - PAGE16 || (l->key_page_off + l->load_bias) % PAGE16 || l->key_page_size != PAGE16 || seen != (1u << S2A_KEY_N) - 1
+    if (!l->patch_off || l->patch_off == INT64_MIN || !l->key_page_size || l->key_page_size % PAGE16 || l->key_page_off > SIZE_MAX - l->key_page_size || (l->key_page_off + l->load_bias) % PAGE16 || seen != (1u << S2A_KEY_N) - 1
         || !l->text_end || l->text_end > l->key_page_off || !has_data_off || l->data_off < l->text_end)
         return fail(err, n, EINVAL, "%s: incomplete header (PATCH_OFF / key page / four keys / TEXT_END / DATA_OFF)", path);
     for (unsigned k = 0; k < S2A_KEY_N; k++)
         for (unsigned j = 0; j < k; j++) if (l->key_idx[k] == l->key_idx[j])
             return fail(err, n, EINVAL, "%s: key indices overlap", path);
     if (l->patch_off < 0 && (!l->image_size || !l->file_image_len || l->file_image_len % PAGE16
-        || l->patch_off % (int64_t)PAGE16 || l->key_page_off + PAGE16 > l->image_size || l->file_image_len > l->image_size))
+        || l->patch_off % (int64_t)PAGE16 || l->key_page_off + l->key_page_size > l->image_size || l->file_image_len > l->image_size))
         return fail(err, n, EINVAL, "%s: patch area before the base but IMAGE_SIZE / FILE_IMAGE_LEN missing or wrong", path);
-    if (l->patch_off > 0 && ((uint64_t)l->patch_off < l->key_page_off + PAGE16))
+    if (l->patch_off > 0 && ((uint64_t)l->patch_off < l->key_page_off + l->key_page_size))
         return fail(err, n, EINVAL, "%s: patch area overlaps the key page", path);
     // Dual patch islands: the second island sits on the other side of the base
     // (before it for the near layout, after the key page for FAR), page aligned.
@@ -209,7 +218,7 @@ static void writable_parts(const struct s2a_module_layout *l, uint64_t size, uin
     uint64_t text_end = UP16(l->text_end + lb) - lb;
     if (shared_lo < text_end) shared_lo = text_end;
     uint64_t shared_hi = l->patch_off < 0 ? size : (((uint64_t)l->patch_off + lb) & ~(PAGE16 - 1)) - lb;
-    uint64_t key_end = l->key_page_off + PAGE16;
+    uint64_t key_end = l->key_page_off + l->key_page_size;   // 键区 = 键页 + 宽屏续块（runtime/src/widen.c wval）
     parts[0] = shared_lo; parts[1] = l->key_page_off < shared_hi ? l->key_page_off : shared_hi;
     parts[2] = key_end > shared_lo ? key_end : shared_lo; parts[3] = shared_hi;
 }
@@ -237,6 +246,29 @@ int s2a_module_map(const char *dir, const char *name, const uint64_t slot_off[S2
     free(fixups);
     free(image);
     return e;
+}
+
+// 旧代数产物 → 当前代数，就地补改（各步口径见 runtime/rewriter/rewrite_gen.h）。text = 映像基址（代码段 [0, TEXT_END)），
+//   patch / patch2 = 两个补丁岛在本次映射里的位置与长度（旧改写器把改写点上的原指令搬进岛，岛也要补）。回 0 或 errno（err 写明原因）
+int s2a_module_gen_upgrade(const char *what, const struct s2a_module_layout *l, uint8_t *text, uint8_t *patch, size_t patch_bytes,
+                           uint8_t *patch2, size_t patch2_bytes, char *err, size_t n) {
+    if (l->rewrite_gen >= 2) return 0;
+    struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
+    int nro = l->text_end >= 0x80 && !memcmp(text + 0x10, "NRO0", 4);   // NRO 头 [4, 0x80) 是数据（同改写器 pac_strip）
+    size_t changed = 0, stuck = s2a_rewrite_gen2_span(text, (size_t)l->text_end, nro, &changed);
+    if (patch && patch_bytes) stuck += s2a_rewrite_gen2_span(patch, patch_bytes, 0, &changed);
+    if (patch2 && patch2_bytes) stuck += s2a_rewrite_gen2_span(patch2, patch2_bytes, 0, &changed);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long ms = (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
+    if (stuck)
+        return fail(err, n, ENOEXEC, "%s: 这个包是 12-06 以前的电脑端出的（改写语义第 %u 代），有 %zu 处带认证的取数（ldraa / ldrab）要加补丁岛，"
+                    "手机上没有原始程序、补不了：请把电脑上的 S2Arm 更新到最新再重新出这一款", what, l->rewrite_gen, stuck);
+#if defined(__ANDROID__) || defined(__OHOS__)
+    LOG("%s: 改写语义第 %u 代 → 第 %d 代，起局就地补改 %zu 字（指针认证去密钥，%ld ms）", what, l->rewrite_gen, S2A_REWRITE_GEN, changed, ms);
+#else
+    (void)what; (void)ms;
+#endif
+    return 0;
 }
 
 int s2a_module_map_mem(const char *what, const char *fixups, size_t fixups_len, const uint8_t *raw, size_t sz,
@@ -273,7 +305,7 @@ int s2a_module_map_mem(const char *what, const char *fixups, size_t fixups_len, 
         }
         span = size;
         // 补丁区可以是空的：改写不需要补丁的模块（多见于小 NRO）PATCH_OFF 正好等于文件长度
-        if (l->key_page_off + PAGE16 > size || (uint64_t)l->patch_off > size)
+        if (l->key_page_off + l->key_page_size > size || (uint64_t)l->patch_off > size)
             return fail(err, n, EINVAL, "%s: key page or patch area outside the file", path);
     }
     const uint64_t lb = l->load_bias;
@@ -306,8 +338,19 @@ int s2a_module_map_mem(const char *what, const char *fixups, size_t fixups_len, 
     if (far) { memcpy(m->base, raw, l->file_image_len); memcpy(a, raw + l->file_image_len, sz - l->file_image_len); }
     else memcpy(m->base, raw, sz);
     if (l2) memcpy(m->base + l->patch2_off, raw + sz, sz_all - sz);
+    // 改写语义代数低于本 App 的：在这份私有拷贝上就地补改到当前代（rewrite_gen.h），包文件不动；补不了的拒装并写明原因
+    if (l->rewrite_gen < S2A_REWRITE_GEN) {
+        uint8_t *patch = far ? a : m->base + l->patch_off;
+        size_t patch_bytes = far ? sz - l->file_image_len : sz - (size_t)l->patch_off;
+        e = s2a_module_gen_upgrade(what, l, m->base, patch, patch_bytes, l2 ? m->base + l->patch2_off : NULL, (size_t)l2, err, n);
+        if (e) { s2a_module_unmap(m); return e; }
+    }
+#if defined(__ANDROID__)
+    // 单款补丁按当前代的代码改：放在补改之后（出包时改写器的 pac_strip 也在一切改写之前）
+    s2a_01001b300b9be000_apply_archangel_wings(what, m->base, far ? (uint64_t)l->file_image_len : (uint64_t)sz);
+#endif
     uint64_t *page = (uint64_t *)(m->base + l->key_page_off);
-    memset(page, 0, PAGE16);
+    memset(page, 0, l->key_page_size);
     for (unsigned k = 0; k < S2A_KEY_N; k++) page[l->key_idx[k]] = slot_off[k];
 #if defined(__OHOS__)
     int64_t tsd_offset;
@@ -315,7 +358,7 @@ int s2a_module_map_mem(const char *what, const char *fixups, size_t fixups_len, 
     if (e) { s2a_module_unmap(m); return fail(err, n, e, "OHOS TSD probe is not ready"); }
     page[S2A_OHOS_TSDOFF_IDX] = (uint64_t)tsd_offset;
 #endif
-    if (mprotect(page, PAGE16, PROT_READ)) e = fail(err, n, errno, "mprotect key page");
+    if (mprotect(page, l->key_page_size, PROT_READ)) e = fail(err, n, errno, "mprotect key page");
     if (!e) e = seal_rx(m->base - lb, UP16(l->text_end + lb), "text", err, n);   // [base − 偏置, 宿主页网格上的代码段末)
     if (!e && far) {
         if (patch_len) e = seal_rx(a, patch_len, "patch area", err, n);

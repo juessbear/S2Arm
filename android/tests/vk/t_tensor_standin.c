@@ -41,8 +41,9 @@ int nvn_plat_flag(const char *n,int d){return n && !strcmp(n, "nvn_tensor_standi
 const char *nvn_plat_dir(int which) { (void)which; return NULL; }
 // 日志：tensor 类别的行留下来给断言数（红行数、局末统计行）
 static char g_log[64][512]; static unsigned g_nlog;
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
 void nvn_plat_log(int l,const char *c,const char *s){
-    fprintf(stderr,"[%s%s] %s\n",c?c:"",l==NVN_PLAT_LOG_RED?" 红":"",s?s:"");
+    s2a_test_logf("[%s%s] %s\n",c?c:"",l==NVN_PLAT_LOG_RED?" 红":"",s?s:"");
     if (c && !strcmp(c, "tensor") && g_nlog < 64) { snprintf(g_log[g_nlog++], sizeof g_log[0], "%s%s", l == NVN_PLAT_LOG_RED ? "RED " : "", s ? s : ""); }
 }
 static unsigned log_count(const char *needle, int red_only) {
@@ -108,6 +109,7 @@ int rp_fence_done(uint64_t f){(void)f;return 1;}
 nvn_gpu_cmd rp_xfer_cmd(uint64_t *last){rp_pass_flush(active);*last=serial;return active;}
 void rp_occl_draw(nvn_gpu_cmd c){(void)c;}
 int rp_post_gpu_write(uint64_t a,uint64_t n){(void)a;(void)n;return 0;}
+int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）
 int rp_pool_find(uint64_t a,uint64_t n,const uint8_t **m,uint64_t *s){uint64_t base=(uint64_t)(uintptr_t)guest;if(a<base||n>sizeof guest||a-base>sizeof guest-n)return 0;if(m)*m=guest;if(s)*s=sizeof guest;return 1;}
 size_t nvn_dirty_page_size(void){return 4096;}uint64_t nvn_dirty_now(void){return 1;}
 uint64_t nvn_dirty_mapping_generation(void){return 1;}int nvn_dirty_tracking_unreliable(void){return 1;}
@@ -122,6 +124,7 @@ nvn_gpu_view rp_view_by_id_decl(int i,uint8_t t,uint8_t k,int e,nvn_gpu_cmd c,te
 nvn_gpu_view rp_view_by_ubo_handle_decl(int i,uint8_t t,uint8_t k,nvn_gpu_cmd c,tex_t *o){return rp_view_by_id_decl(i,t,k,0,c,o);}
 void rp_decl_probe_begin(void){} int rp_decl_probe_end(void){return 0;}
 nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c,int samp,int base,uint32_t n,uint8_t dtt,uint8_t dcls,const char **why){(void)c;(void)samp;(void)base;(void)n;(void)dtt;(void)dcls;if(why)*why="pool_table_unresolved";return NULL;}
+nvn_gpu_buf rp_pool_mark_buf(void){return NULL;} void rp_pool_unmarked_note(void){}   // 本夹具不出整池数组：已读标记缓冲没有
 nvn_gpu_samp rp_samp_by_id(int i){(void)i;return NULL;}
 nvn_gpu_samp rp_samp_for_tex(int sid, int tid){(void)tid;return rp_samp_by_id(sid);}
 nvn_gpu_samp rp_samp_or_default(int sid, int tid) { return rp_samp_for_tex(sid, tid); }
@@ -137,6 +140,7 @@ void rp_pass_slot_size(int i,uint32_t *w,uint32_t *h){(void)i;*w=*h=64;}void rp_
 int rp_pass_parked(void){return 0;}void rp_pass_prepare_draw(nvn_gpu_cmd c,uint32_t color_write_mask){(void)c;(void)color_write_mask;} void rp_pass_want_layered(nvn_gpu_cmd c, int layered) { (void)c; (void)layered; }void rp_pass_land_reads(nvn_gpu_cmd c,const rp_pass_read *ts,int n){(void)c;(void)ts;(void)n;}
 void rp_pass_force_feedback(void) {}
 int rp_pass_begin(nvn_gpu_cmd c){(void)c;return 1;}void rp_pass_flush(nvn_gpu_cmd c){(void)c;pass_open=0;}
+void rp_pass_flush_for(nvn_gpu_cmd c,const tex_t*const*texs,int ntex,const uint64_t*spans,int nspan,const rp_pass_read*reads,int nread){(void)texs;(void)ntex;(void)spans;(void)nspan;(void)reads;(void)nread;rp_pass_flush(c);}   // 替身：按资源落地不在这里测，一律整体落地（同旧行为）
 int nvn_dirty_log_open(const void *s, uint64_t *i, uint64_t *c) { (void)s; (void)i; (void)c; return 0; }
 int nvn_dirty_log_read(const void *s, uint64_t i, uint64_t *c, void (*f)(void *, uintptr_t, uintptr_t), void *u) { (void)s; (void)i; (void)c; (void)f; (void)u; return 0; }
 int nvn_dirty_page_armed(const void *s, const void *a) { (void)s; (void)a; return 0; }
@@ -377,7 +381,7 @@ int main(void) {
     rp_buf_reset();
     nvn_gpu_buf_release(readback, NULL, NULL);
     for (int k = 0; k < NT; k++) { nvn_gpu_view_release(host_view[k]); nvn_gpu_tex_release(host_tex[k]); }
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     REQUIRE(!s2a_vk_device_destroy(&device, 1));
     printf("t_tensor_standin：7 臂，%u 处红\n", failures);
     return failures ? 1 : 0;

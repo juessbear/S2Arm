@@ -5,7 +5,6 @@ struct buf_alias { uint64_t lo, hi, phys, pool; };
 static struct buf_alias *aliases;
 static size_t alias_count, alias_cap;
 static int aliases_live;
-static uint64_t g_alias_min, g_alias_max;
 static unsigned g_alias_bounds_seq;
 // 别名表代际：表一变就推进。buf_address 的 64 格直接映射备忘据此整体失效，池指针 / 映射区被复用时不会答旧物理地址。
 static uint64_t g_alias_gen = 1;
@@ -81,6 +80,7 @@ static void alias_publish(struct alias_snap *s) {   // 持 g_bmu
     __atomic_store_n(&g_alias_max, alias_count ? aliases[alias_count - 1].hi : 0, __ATOMIC_RELAXED);
     __atomic_store_n(&aliases_live, alias_count != 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_alias_bounds_seq, seq + 2, __ATOMIC_RELEASE);
+    actr_pub();   // 活跃池不变时，改映射也可能改变写侧与包络的交集。仍在 alias_seq 的奇数窗口内。
 }
 static void alias_pub(void) {   // 持 g_bmu
     struct alias_snap *s = NULL;
@@ -110,7 +110,7 @@ static int alias_outside(uint64_t addr, uint64_t len) {
     if (seq & 1) return 0;
     const uint64_t min = __atomic_load_n(&g_alias_min, __ATOMIC_RELAXED);
     const uint64_t max = __atomic_load_n(&g_alias_max, __ATOMIC_RELAXED);
-    if (addr < max && (addr >= min || min - addr < len)) return 0;
+    if (alias_intersects(addr, len, min, max)) return 0;
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     return seq == __atomic_load_n(&g_alias_bounds_seq, __ATOMIC_RELAXED);
 }
@@ -208,7 +208,23 @@ static uint64_t buf_address(uint64_t addr, uint64_t len) {
     alias_memo_remember(addr, &entry);
     return out;
 }
-uint64_t rp_alias_test_resolve(uint64_t addr, uint64_t len) { return buf_address(addr, len); }   // 宿主用例：直接核换算结果与备忘命中
+uint64_t rp_alias_test_resolve(uint64_t addr, uint64_t len) { return buf_address(addr, len); }
+int rp_buf_alias_span(uint64_t addr, uint64_t len, uint64_t *phys) {
+    *phys = addr;
+    uint64_t end;
+    if (!len || __builtin_add_overflow(addr, len, &end)) return len ? -1 : 0;
+    if (!__atomic_load_n(&aliases_live, __ATOMIC_ACQUIRE) || alias_outside(addr, len)) return 0;
+    int r = 0;
+    pthread_mutex_lock(&g_bmu);
+    const size_t i = alias_search(aliases, alias_count, addr);   // 第一个 hi > addr 的段
+    if (i < alias_count && aliases[i].lo < end) {
+        const struct buf_alias *a = &aliases[i];
+        if (a->lo <= addr && end <= a->hi && a->phys) { *phys = a->phys + (addr - a->lo); r = 1; }
+        else r = -1;
+    }
+    pthread_mutex_unlock(&g_bmu);
+    return r;
+}   // 宿主用例：直接核换算结果与备忘命中
 static void alias_stale(struct shadow *s, struct mirror *m, uint64_t at, uint64_t len) {
     if (!m->synced) return;
     ep_bump();

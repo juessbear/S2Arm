@@ -58,7 +58,7 @@ def build_win(name, extra=()):
 def run_env(exe, case, env):
     e = {k: v for k, v in os.environ.items() if not k.startswith('S2A_')}; e.update(env)
     return subprocess.run([str(exe), case], capture_output=True, text=True, timeout=30, env=e)
-WIN = 72 << 30; GIB = 1 << 30
+WIN = 75 << 30; GIB = 1 << 30   # 窗口最大值（runtime/include/s2a_window.h S2A_WIN_SIZE）
 restore = {'S2A_SNAP_RESTORE': 'x', 'S2A_TEST_MAN_WIN': '0x2000000000+0x1000000000', 'S2A_TEST_MAN_CA': f'{0x2000000000 + WIN}\t{2 * GIB}'}
 win = build_win('snap-pin-win')
 def win_case(label, case, env, need=None):
@@ -84,8 +84,8 @@ win_case('restore-noman', 'restore-noman', {'S2A_SNAP_RESTORE': 'x'}, '快照清
 win_case('restore-mod-busy', 'restore-mod-busy', {**restore, 'S2A_TEST_BUSY': f'{0x2000000000 + WIN + 2 * GIB + (1 << 20):#x}'}, '【红】即时存档恢复：模块区')
 win_case('mod-arena-full', 'mod-arena-full', {'S2A_TEST_SNAP_PROP': '1'}, '切满')
 win_case('mod-arena-huge', 'mod-arena-huge', {'S2A_TEST_SNAP_PROP': '1'}, '切满')   # len 超过模块区：不回绕，同切满
-# mod-arena-none：占位页放在 150 / 300 / 400 GiB，档位 64 GiB × i（i = 1..5）起的 141 GiB 块都压到占位页，39 位里也没有 141 GiB 的空当；
-#   72 GiB 窗口仍能放进 [64, 150) GiB（plat_vm_reserve 第 1 档）
+# mod-arena-none：占位页放在 150 / 300 / 400 GiB，档位 64 GiB × i（i = 1..5）起的 144 GiB 块都压到占位页，39 位里也没有放得下的空当；
+#   75 GiB 窗口仍能放进 [64, 150) GiB（plat_vm_reserve 第 1 档）
 win_case('mod-arena-none', 'mod-arena-none', {'S2A_TEST_SNAP_PROP': '1', 'S2A_TEST_BUSY': '0x2580000000,0x4b00000000,0x6400000000'}, '【红】即时存档地址')
 # pin-twice：起两次 pin，窗口基址、区基址、模块区基址都必须一样（跨进程确定）。
 lays = []

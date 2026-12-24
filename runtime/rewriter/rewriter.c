@@ -2,6 +2,7 @@
  * Instruction ordering and byte layout intentionally follow the Python oracle.
  * capstone/lz4 provenance and preparation: THIRD_PARTY.md. */
 #include "rewriter.h"
+#include "rewrite_gen.h"
 #include <capstone/capstone.h>
 #include <lz4.h>
 #include <errno.h>
@@ -177,6 +178,8 @@ typedef struct {
   char error[600];
   uint8_t *img, *orig;
   size_t len, text, ro, data, filelen, imagesize, front, bias;   // bias：装载偏置 LOAD_BIAS（见 patch_nso.py）
+  int wide_rows;   // 宽屏表本模块行数（load 先数一遍，定续块数）
+  size_t keysz;   // 键区大小（KEY_PAGE_SIZE）：16 KB × (1 + 宽屏续块数)，见 wide_blocks
   A po, key, ehs;
   char id[33];
   Words patch, patch2;
@@ -1896,7 +1899,7 @@ static void window_emit(Window* w) {
       used |= w->seg.v[k].ins.v[i].regs;
   int S, T;
   pick(used, &S, &T);
-  /* 安卓/鸿蒙窗口一律抬帧：暂存 STPRE 抬 F，环内 sp 指令按同一 F 重编码（TotK main 的
+  /* 安卓/鸿蒙窗口一律抬帧：暂存 STPRE 抬 F，环内 sp 指令按同一 F 重编码（一款开放世界游戏 main 的
    * LL/SC 环里 ldr x18,[sp,#0xf0] 曾把整包打成 android-below-sp-v1 被打包器拒收）；
    * 写 sp / 写回 / 不认得的形态在 win_frame 里就 fail → 窗口记缺口，不产 below-sp 包 */
   int F = noredzone() ? win_frame(w) : 0;
@@ -4085,16 +4088,37 @@ typedef struct {
   int n;
   uint32_t w[FPS_VEN_MAX];
   char kind[FPS_VEN_MAX]; /* 0 = 原样；'a' = adrp:x<w>（w 存寄存器号）；'t' = tid:x<w>（w 存寄存器号）；'l' = bl:<w>（w 存目标偏移） */
+  const char* literal[FPS_VEN_MAX]; /* 's': str:xN:text (fix only), lifetime = fix_rows input line */
 } FpsVeneer;
 static void gen_fps_veneer(void* p) {
   FpsVeneer* v = p;
   A start = here();
+  size_t first = g->patch.n;
   for (int i = 0; i < v->n; i++)
     emit(v->kind[i] == 'a'   ? adrp((int)v->w[i], here(), g->key)
          : v->kind[i] == 't' ? (noredzone() ? 0xd53bd040u : 0xd53bd060u) | v->w[i] /* mrs Xn, tpidr_el0 / tpidrro_el0：同 tp() 的平台分法 */
          : v->kind[i] == 'l' ? branch(here(), (A)v->w[i]) | 0x80000000u
                              : v->w[i]);
   emit(branch(here(), v->off + 4));
+  /* 回跳后面放原函数入口和内联字符串。只回填跳板内的相对地址，切岛重试时重新计算。 */
+  for (int i = 0; i < v->n; i++) {
+    if (v->kind[i] == 'o') {
+      g->patch.v[first + i] = branch(start + 4 * i, here()) | 0x80000000u;
+      emit(iw(v->off));
+      emit(branch(here(), v->off + 4));
+    } else if (v->kind[i] == 's') {
+      /* ADR 位移按字节，目标四字节对齐。字符串和指令一起受 fix 行 512 字节的上限约束。 */
+      uint32_t words = (uint32_t)(g->patch.n - first - i);
+      g->patch.v[first + i] = 0x10000000u | (words << 5) | v->w[i];
+      const char* str = v->literal[i];
+      size_t len = strlen(str) + 1;
+      for (size_t j = 0; j < len; j += 4) {
+        uint8_t buf[4] = {0};
+        memcpy(buf, str + j, len - j < 4 ? len - j : 4);
+        emit(u32(buf));
+      }
+    }
+  }
   put(v->off, branch(v->off, start)); /* B，不是 BL：跳板末尾自己跳回原位下一条 */
 }
 /* 体字 i（共 n 条）能不能原样搬进跳板：与位置无关的指令照搬；条件跳只许落在 [0, n]（n = 末尾的回跳）。不行返回原因 */
@@ -4191,7 +4215,7 @@ static void sdk_movie_stop(void) {
     return;
   }
   A callee = stop + ((A)((int32_t)(iw(stop) << 6)) >> 6) * 4, next = fin ? to + ((A)((int32_t)(w << 6)) >> 6) * 4 : 0;
-  FpsVeneer v = {to, 4, {0xf9400260u, 0xb4000040u, (uint32_t)callee, fin ? (uint32_t)next : w}, {0, 0, 'l', fin ? 'l' : 0}};
+  FpsVeneer v = {to, 4, {0xf9400260u, 0xb4000040u, (uint32_t)callee, fin ? (uint32_t)next : w}, {0, 0, 'l', fin ? 'l' : 0}, {0}};
   g->guarding = 1;
   int ok = unit_run(to, gen_fps_veneer, &v, NULL);
   g->guarding = 0;
@@ -4205,11 +4229,27 @@ static void sdk_movie_stop(void) {
 }
 /* veneer 行（帧率表 / 游戏缺陷修补表共用）：解析体字与记号、核能否原样搬进跳板、在补丁区生成；失败记缺口（tag 为缺口类别）返回 0 */
 static int veneer_row(A off, char* a1, char* a2, char* a3, const char* tag) {
-  FpsVeneer v = {off, 0, {0}, {0}};
+  FpsVeneer v = {.off = off};
   const char* why = NULL;
   for (char* t = a1; t && !why; t = v.n == 1 ? a2 : v.n == 2 ? a3 : strtok(NULL, " \t\r\n")) {
     if (v.n == FPS_VEN_MAX) { why = "体字超过 32 条"; break; }
     char* e;
+    if (eq(tag, "fix") && eq(t, "original")) {
+      /* 只搬可独立重放的 sub sp, sp, #imm，位置相关指令不可原样复制。 */
+      if ((iw(off) & 0xff8003ffu) != 0xd10003ffu) { why = "original 要求函数入口为 sub sp, sp, #imm"; break; }
+      v.kind[v.n++] = 'o';
+      continue;
+    }
+    if (eq(tag, "fix") && !strncmp(t, "str:", 4)) {
+      char* sep = strchr(t + 4, ':');
+      if (!sep || !sep[1]) { why = "str: 缺寄存器或字符串"; break; }
+      *sep = 0;
+      int x = fps_reg(t + 4, 'x');
+      if (x < 0) { why = "str: 后寄存器不认"; break; }
+      v.literal[v.n] = sep + 1;
+      v.kind[v.n] = 's'; v.w[v.n++] = (uint32_t)x;
+      continue;
+    }
     if (!strncmp(t, "adrp:", 5)) {
       int x = fps_reg(t + 5, 'x');
       if (x < 0) { why = "adrp: 后寄存器不认"; break; }
@@ -4779,6 +4819,15 @@ typedef struct {
   const char* kind;
   int idx;
 } WideGen;
+/* 宽屏点的键区槽位（与 runtime/src/widen.c wval / whit 同一规则）：键区 = 键页（块 0）+ 续块，每块 16 KB = 2048 个 8 字节槽，跳板 adrp 到本块、
+ *   LDR / STR 的 12 位立即数够得着块内全部槽。块 0 与原布局逐槽相同：值槽 16 + 序号、命中槽 1024 + 序号，放前 WIDE_B0 = 1008 个点
+ *   （0–15 是线程键，2032–2047 是帧率表槽 FPS_SLOT_LO）；续块整块归宽屏：值槽 0–1023、命中槽 1024–2047。
+ *   原先只有块 0、超 1008 行整表不打（一款大型 3D 游戏的自动宽屏表 2892 行），现在按行数加续块，不设上限 */
+#define WIDE_B0 1008
+#define WIDE_BN 1024
+#define WIDE_BLK(i) ((i) < WIDE_B0 ? 0 : 1 + ((i) - WIDE_B0) / WIDE_BN)
+#define WIDE_VAL(i) ((uint32_t)((i) < WIDE_B0 ? 16 + (i) : ((i) - WIDE_B0) % WIDE_BN))
+#define WIDE_HIT(i) ((uint32_t)((i) < WIDE_B0 ? 1024 + (i) : WIDE_BN + ((i) - WIDE_B0) % WIDE_BN))
 static void gen_widen(void* p) {
   WideGen* q = p;
   A off = q->off, start = here();
@@ -4787,10 +4836,11 @@ static void gen_widen(void* p) {
     gate(&x, "wide", q->idx);
   } else {
     int d = q->w & 31;
-    emit(adrp(d, here(), g->key));
-    emit(STR(d, d, 1024 + q->idx));
-    // 值槽每格 8 字节（键页 + (16 + 序号) × 8）：f2h / i2h 装整个 X（LDR Xd，偏移按 8 缩放），其余装 W（LDR Wd，偏移按 4 缩放）
-    emit(in(q->kind, "f2h|i2h") ? (0xf9400000 | ((16 + q->idx) << 10) | (d << 5) | d) : (0xb9400000 | (((16 + q->idx) * 2) << 10) | (d << 5) | d));
+    uint32_t vs = WIDE_VAL(q->idx);
+    emit(adrp(d, here(), g->key + (A)WIDE_BLK(q->idx) * 0x4000));
+    emit(STR(d, d, WIDE_HIT(q->idx)));
+    // 值槽每格 8 字节（本块 + 槽 × 8）：f2h / i2h 装整个 X（LDR Xd，偏移按 8 缩放），其余装 W（LDR Wd，偏移按 4 缩放）
+    emit(in(q->kind, "f2h|i2h") ? (0xf9400000 | (vs << 10) | (d << 5) | d) : (0xb9400000 | ((vs * 2) << 10) | (d << 5) | d));
     emit(branch(here(), off + (in(q->kind, "asp|aspcap|aspcaps") ? 8 : 4)));
   }
   put(off, branch(off, start));
@@ -4820,32 +4870,13 @@ static void widen(void) {
   g->out = f;
   char line[2048];
   int rows = 0;
-  // 宽屏表一个模块最多 1008 行（跳板按行号取 key 页槽位，编码放不下更多）。超了不让整个改写失败（11-05 普查：女神异闻录5R 自动宽屏表 2892 行，
-  //   REQUIRE 失败 → 改写失败 → 整款出不了包）：宽屏是可选能力，本模块整张表都不用、打一行红，照常出 16:9 原生画幅的包。先数一遍再决定，不打半张表
-  {
-    int total = 0;
-    while (fgets(line, sizeof(line), f)) {
-      if (line[0] == '#' || line[0] == '\n')
-        continue;
-      char* name = strtok(line, "\t");
-      if (name && eq(name, g->r.module))
-        total++;
-    }
-    if (total > 1008) {
-      msg("【红】%s 宽屏表 %d 行，超过一个模块 1008 行的上限：本模块不打宽屏补丁（16:9 原生画幅照常出包；表 %s）\n", g->r.module, total, g->r.widen_tsv);
-      fclose(f);
-      g->out = NULL;
-      return;
-    }
-    rewind(f);
-  }
   while (fgets(line, sizeof(line), f)) {
     if (line[0] == '#' || line[0] == '\n')
       continue;
     char *name = strtok(line, "\t"), *offstr = strtok(NULL, "\t"), *kind = strtok(NULL, "\t\r\n");
     if (!name || !offstr || !kind || !eq(name, g->r.module))
       continue;
-    REQUIRE(++rows <= 1008);
+    REQUIRE(++rows <= g->wide_rows);   // 布局按 wide_count 数过的行数分了续块（load），两遍同一规则
     char* end;
     A off = strtoll(offstr, &end, 16);
     REQUIRE(!*end);
@@ -5842,6 +5873,8 @@ static int outputs(void) {
     fprintf(f, "# TARGET\t%s\n# REWRITE_ABI\t%s\n", tgt,
             g->below ? (g->ohos ? "ohos-below-sp-v1" : "android-below-sp-v1")
                      : (g->ohos ? "ohos-sp-safe-v1" : "android-sp-safe-v1"));
+    if (g->android)   /* 改写语义代数（rewrite_gen.h）：旧版安卓装载器当未知数值表头跳过。鸿蒙包在手机上现出、随签名载体验，不写 */
+      fprintf(f, "# REWRITE_GEN\t%d\n", S2A_REWRITE_GEN);
   }
   if (!g->ohos && g->bias)
     fprintf(f, "# LOAD_BIAS\t0x%zx\n", g->bias);
@@ -5849,8 +5882,8 @@ static int outputs(void) {
   hex(f, g->po);
   fprintf(f, "\n# KEY_PAGE_OFF\t");
   hex(f, g->key);
-  fprintf(f, "\n# KEY_PAGE_SIZE\t0x4000\n# TEXT_END\t0x%zx\n# RO_OFF\t0x%zx\n# DATA_OFF\t0x%zx\n",
-          g->text, g->ro, g->data);
+  fprintf(f, "\n# KEY_PAGE_SIZE\t0x%zx\n# TEXT_END\t0x%zx\n# RO_OFF\t0x%zx\n# DATA_OFF\t0x%zx\n",
+          g->keysz, g->text, g->ro, g->data);
   if (g->far)
     fprintf(f, "# IMAGE_SIZE\t0x%zx\n# FILE_IMAGE_LEN\t0x%zx\n", g->imagesize, g->filelen);
   if (g->dual) {
@@ -5983,6 +6016,27 @@ static int outputs(void) {
  * （pack/cpatch.py module_layout / MIRROR_FPSL）。原先键页只按 16 KB 取整，映像结尾正好压在 16 KB 边界上的模块（#1628 的主程序
  * 结尾 0x1e98000）空余为 0，变量整份放不下。运行时照表头 KEY_PAGE_OFF 定位键页、数据写入允许到键页前（runtime/src/cpatch.c），不另改 */
 #define KEY_TAIL_MIN 0x1000
+/* 宽屏表本模块的行数：键区大小在 load 定布局时就要定，widen 收点在后；被跳过的行不占序号，按行数取上界至多多留几页零页 */
+static void wide_count(void) {
+  g->wide_rows = 0;
+  if (!g->r.widen_tsv)
+    return;
+  FILE* f = fopen(g->r.widen_tsv, "rb");
+  if (!f)
+    fail("无法打开宽屏表：%s", strerror(errno));
+  g->out = f;
+  char line[2048];
+  while (fgets(line, sizeof(line), f)) {
+    if (line[0] == '#' || line[0] == '\n')
+      continue;
+    char* name = strtok(line, "\t");
+    if (name && eq(name, g->r.module))
+      g->wide_rows++;
+  }
+  REQUIRE(!ferror(f));
+  fclose(f);
+  g->out = NULL;
+}
 
 static void load(void) {
   FILE* f = fopen(g->r.input, "rb");
@@ -6007,7 +6061,11 @@ static void load(void) {
     REQUIRE(sz[i] <= INT_MAX && csz[i] <= INT_MAX);
   }
   uint32_t flags = u32(src + 12), bss = u32(src + 0x3c);
-  uint64_t end = (uint64_t)mo[2] + sz[2], near = ((end + bss + KEY_TAIL_MIN + 0x3fff) & ~0x3fffULL) + 0x4000;
+  wide_count();
+  int wb = g->wide_rows > 0 ? WIDE_BLK(g->wide_rows - 1) : 0;
+  g->keysz = 0x4000 * (size_t)(1 + wb);
+  if (wb) msg("%s 宽屏表 %d 行：键区加 %d 个续块（%zu KB）\n", g->r.module, g->wide_rows, wb, g->keysz >> 10);
+  uint64_t end = (uint64_t)mo[2] + sz[2], near = ((end + bss + KEY_TAIL_MIN + 0x3fff) & ~0x3fffULL) + g->keysz;
   near = (near + 0xffff) & ~0xffffULL;
   g->far = near > 0x7000000;
   REQUIRE(end <= SIZE_MAX - 0x10000 && end + bss < UINT32_MAX);
@@ -6042,7 +6100,7 @@ static void load(void) {
     g->po = -(A)g->front;
     g->filelen = (g->len + 0x3fff) & ~0x3fffULL;
     g->key = (g->len + bss + KEY_TAIL_MIN + 0x3fff) & ~0x3fffULL;
-    g->imagesize = g->key + 0x4000;
+    g->imagesize = g->key + g->keysz;
     g->po2 = (g->imagesize + 0xffff) & ~0xffffULL;   /* 后岛：键页后按 64 KB 对齐（只在双岛下用） */
     g->split = g->po2 / 2;
   } else {
@@ -6051,7 +6109,7 @@ static void load(void) {
     g->bias = !g->ohos && g->data < ((g->text + 0x3fff) & ~(size_t)0x3fff) ? (0x4000 - (g->data & 0x3fff)) & 0x3fff : 0;
     size_t key0 = ((g->len + g->bias + 0x3fff) & ~0x3fffULL) - g->bias;   /* 不留空余时的键页：空余已够的模块布局与原先逐字节相同 */
     g->key = ((g->len + g->bias + KEY_TAIL_MIN + 0x3fff) & ~0x3fffULL) - g->bias;
-    g->len += 0x4000 + (g->key - key0);   /* 键页后挪几页补丁区 po 跟着挪几页：po ≥ 键页末（key + 0x4000） */
+    g->len += g->keysz + (g->key - key0);   /* 键页后挪几页补丁区 po 跟着挪几页：po ≥ 键区末（key + keysz） */
     g->po = ((g->len + g->bias + 0xffff) & ~0xffffULL) - g->bias;
     /* 双岛的前岛：基址前 FRONT（映射从基址 − bias 起，前岛贴着它往前放，同一宿主页网格） */
     g->front = g->retry_front ? g->retry_front : 0x100000;
@@ -6185,58 +6243,8 @@ static void rel_upgrade(void) {
  *   （不回写且偏移 < -256、回写且偏移超出 [-256, 255]）留原字，scan() 记改写点 ldra 进补丁岛（算地址 + 取数两条）。
  *   eretaa / eretab 只在 EL1 以上可执行，用户态代码不会有，不改。orig（开自旋改写时才有）同步改。
  * 回：0 不是指针认证指令；1 *nw 为等长替换字；2 要进补丁岛（ldra） */
-static int pac_word(uint32_t w, uint32_t* nw, const char** k) {
-  if ((w & 0xfffff01fu) == 0xd503201fu) {   /* 提示空间 hint #imm：7 xpaclri、8/10 pacia1716/pacib1716、12/14 autia1716/autib1716、24–31 paciaz…autibsp */
-    unsigned imm = (w >> 5) & 0x7f;
-    if (imm == 7 || imm == 8 || imm == 10 || imm == 12 || imm == 14 || (imm >= 24 && imm <= 31)) {
-      *nw = NOP;
-      *k = "pac_hint";
-      return 1;
-    }
-    return 0;
-  }
-  if ((w & 0xffff0000u) == 0xdac10000u) {   /* 数据处理（单源）64 位 opcode2 = 1：0–7 pacia…autdb（Rn 任意）、8–15 paciza…autdzb、16/17 xpaci/xpacd（Rn = 31） */
-    unsigned op = (w >> 10) & 0x3f;
-    if (op < 8 || (op < 18 && ((w >> 5) & 31) == 31)) {
-      *nw = NOP;
-      *k = op < 16 ? "pac_sign_auth" : "pac_xpac";
-      return 1;
-    }
-    return 0;
-  }
-  if ((w & 0xfffffbffu) == 0xd65f0bffu) {   /* retaa / retab → ret */
-    *nw = 0xd65f03c0u;
-    *k = "pac_ret";
-    return 1;
-  }
-  if ((w & 0xfffff81fu) == 0xd61f081fu || (w & 0xfffff800u) == 0xd71f0800u) {   /* braaz / brabz、braa / brab → br Xn */
-    *nw = 0xd61f0000u | (w & 0x3e0u);
-    *k = "pac_br";
-    return 1;
-  }
-  if ((w & 0xfffff81fu) == 0xd63f081fu || (w & 0xfffff800u) == 0xd73f0800u) {   /* blraaz / blrabz、blraa / blrab → blr Xn */
-    *nw = 0xd63f0000u | (w & 0x3e0u);
-    *k = "pac_blr";
-    return 1;
-  }
-  if ((w & 0xff200400u) == 0xf8200400u) {   /* ldraa / ldrab Xt, [Xn, #simm10 × 8]{!}：M = bit 23，S = bit 22，imm9 = [20:12]，W = bit 11 */
-    int off = (int)(((w >> 12) & 0x1ff) | ((w >> 22) & 1) << 9);
-    off = (off & 0x200 ? off - 0x400 : off) * 8;
-    uint32_t nt = w & 0x3ffu;   /* Rn、Rt 原位 */
-    *k = "pac_ldr";
-    if (!(w & 0x800u) && off >= 0)
-      *nw = LDR(0u, 0u, (uint32_t)off / 8) | nt;   /* ldr Xt, [Xn, #off]（无符号缩放立即数，0–4088） */
-    else if (!(w & 0x800u) && off >= -256)
-      *nw = LDUR(0u, 0u, off) | nt;                 /* ldur Xt, [Xn, #off] */
-    else if ((w & 0x800u) && off >= -256 && off <= 255)
-      *nw = 0xf8400c00u | (((uint32_t)off & 511) << 12) | nt;   /* ldr Xt, [Xn, #off]!（前变址） */
-    else {
-      *k = "pac_ldr_site";
-      return 2;
-    }
-    return 1;
-  }
-  return 0;
+static int pac_word(uint32_t w, uint32_t* nw, const char** k) {   /* 判据在 rewrite_gen.h（装载器代数补改共用同一份） */
+  return s2a_pac_word(w, nw, k);
 }
 static void pac_strip(void) {
   const A hdr = g->text >= 0x80 && !memcmp(g->img + 0x10, "NRO0", 4) ? 0x80 : 0;   /* NRO 头是数据，同 scan() */

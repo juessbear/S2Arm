@@ -8,7 +8,7 @@
   - 写者开工处那道 release 栅栏（table_write_begin 里的 atomic_thread_fence）与读者复查前的 acquire 栅栏（find_span 里）：只约束弱序机器上的可见顺序，
     去掉它们，x86 宿主上答案不变；由 t_dirty_span_index.c 的并发用例（每次登记 / 注销都把永远在的条目整体挪一位）做压力，不在这里声称能杀。
   - 索引条目的 relaxed 原子读写改成普通读写：宿主上结果不变（TSan 才看得出），不在这里声称能杀。
-  - 池备忘的可答区间 [lo, lim)：池互不重叠时去掉它答案不变，池嵌套时会把内层地址答成外层的池、或让外层地址每次回落锁内；已由「快路不看可答区间」变异体覆盖。
+  - 池备忘的可答下界：4.6（同一片只认外层池）起恒等于答案池起点，是等价变异，生产里已删（推导见下面 pool_mutations 的注释）；上界由三层各自的「不看上界」变异体覆盖。
 
 「红在哪条断言」的判法：期望可以给几条同义断言（元组），任一条出现就算拦在了对的性质上；同一条性质在用例里往往不止一处断言
 （例如「装不下就不算命中」有越过池尾、池间空隙两处），不把「必须是哪一条」钉死，用例加项、挪位置时才不会误红。
@@ -42,7 +42,7 @@ VALIDATE = 'if (atomic_load_explicit(&g_table_epoch, memory_order_relaxed) == ep
 LEN_GUARD = 'if (len && a + len >= a) {'
 SM_ROW = 'atomic_store_explicit(&g_span_n, n - 1, memory_order_release);\n    span_sm_build(0, n - 1);'
 # 用注销函数结尾作锚，允许注销后还有共享页状态维护。
-REMOVE_TAIL = '    pthread_mutex_unlock(&g_slot_mu);\n}\nint nvn_dirty_tracked('
+REMOVE_TAIL = '    pthread_mutex_unlock(&g_slot_mu);\n    collect_alias();\n}\nint nvn_dirty_tracked('
 REMOVE_END_EDIT = ('    table_write_end();\n' + REMOVE_TAIL, REMOVE_TAIL)
 INDEX_BAD = '索引与槽位表对不上'
 WRONG_ANSWER = '答案与线性扫不一致'
@@ -85,42 +85,41 @@ dirty_mutations = [
     # 写者纪律：开工 / 收工的代际括号
     ('登记收工不加代际', [('span_insert(base, end, (uint32_t)slot);\n    if (r->aliases) log_inval_end();\n    table_write_end();', 'span_insert(base, end, (uint32_t)slot);\n    if (r->aliases) log_inval_end();')], '写者「登记」收工后代际'),
     ('注销收工不加代际', [REMOVE_END_EDIT], '写者「注销」收工后代际'),
-    ('重置会话收工不加代际', [('    log_inval_end();\n    table_write_end();\n    pthread_mutex_unlock(&g_slot_mu);\n}\n// Wait for this page to leave BUSY.', '    log_inval_end();\n    pthread_mutex_unlock(&g_slot_mu);\n}\n// Wait for this page to leave BUSY.')], '写者「重置会话」收工后代际'),
+    ('重置会话收工不加代际', [('    log_inval_end();\n    table_write_end();\n    pthread_mutex_unlock(&g_slot_mu);\n    unmap_alias(list);\n}\n// Wait for this page to leave BUSY.', '    log_inval_end();\n    pthread_mutex_unlock(&g_slot_mu);\n    unmap_alias(list);\n}\n// Wait for this page to leave BUSY.')], '写者「重置会话」收工后代际'),
     ('原地换底收工不加代际',
-     [('    table_write_end();\n    pthread_mutex_unlock(&g_slot_mu);\n    return 1;\n}\nuint64_t nvn_dirty_mapping_generation',
-       '    pthread_mutex_unlock(&g_slot_mu);\n    return 1;\n}\nuint64_t nvn_dirty_mapping_generation')], '写者「原地换底」收工后代际'),
-    ('登记完全不动代际', [('pthread_mutex_lock(&g_slot_mu);\n    table_write_begin();\n    int n = atomic_load(&g_nr);\n    int slot = -1;', 'pthread_mutex_lock(&g_slot_mu);\n    int n = atomic_load(&g_nr);\n    int slot = -1;'),
+     [('    table_write_end();\n    pthread_mutex_unlock(&g_slot_mu);\n    collect_alias();\n    return 1;\n}\nuint64_t nvn_dirty_mapping_generation',
+       '    pthread_mutex_unlock(&g_slot_mu);\n    collect_alias();\n    return 1;\n}\nuint64_t nvn_dirty_mapping_generation')], '写者「原地换底」收工后代际'),
+    ('登记完全不动代际', [('table_write_begin();\n    int n = atomic_load(&g_nr);\n    int slot = -1;', 'int n = atomic_load(&g_nr);\n    int slot = -1;'),
                           ('span_insert(base, end, (uint32_t)slot);\n    if (r->aliases) log_inval_end();\n    table_write_end();', 'span_insert(base, end, (uint32_t)slot);\n    if (r->aliases) log_inval_end();')],
      '写者「登记」收工后代际'),
-    ('注销完全不动代际', [('pthread_mutex_lock(&g_slot_mu);\n    table_write_begin();\n    range_t *r = NULL; int n = atomic_load(&g_nr), slot = -1;', 'pthread_mutex_lock(&g_slot_mu);\n    range_t *r = NULL; int n = atomic_load(&g_nr), slot = -1;'),
+    ('注销完全不动代际', [('table_write_begin();\n    if (r) {\n        n = atomic_load(&g_nr);', 'if (r) {\n        n = atomic_load(&g_nr);'),
                           REMOVE_END_EDIT],
      '写者「注销」收工后代际'),
 ]
 
 # ---------- 池查找备忘（rp_entry.c） ----------
 pool_mutations = [
-    ('池备忘不比代际', [('if (m->epoch != ep || addr < m->lo || addr >= m->lim) continue;', 'if (!m->epoch || ep == 0 || addr < m->lo || addr >= m->lim) continue;')],   # 代际不再比对（ep 从 1 起，ep == 0 恒假，只为不留未用变量告警）
+    ('池备忘不比代际', [('if (m->epoch != ep || addr >= m->lim) continue;', 'if (!m->epoch || ep == 0 || addr >= m->lim) continue;')],   # 代际不再比对（ep 从 1 起，ep == 0 恒假，只为不留未用变量告警）
      '0x200 + 0x10, 8) && rp_pool_find'),
     ('池备忘装不下也算命中',
      [('if (addr - m->a > m->n || len > m->n - (addr - m->a)) continue;', '/* 变异：不判装不装得下 */')],
      ('pm_check(B + 0xf80, 0x100)',    # 越过 P0 尾
       'pm_check(B + 0x1800, 0x10)')),  # P0 与 P1 之间的空隙：候选是 P0、装不下；两条都是「候选是它但装不下」
     ('池备忘给错长度', [('        t->mru = i; t->hits++;\n        t->l2[pool_l2_slot(addr)] = *m;   // 这次命中的池也写进前置直接映射：下一次同址 1 次探测就返回\n        if (mem) *mem = (const uint8_t *)(uintptr_t)m->a;\n        if (size) *size = m->n;', '        t->mru = i; t->hits++;\n        t->l2[pool_l2_slot(addr)] = *m;   // 这次命中的池也写进前置直接映射：下一次同址 1 次探测就返回\n        if (mem) *mem = (const uint8_t *)(uintptr_t)m->a;\n        if (size) *size = m->n + 1;')], 'pm_check(B + 0x800, 0x100)'),
-    ('前置直接映射被撤掉', [('    if (d->epoch == ep && addr >= d->lo && addr < d->lim &&', '    if (0 && d->epoch == ep && addr >= d->lo && addr < d->lim &&')],
+    ('前置直接映射被撤掉', [('    if (d->epoch == ep && addr < d->lim &&', '    if (0 && d->epoch == ep && addr < d->lim &&')],
      'rp_pool_l2_hits() == l2_warm + 1'),
-    ('前置直接映射不看可答下界', [('    if (d->epoch == ep && addr >= d->lo && addr < d->lim &&', '    if (d->epoch == ep && addr < d->lim &&')],
-     'm == B + IN_SMALL && n == SMALL'),
-    ('前置直接映射不看可答上界', [('    if (d->epoch == ep && addr >= d->lo && addr < d->lim &&', '    if (d->epoch == ep && addr >= d->lo &&')],
-     'm == B + AFTER && n == SMALL'),
+    # 「前置直接映射不看可答下界」已删（最近一格 / MRU 的 lo 同理）：4.6（同一片只认外层池）起是等价变异。可答下界 lo = max(答案池起点, 二分越过的外层池终点)；
+    #   越过的池起点 ≥ 答案池起点、又盖不住 [addr, addr+len)，终点 < addr+len ≤ 答案池终点 → 整段在答案池里 → 内层池，查找跳过（g_pool_inner）。
+    #   所以 lo 恒等于答案池起点，addr >= d->lo 与后面的覆盖检查（addr - d->a 无符号下溢）是同一个条件，去掉它行为不变，单测拦不住。
+    #   生产里这道守卫、lo 字段与 alo 计算已删（fix/pool-dead-lo），这里只留推导
+    ('前置直接映射不看可答上界', [('    if (d->epoch == ep && addr < d->lim &&', '    if (d->epoch == ep &&')],
+     'm == B + OVB && n == SMALL'),
     ('池备忘关着也查', [('if (!on) return 0;', '/* 变异：关着也查 */')], 'pm_hits() == hz && pm_lookups() == lz'),
-    ('快路不看可答区间', [('if (addr < lo || addr >= lim) return 0;   // outside the answer interval: the locked search decides', 'if (0 && (addr < lo || addr >= lim)) return 0;   // 变异：不看区间')],
-     'rp_pool_find(B + SMALL_OFF + 0x20, 0x40'),
-    ('快路被停用', [('    t->fast_hits++;\n    return 1;', '    (void)t; return 0;')],
-     'rp_pool_fast_hits() == fh0 + 1'),
-    ('池查找下界不并入跨过的小池',
-     [('for (int k = ci + 1; k <= cand; k++) {',
-       'for (int k = ci + 1; k <= cand && 0; k++) {   // 变异：lo 回退旧公式 [a, 下一起点)')],
-     'm == B + SMALL_OFF && n == SMALL'),
+    ('池备忘最近一格不看上界', [('    if (last->epoch == ep && addr < last->lim &&', '    if (last->epoch == ep &&')],
+     'rp_pool_find(B + OVB + 0x50, 0x10'),   # 4.6 起嵌套池是内层、不切断外层可答区间，只有部分重叠的外层池靠上界挡
+    ('池备忘 MRU 不看上界', [('if (m->epoch != ep || addr >= m->lim) continue;', 'if (m->epoch != ep) continue;')],
+     'rp_pool_find(B + OVB + 0x60, 0x10'),
+    # 「池查找下界不并入跨过的小池」同理已删：它让 lo 恒取答案池起点，而 4.6 下 lo 本来就恒等于答案池起点（推导见上），等价变异
 ]
 
 compile_flags = ['-O2', '-g', '-Wall', '-Wextra', '-Wno-unused-parameter']
@@ -152,7 +151,7 @@ pool_other = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear
 pool_flags = [*compile_flags, '-std=c11', '-D_DEFAULT_SOURCE', '-Werror',
               *('-I' + str(ROOT / x) for x in ('.', 'graphics/nvn/gfx/nvn', 'graphics/nvn/gfx/nvn/include', 'graphics/nvn/gfx/tex', 'graphics/nvn/replay'))]
 pool_objs = []
-# 回放核心对平台 / 后端可选件的弱引用：苹果 ld 默认不认未定义弱符号，逐个允许缺；清单只从源码登记生成（tools/weak_link_decl.py flags replay）
+# 回放核心对平台 / 后端可选件的弱引用：苹果 ld 默认不认未定义弱符号，逐个允许缺；清单按源码弱声明推出（tools/weak_link_decl.py flags replay）
 pool_link = subprocess.run([sys.executable, str(ROOT / 'tools/weak_link_decl.py'), 'flags', 'replay'], check=True, capture_output=True, text=True).stdout.split() if sys.platform == 'darwin' else []
 
 
@@ -232,7 +231,7 @@ void rp_test_pool_last_counts(unsigned *hits, unsigned *fallback) {
         ('撤掉最近命中', 'if (last->epoch == ep &&', 'if (0 && last->epoch == ep &&', 'cross_page_last'),
         ('最近命中不比代际', 'if (last->epoch == ep &&', 'if (last->epoch != 0 &&', 'removed_epoch_misses'),
         ('最近命中不比上界', ' && addr < last->lim &&', ' &&', 'nested_upper_bound'),
-        ('最近命中不比下界', ' && addr >= last->lo &&', ' &&', 'nested_lower_bound'),
+        # 「最近命中不比下界」已删：4.6 起 lo 恒等于答案池起点，等价变异（推导见上方变异表注释）
         ('最近命中不查长度', 'addr - last->a <= last->n && len <= last->n - (addr - last->a)', '1', 'inner_too_short'),
     ]:
         variant = mutate(entry_src, [(old, new)], name)

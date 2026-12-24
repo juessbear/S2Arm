@@ -7,6 +7,7 @@
 //   none-nobar  同 none，但用测试钩子关掉后端那道（检测器负控：同步校验必须报写后读冒险）
 //   resync      池不受写跟踪、本段中途回放自己按序改了这几页（rp_write_note，等同 OP_UPDATE_UB）：派发自己的解析在同一段里把池镜像重同步一次
 //               （回放层自录的传输写）→ 派发；屏障数含重同步自己开头那道。不受跟踪的池本段里同步过的页不再「每次使用都重传」，重同步要由写触发
+//   cs-xseg / cs-inherit  前段计算写，后段把输出当输入再翻倍，分别关闭 / 开启图形待同步位继承
 //   xseg        前一段传输写、提交；下一段派发（段末那道屏障只对主机可见）
 //   dd          传输写 → 派发 → 派发：数后端屏障，前一次派发前 1 道、两次派发之间 0 道（连续派发之间不多插）
 // 游戏屏障的记账（rp_pass_barrier / rp_pass_take_barrier）在这里是同语义的替身：OP_BARRIER → rp_pass.c 的接线在宿主用例 t_dispatch_barrier 里测。
@@ -31,11 +32,14 @@ const char *const *nvn_plat_vk_instance_exts(uint32_t *n){*n=0;return NULL;}
 VkResult nvn_plat_vk_surface_create(VkInstance i,void *w,VkSurfaceKHR *s){(void)i;(void)w;*s=VK_NULL_HANDLE;return VK_ERROR_EXTENSION_NOT_PRESENT;}
 int nvn_plat_window_size(void *w,uint32_t *x,uint32_t *y){(void)w;(void)x;(void)y;return 0;}
 void nvn_plat_safepoint(void){}
-static int dq_mode=-1;
+static int dq_mode=-1,inherit=-1;
 int nvn_plat_flag(const char *n,int d){
+ if(!strcmp(n,"nvk_barrier_opt"))return 1;
+ if(inherit>=0&&!strcmp(n,"nvk_pd_seg_inherit"))return inherit;
  if(!strcmp(n,"nvk_dq")){const char *e=getenv("S2A_REPLAY_DB_DQ");if(e&&strcmp(e,"0")&&strcmp(e,"1")){fprintf(stderr,"S2A_REPLAY_DB_DQ 只能是 0 / 1\n");s2a_vk_die(2);}dq_mode=e?atoi(e):d;return dq_mode;}   // 两级录制：缺省同产品；S2A_REPLAY_DB_DQ=0/1 两档都跑
  return !strcmp(n,"nvk_buf_dirtylog")&&getenv("S2A_REPLAY_DIRTYLOG_OFF")?0:d;}   // 脏页日志缺省开（同产品）；S2A_REPLAY_DIRTYLOG_OFF 跑关那一档
-void nvn_plat_log(int l,const char *c,const char *s){(void)l;fprintf(stderr,"[%s] %s\n",c?c:"",s?s:"");}
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
+void nvn_plat_log(int l,const char *c,const char *s){(void)l;s2a_test_logf("[%s] %s\n",c?c:"",s?s:"");}
 static void done(void *u,const nvn_gpu_done *d){(void)u;(void)d;}
 void rp_buf_reset(void);
 static nvn_gpu_shader shader(const char *dir,const char *name,const nvn_gpu_layout *layout){
@@ -64,6 +68,7 @@ int nvn_dpool_base(const void *p,int t){(void)p;(void)t;return 0;}
 const prog_t *nvn_prog_snap_get(uint64_t s,uint8_t k[6][8],uint8_t *o,uint8_t t[6]){(void)s;(void)k;(void)o;(void)t;return NULL;}
 int rp_depth_zero(void){return 0;}int rp_origin_lower_left(void){return 1;}
 void rp_perf_add(int i,uint64_t n){(void)i;(void)n;}uint64_t rp_seg_serial(void){return 1;}
+int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）
 uint64_t rp_sub_serial(void){return 1;}uint64_t rp_sub_fence(void){return 1;}
 int rp_fence_done(uint64_t f){(void)f;return 1;}
 static nvn_gpu_cmd active;
@@ -103,6 +108,7 @@ nvn_gpu_view rp_view_by_id_decl(int i,uint8_t t,uint8_t k,int e,nvn_gpu_cmd c,te
 nvn_gpu_view rp_view_by_ubo_handle_decl(int i,uint8_t t,uint8_t k,nvn_gpu_cmd c,tex_t *o){return rp_view_by_id_decl(i,t,k,0,c,o);}   // 夹具不另判「没登记」：同 rp_view_by_id_decl 替身
 void rp_decl_probe_begin(void){} int rp_decl_probe_end(void){return 0;}
 nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c,int samp,int base,uint32_t n,uint8_t dtt,uint8_t dcls,const char **why){(void)c;(void)samp;(void)base;(void)n;(void)dtt;(void)dcls;if(why)*why="pool_table_unresolved";return NULL;}   // 本夹具不出整池数组
+nvn_gpu_buf rp_pool_mark_buf(void){return NULL;} void rp_pool_unmarked_note(void){}   // 本夹具不出整池数组：已读标记缓冲没有
 nvn_gpu_samp rp_samp_by_id(int i){(void)i;return NULL;}
 nvn_gpu_samp rp_samp_for_tex(int sid, int tid){(void)tid;return rp_samp_by_id(sid);}
 nvn_gpu_samp rp_samp_or_default(int sid, int tid) { return rp_samp_for_tex(sid, tid); }   // 同 rp_samp_for_tex：替身不给默认采样器（产品 rp_res.c 没登记的号绑默认采样器）
@@ -123,15 +129,16 @@ void rp_pass_slot_size(int i,uint32_t *w,uint32_t *h){(void)i;*w=*h=1;}void rp_p
 int rp_pass_parked(void){return 0;}void rp_pass_prepare_draw(nvn_gpu_cmd c,uint32_t color_write_mask){(void)c;(void)color_write_mask;} void rp_pass_want_layered(nvn_gpu_cmd c, int layered) { (void)c; (void)layered; }void rp_pass_land_reads(nvn_gpu_cmd c,const rp_pass_read *ts,int n){(void)c;(void)ts;(void)n;}
 void rp_pass_force_feedback(void) {}   // 高级混合每笔强制重拍（rp_draw.c）：本夹具不链 rp_pass.c，同 rp_pass_prepare_draw 补桩
 int rp_pass_begin(nvn_gpu_cmd c){(void)c;return 0;}void rp_pass_flush(nvn_gpu_cmd c){(void)c;}
+void rp_pass_flush_for(nvn_gpu_cmd c,const tex_t*const*texs,int ntex,const uint64_t*spans,int nspan,const rp_pass_read*reads,int nread){(void)texs;(void)ntex;(void)spans;(void)nspan;(void)reads;(void)nread;rp_pass_flush(c);}   // 替身：按资源落地不在这里测，一律整体落地（同旧行为）
 void rp_pass_end(nvn_gpu_cmd c) { rp_pass_flush(c); }
 // 数后端录了几道 vkCmdPipelineBarrier：后端经 vkGetDeviceProcAddr 取入口（nvn_vk_dq.inc），在这里换成计数的那一份。
 // 两级录制（nvk_dq，缺省开）下真实 vkCmd* 稍后在录制线程上执行：回放函数返回时观察器可能还没跑。所以只在真实 vkCmd 入口里
 // 按发生顺序记快照（开命令缓冲 B / 传输写 T / 派发 D，各带当时的屏障数），最终提交、fence 完成之后再算，不在中途读计数、不加 drain。
 PFN_vkVoidFunction __real_vkGetDeviceProcAddr(VkDevice dev,const char *name);
 static PFN_vkCmdPipelineBarrier real_barrier;static PFN_vkCmdDispatch real_dispatch;static PFN_vkCmdUpdateBuffer real_update;static PFN_vkCmdCopyBuffer real_copy;static PFN_vkBeginCommandBuffer real_begin;
-static unsigned nbar;static struct{char k;unsigned bar;}ev[64];static int nev;   // k：B 开命令缓冲 / T 传输写 / D 派发 / P 屏障 / E 段末屏障（目标主机，当段界）；bar = 记这条时的屏障总数（含这条）   // 只由真实 vkCmd 入口写（录制线程）；fence 之后主线程读
+static unsigned nbar;static struct{char k;unsigned bar;VkPipelineStageFlags src,dst;}ev[64];static int nev;   // k：B 开命令缓冲 / T 传输写 / D 派发 / P 屏障 / E 段末屏障（目标主机，当段界）；bar = 记这条时的屏障总数（含这条）   // 只由真实 vkCmd 入口写（录制线程）；fence 之后主线程读
 static void note(char k){if(nev<64){ev[nev].k=k;ev[nev].bar=nbar;}nev++;}
-static void VKAPI_CALL count_barrier(VkCommandBuffer cb,VkPipelineStageFlags s,VkPipelineStageFlags t,VkDependencyFlags f,uint32_t nm,const VkMemoryBarrier *m,uint32_t nb,const VkBufferMemoryBarrier *b,uint32_t ni,const VkImageMemoryBarrier *im){nbar++;note(t&VK_PIPELINE_STAGE_HOST_BIT?'E':'P');real_barrier(cb,s,t,f,nm,m,nb,b,ni,im);}   // E：段末那道（目标是主机），段界
+static void VKAPI_CALL count_barrier(VkCommandBuffer cb,VkPipelineStageFlags s,VkPipelineStageFlags t,VkDependencyFlags f,uint32_t nm,const VkMemoryBarrier *m,uint32_t nb,const VkBufferMemoryBarrier *b,uint32_t ni,const VkImageMemoryBarrier *im){nbar++;note(t&VK_PIPELINE_STAGE_HOST_BIT?'E':'P');if(nev<=64){ev[nev-1].src=s;ev[nev-1].dst=t;}real_barrier(cb,s,t,f,nm,m,nb,b,ni,im);}   // E：段末那道（目标是主机），段界
 static void VKAPI_CALL note_dispatch(VkCommandBuffer cb,uint32_t x,uint32_t y,uint32_t z){note('D');real_dispatch(cb,x,y,z);}
 static void VKAPI_CALL note_update(VkCommandBuffer cb,VkBuffer b,VkDeviceSize o,VkDeviceSize n,const void *d){note('T');real_update(cb,b,o,n,d);}
 static void VKAPI_CALL note_copy(VkCommandBuffer cb,VkBuffer s,VkBuffer d,uint32_t n,const VkBufferCopy *r){note('T');real_copy(cb,s,d,n,r);}
@@ -158,7 +165,9 @@ void nvn_gpu_vk_test_xfer_barrier(int on) __attribute__((weak));   // 修前的�
 int main(int argc,char **argv){
  if(argc!=3){return 2;}
  const char *arm=argv[2];
- const int game=!strcmp(arm,"barrier"),xseg=!strcmp(arm,"xseg"),dd=!strcmp(arm,"dd");untracked=!strcmp(arm,"resync");
+ const int cs=!strcmp(arm,"cs-xseg")||!strcmp(arm,"cs-inherit");
+ if(cs)inherit=!strcmp(arm,"cs-inherit");
+ const int game=!strcmp(arm,"barrier"),xseg=cs||!strcmp(arm,"xseg"),dd=!strcmp(arm,"dd");untracked=!strcmp(arm,"resync");
  if(!game&&!xseg&&!dd&&!untracked&&strcmp(arm,"none")&&strcmp(arm,"none-nobar")){return 2;}
  if(!strcmp(arm,"none-nobar")){REQUIRE(nvn_gpu_vk_test_xfer_barrier);}
  struct s2a_vk_device d;char why[256];if(s2a_vk_device_create(&d,why,sizeof why)){fprintf(stderr,"%s\n",why);return 2;}
@@ -170,17 +179,18 @@ int main(int argc,char **argv){
  nvn_gpu_layout lay={0};lay.ent=e;lay.nent=1;prog.sh[0]=shader(argv[1],"bar_double.comp",&lay);
  memset(guest,0,sizeof guest);
  uint32_t init[64];for(uint32_t i=0;i<64;i++){init[i]=i*3;}
- if(untracked){memcpy(guest,init,sizeof init);}   // resync：内容在游戏内存里，派发的解析把它同步进镜像
+ if(untracked||cs){memcpy(guest,init,sizeof init);}   // resync：内容在游戏内存里，派发的解析把它同步进镜像
  rp_state_reset();rp_draw_reset();nvn_unimpl_reset();
  rp_S.ssbo[5][0].addr=(uint64_t)(uintptr_t)guest;rp_S.ssbo[5][0].size=512;
  GPU(nvn_gpu_cmd_begin(NULL,&active,&err));
- nvn_gpu_buf mirror=NULL;uint64_t off=0;REQUIRE(rp_buf_resolve(active,(uint64_t)(uintptr_t)guest,512,&mirror,&off));   // 镜像句柄：派发绑的是同一份（本段第一次同步：直接写进镜像）
+ nvn_gpu_buf mirror=NULL;uint64_t off=0;REQUIRE(rp_buf_resolve(active,(uint64_t)(uintptr_t)guest,cs?768:512,&mirror,&off));   // 镜像句柄：派发绑的是同一份（本段第一次同步：直接写进镜像）
  if(untracked){rp_write_note((uint64_t)(uintptr_t)guest,sizeof init);}   // resync：回放自己按序改了这几页（内容同原值）→ 派发的解析要重同步一次
  p_dispatch dp={0};dp.x=dp.y=dp.z=1;
  if(!untracked){rp_dispatch(active,&dp,NULL);}     // 预派发：吃掉开段那道屏障，只量被测的那一段（它写的后半段读回前会被覆盖）；
                                                    // resync 不预派发：预派发会登记 GPU 写，被测那次重同步就绕开了被读的区间
- if(!untracked){nvn_gpu_buf_write(active,mirror,off,init,sizeof init);}   // 被测的传输写（resync 臂由派发自己的解析录）
+ if(!untracked&&!cs){nvn_gpu_buf_write(active,mirror,off,init,sizeof init);}   // 被测的传输写（resync 臂由派发自己的解析录）
  if(xseg){GPU(nvn_gpu_cmd_commit(active,1,done,NULL,&err));GPU(nvn_gpu_cmd_begin(NULL,&active,&err));}
+ if(cs)rp_S.ssbo[5][0].addr+=256;   // 前一段写入的 64 个字成为本段输入
  if(game){rp_pass_barrier(NVN_BARRIER_ORDER_PRIMITIVES_BIT|NVN_BARRIER_INVALIDATE_SHADER_BIT);}   // 游戏的 OP_BARRIER
  rp_dispatch(active,&dp,NULL);   // 被测的派发：读传输写的
  if(dd){rp_dispatch(active,&dp,NULL);}     // dd：紧跟着再派发一次，中间没有传输
@@ -190,13 +200,26 @@ int main(int argc,char **argv){
  // 屏障数在 fence 之后按快照算：被测派发是第 tested 个（有预派发时是第 1 个），dd 的第二次是下一个
  const int tested=untracked?0:1,before=bar_before(tested,untracked?1:0),between=dd?bar_before(tested+1,0):0;
  REQUIRE(nev<=64&&before>=0&&between>=0);
+ if(!game && strcmp(arm,"none-nobar")){
+  int found=0;
+  for(int i=1,seen=0;i<nev;i++)if(ev[i].k=='D'&&seen++==tested){
+   const VkPipelineStageFlags src=ev[i-1].src,dst=ev[i-1].dst;
+   printf("transfer dispatch stages=%#x->%#x\n",src,dst);
+   if(xseg||untracked){REQUIRE(src==VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);}
+   else{REQUIRE((src&VK_PIPELINE_STAGE_TRANSFER_BIT)&&!(src&VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));}
+   REQUIRE(dst==(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT));
+   found=1;
+  }
+  REQUIRE(found);
+ }
  char seq[65];for(int i=0;i<nev&&i<64;i++){seq[i]=ev[i].k;}seq[nev<64?nev:64]=0;   // 真实 vkCmd 的发生顺序，读数行带出来便于对位
  const uint32_t *w=(const uint32_t*)(const void*)((const uint8_t*)nvn_gpu_buf_cpu(mirror)+off);unsigned bad=0;
- for(uint32_t i=0;i<64;i++){if(w[i]!=i*3){bad++;}if(w[64+i]!=i*6){bad++;}}
+ for(uint32_t i=0;i<64;i++){if(w[i]!=i*3){bad++;}if(w[64+i]!=i*6){bad++;}if(cs&&w[128+i]!=i*12){bad++;}}
+ if(cs)printf("cross-segment compute input=%u output=%u expected=12 inherit=%d\n",w[65],w[129],inherit);
  printf("dispatch-barrier mode=%s readback w[64+i]==i*6 mismatches=%u (w[65]=%u w[127]=%u) barriers_before_dispatch=%d barriers_between_dispatches=%d dirtylog_reads=%u dq=%d vkcmd=%s\n",arm,bad,w[65],w[127],before,between,log_reads,dq_mode,seq);
  for(int k=0;k<nw;k++)rp_buf_gpu_write_land(wkey[k],wid[k],0);
  rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);
- GPU(nvn_gpu_close(5000000000ull,&err));REQUIRE(!s2a_vk_device_destroy(&d,1));
+ GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));REQUIRE(!s2a_vk_device_destroy(&d,1));
  return bad?1:0;
 }
 

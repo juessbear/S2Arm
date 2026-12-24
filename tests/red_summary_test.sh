@@ -7,8 +7,11 @@
 #   ③ 反证：layer_edge ⑥ 那条真红日志（没有标记、没有失败子项摘要）重算仍是红、首行仍是「不通 ⑥ 真仓库」
 #   ⑤ graphics/gate.sh 红项证据：子项日志里带缩进的「  ✗ ⑦ …」进「判红行」段（11-23：dmsh_reuse 1 例不符，末 30 行全是 ✓、不符条目没留下）；
 #      反证：全 ✓ 的日志不出「判红行」段
+#   ⑪（12-15）日志夹坏字节、UTF-8 区域设置 → 照样取到真红行；⑫ 日志读不了 → 取材一行【红】带原因（改前两项都是静默空）
 #   ⑥ runtime/gate.sh 红组摘录：前面 80 行【红】环境噪声（> 4 KB）、后面一行「FAIL ⑦ …」→ 摘录里有这行 FAIL，且排第一（11-23 nvn_hybrid 三次红都被截掉）；
 #      反证：没有 FAIL 的输出摘录照旧有【红】行和末尾行
+#   ⑥b（12-22）同样 80 行【红】在前、末尾是 CHECK 宏「t_nvn2_codec:252 失败：…」与「make: *** … Error 1」→ 两行都进摘录、失败行排第一；
+#      反证：行中间带「失败」的【红】/ 说明行不算判据行
 #   ⑩ 红组输出里有截断的半个汉字（坏 UTF-8）、在 UTF-8 区域设置下摘录：后面的【红】缺件行和 FAIL 行照样进摘录（12-11 m5 macOS awk towc 中止、整段丢失）
 #   ⑦⑧ 见用例处注释（12-06 红在长输出中段、门禁守护整份留全文）
 #   ⑨ 金样（12-03 main 上 present_residency 那次红的步日志形状，路径换短）：graphics/gate.sh 红项证据每行带「  ┊   」前缀，
@@ -70,6 +73,16 @@ eval "$(sed -n '/^red_excerpt() {/,/^}/p' "$H/runtime/gate.sh")"
   echo "PASS ⑥ 随包有这一对"; echo "FAIL ⑦ 只有 .lzfse：第一次首遇就拿到拉取管线 0（期望 1）"; for i in $(seq 1 25); do echo "尾 $i"; done; } > "$T/rt.out"
 o=$(red_excerpt < "$T/rt.out")
 { [ "$(head -1 <<< "$o")" = "FAIL ⑦ 只有 .lzfse：第一次首遇就拿到拉取管线 0（期望 1）" ] && [ "$(wc -c <<< "$o")" -le 4100 ]; } && ok "⑥ 判据行排第一、摘录不超 4 KB" || no "⑥ 摘录首行：$(head -1 <<< "$o" | cut -c1-120)"
+# ⑥b CHECK 宏失败行 + make 的 Error 行（12-22 nvn2_codec 形状）：前面 80 行负对照【红】（> 4 KB），失败行与 make 行在末尾 → 两行都进摘录、失败行排第一
+{ for i in $(seq 1 80); do echo "[s2a] 【红】Switch 2 视频：缓冲 0 重复登记，回 0xfa26f（游戏拿到失败会自己中止）（第 $i 行）"; done
+  echo "AV1 追帧报给出图节奏的帧数：关 6、开 6"; echo "t_nvn2_codec:252 失败：g_trywait(g_sp_sev) && ((f_gstw)E(GS_TRYWAIT))(&h)"; echo "make: *** [native-test-nvn2_codec] Error 1"; } > "$T/rt3.out"
+o=$(red_excerpt < "$T/rt3.out")
+{ [ "$(head -1 <<< "$o")" = "t_nvn2_codec:252 失败：g_trywait(g_sp_sev) && ((f_gstw)E(GS_TRYWAIT))(&h)" ] && grep -qF "make: *** [native-test-nvn2_codec] Error 1" <<< "$o" && [ "$(wc -c <<< "$o")" -le 4100 ]; } \
+  && ok "⑥b CHECK 失败行排第一、make Error 行也在、不超 4 KB" || no "⑥b 摘录首行：$(head -1 <<< "$o" | cut -c1-120)"
+# ⑥b 反证：「失败」出现在行中间（负对照【红】里的「拿到失败」、说明文字）不算判据行，不抢到第一
+{ echo "[s2a] 【红】游戏拿到失败会自己中止"; echo "说明：取帧失败时重试"; echo "FAIL ② 真判据"; } > "$T/rt4.out"
+o=$(red_excerpt < "$T/rt4.out")
+[ "$(head -1 <<< "$o")" = "FAIL ② 真判据" ] && ok "⑥b 反证：行中间的「失败」不当判据行" || no "⑥b 反证首行：$(head -1 <<< "$o")"
 # ⑩ 坏 UTF-8（截断的半个汉字）不让摘录中止
 { echo "make: 开始"; printf '\xe5\x85\n'; echo "【红】native-test-x：本机没有 libavc 源码包 /a/b.tar.gz（先预置）"; echo "FAIL ③ 缺件"; } > "$T/bad.out"
 o=$(LC_ALL=en_US.UTF-8 red_excerpt < "$T/bad.out" 2>&1)
@@ -110,4 +123,11 @@ o=$(sum "$T/gold.log" "1 366")
 grep -q "成员数少于" <<< "$(red_lines "$T/gold.log")" && no "⑨ 金样：判红行明细里不该有配方回显的「成员数少于」" || ok "⑨ 金样：配方回显没进判红行明细（原样证据段照留）"
 printf '%s\n' '编译中' '【红】清单缺头文件 a.h' > "$T/h.log"
 [[ "$(sum "$T/h.log" "1 1" | head -1)" == *"【红】清单缺头文件 a.h"* ]] && ok "⑨ 反证：行首【红】照旧取" || no "⑨ 反证：行首【红】没取到"
+# ⑪（12-15）红步日志开头夹半个汉字（非法 UTF-8）、UTF-8 区域设置下：摘要照样取到后面的真红行（改前 macOS awk 整个退出、取材为空）
+printf '%s\n' "$(printf '\xe5\x9c')截断的记录" "FAIL: 真红在这（⑪）" > "$T/bad.log"
+o7=$(LC_ALL=zh_CN.UTF-8 LANG=zh_CN.UTF-8 red_view "$T/bad.log")
+grep -qF "FAIL: 真红在这（⑪）" <<< "$o7" && ok "⑪ 坏字节日志照样取到真红行" || no "⑪ 坏字节日志没取到真红行（实得：${o7:0:120}）"
+# ⑫ 解析本身失败（日志读不了）→ 取材里有一行【红】带原因，不是静默空
+o8=$(red_view "$T/没有这个日志.log")
+grep -q "^【红】门禁解析这一步的日志失败，红因可能不全：.*没有这个日志" <<< "$o8" && ok "⑫ 解析失败报【红】带原因" || no "⑫ 解析失败没报（实得：${o8:0:120}）"
 [ $bad = 0 ] && echo "red_summary 单测全过" || echo "red_summary 单测有不通"; exit $bad

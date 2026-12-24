@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/statvfs.h>
 #include <stdio.h>
 #include <sys/syscall.h>
@@ -325,10 +326,19 @@ static int backing_disk_fd(void) {
     if (!fstatat(root, "guest-disk.enabled", &marker, AT_SYMLINK_NOFOLLOW) &&
         S_ISREG(marker.st_mode)) {
         // mmap 的实际写入晚于稀疏文件扩展。留出空间余量，避免在已接近满盘时启用。
+        // 退回时写明是哪一条：#3232 玩家诊断只有一句「unavailable」，分不出是空间不够还是建不了临时文件。
         struct statvfs fs;
-        if (!fstatvfs(root, &fs) && (uint64_t)fs.f_bavail * fs.f_frsize >= (24ull << 30))
-            fd = openat(root, ".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
-        if (fd < 0) fprintf(stderr, "s2a: guest disk unavailable, using memfd\n");
+        if (fstatvfs(root, &fs)) {
+            fprintf(stderr, "s2a: guest disk unavailable (statvfs errno=%d), using memfd\n", errno);
+        } else {
+            const uint64_t avail = (uint64_t)fs.f_bavail * fs.f_frsize;
+            if (avail < (24ull << 30))
+                fprintf(stderr, "s2a: guest disk unavailable (free %llu MB < 24576 MB), using memfd\n",
+                        (unsigned long long)(avail >> 20));
+            else if ((fd = openat(root, ".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600)) < 0)
+                fprintf(stderr, "s2a: guest disk unavailable (O_TMPFILE errno=%d, free %llu MB), using memfd\n",
+                        errno, (unsigned long long)(avail >> 20));
+        }
     }
     close(root);
     return fd;
@@ -434,6 +444,50 @@ int plat_backing_map(void *addr, size_t size, uint32_t plat_prot, uint64_t pgoff
     }
     pthread_mutex_unlock(&g_bk_mu);
     return error;
+}
+
+// 只允许客体 VA 与背板文件偏移逐字节相同的共享映射。稀疏池、换底、私页和
+// 跨背板边界均不满足。只在首次武装线程核对 VMA，完成回调和缺页路径不建映射。
+static int direct_backing(uintptr_t base, size_t size) {
+    int fd;
+    struct stat st;
+    pthread_mutex_lock(&g_bk_mu);
+    int single = backing_part(base, size, &fd) == size && fd >= 0 && !fstat(fd, &st);
+    pthread_mutex_unlock(&g_bk_mu);
+    if (!single) return 0;
+    // 脏页跟踪可能已把客体页设成只读，文件身份和偏移不随保护变化。
+    FILE *maps = fopen("/proc/self/maps", "re");
+    if (!maps) return 0;
+    char line[512], prot[5];
+    uintptr_t at = base, end = base + size;
+    while (at < end && fgets(line, sizeof line, maps)) {
+        unsigned long lo, hi, off, ino;
+        unsigned maj, min;
+        if (sscanf(line, "%lx-%lx %4s %lx %x:%x %lu", &lo, &hi, prot, &off, &maj, &min, &ino) != 7) continue;
+        if (hi <= at) continue;
+        if (lo > at || prot[0] != 'r' || prot[3] != 's' || lo != off ||
+            ino != st.st_ino || makedev(maj, min) != st.st_dev) break;
+        at = hi;
+    }
+    fclose(maps);
+    return at >= end;
+}
+void *plat_backing_dirty_alias(void *addr, size_t size) {
+    uintptr_t base = (uintptr_t)addr;
+    if (!size || size > UINTPTR_MAX - base || plat_backing_ref(base, size)) return NULL;
+    if (direct_backing(base, size)) {
+        void *p = mmap(NULL, size, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+        if (p != MAP_FAILED) {
+            if (!plat_backing_map(p, size, PLAT_PROT_READ | PLAT_PROT_WRITE, base)) return p;
+            munmap(p, size);
+        }
+    }
+    plat_backing_unref(base, size);
+    return NULL;
+}
+void plat_backing_dirty_unmap(void *alias, size_t size, uintptr_t base) {
+    if (munmap(alias, size) || plat_backing_unref(base, size))
+        fprintf(stderr, "【红】 回写别名释放失败 %#lx + %#zx\n", (unsigned long)base, size);
 }
 
 int plat_backing_punch(uint64_t pgoff, size_t size, int *deferred) {

@@ -3,14 +3,20 @@
 // S2 一款 Switch 2 赛车游戏的虚拟贴图形状（8192×8192×68 ASTC 8×8 sRGB，12 级）：建时不占内存，映射几块只多那几块。
 // S3 同一物理内存背后的块（一张贴图里、同格式两张之间）共用一个堆页、读到同样纹素；内存搬走的块换自己一页；两张都释放后页全还。RGBA8 不共享。
 // S4 GPU 写的稀疏贴图：按物理内存共享的块读到经另一张贴图写进的内容，自己一页从零开始。
-// S5 GPU 写的块：页还回堆后再映射回同一内存记「丢失」，首次映射记「新」。
-// 期望值都由测试自己按块号 / 字节算出，不跑被测实现。旧代码（没有 nvn_stex.inc）编不过 = 红
+// S5 GPU 写的块：最后一块解除映射后页按物理内存留着，再映射回同一内存读到 GPU 写过的内容（记「保留」），首次映射记「新」；
+//    游戏释放那块物理内存（池收尾 → nvn_stex_phys_drop）后页才还，之后映射那个地址从零开始。旧代码（页当场还、从零开始）红在「content kept」，且没有 nvn_stex_phys_drop 编不过
+// S6 全空的堆还给系统（D-MN9Q 12-18）：16384² R8 GPU 写贴图全映射（4096 块 = 2 个 128 MB 堆）→ 全解除映射 + 释放后活堆回落到 1 个（热堆），
+//    退役的堆数 = 峰值 − 1、都已移出驻留集；再映射 1 块不新建堆；宿主不给 retire 时堆不还（同旧行为）。
+//    页在用的堆绝不退役：全映射后只留最后一块，它的堆留着（活堆 = 热堆 + 它），那一块再解除映射后才退役。
+//    负对照（行为变异，见提交说明）：全空不退役 → 红在「活堆回落」；页在用也退役 → 红在「在用的堆留着」
+// 期望值都由测试自己按块号 / 字节算出，不跑被测实现。旧代码（没有 nvn_stex.inc）编不过 = 红；S6 旧代码（宿主结构没有 retire）编不过 = 红
 #import <Metal/Metal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "../../graphics/nvn/gfx/nvn/nvn_tex.h"
 #include "../../graphics/nvn/gfx/nvn/nvn_stex.inc"
+#include "s2a_t_result.h"
 
 static int checks, fails;
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("  ✗ "); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -27,6 +33,8 @@ typedef struct { id<MTLBuffer> b; size_t used; id<MTLResidencySet> rs; __unsafe_
 static id<MTLBuffer> h_stage(void *c, size_t n, size_t *off) { host *h = c; size_t o = (h->used + 255) & ~(size_t)255; if (o + n > h->b.length) return nil; h->used = o + n; *off = o; return h->b; }
 static void h_resident(void *c, id<MTLAllocation> a) { host *h = c; [h->rs addAllocation:a]; [h->rs commit]; }
 static id h_encoder(void *c) { return ((host *)c)->enc; }
+static int g_retired;   // S6：退役的堆（立刻移出驻留集：测试里每次同步都已等 GPU 做完）
+static void h_retire(void *c, id<MTLAllocation> a) { host *h = c; [h->rs removeAllocation:a]; [h->rs commit]; g_retired++; }
 
 static id<MTLDevice> dev; static id<MTL4CommandQueue> q; static id<MTL4CommandAllocator> al; static id<MTLSharedEvent> ev; static uint64_t evv;
 static void run(void (^enc)(id<MTL4ComputeCommandEncoder>));
@@ -229,7 +237,7 @@ static void s4(void) {
     CHECK(sh, "S4 B's tile 0 does not read what the GPU wrote through A's tile 0, the memory they share");
     CHECK(zero, "S4 B's tiles of their own do not start as zeros");
     free(rb);
-    // A's tile 1 is unmapped (its page back to the heaps, holding 0x5a) and mapped again on other memory: it starts as zeros, not as the old page's content
+    // A's tile 1 is unmapped (its page kept for memory 0x101, holding 0x5a) and mapped again on other memory: it starts as zeros, not as the old page's content
     ga.map[1] = 0; sync_in(a, &gga, &hh); h.used = 0; ga.map[1] = 1; ga.phys[1] = 0x300ull << 16; ga.wr[1] = 1; sync_in(a, &gga, &hh); h.used = 0; ga.wr[1] = 0;
     uint8_t *ra = readback(ta, rs, 0, 0, 1024, 1024, 1024); zero = 1; int keep = 1;
     for (uint32_t y = 0; y < 256; y++) for (uint32_t x = 0; x < 512; x++) { uint8_t v = ra[(size_t)y * 1024 + x]; if (x >= 256) zero &= v == 0; else keep &= v == 0x5a; }
@@ -237,7 +245,8 @@ static void s4(void) {
     free(ra);
     [rs removeAllocation:ta]; [rs removeAllocation:tb]; [rs commit]; ta = nil; tb = nil;   // the textures go: their pages only go back to the heaps
     nvn_stex_free(a, q, NULL); nvn_stex_free(b, q, NULL);
-    CHECK(nvn_stex_mapped_bytes() == p0 && nvn_stex_tile_bytes() == t0, "S4 pages or tiles left after free");
+    nvn_stex_phys_drop(0x100ull << 16, 0x400ull << 16);   // the game frees the memory behind them (pool finalize): the pages kept for it go back
+    CHECK(nvn_stex_mapped_bytes() == p0 && nvn_stex_tile_bytes() == t0 && nvn_stex_retained_bytes() == 0, "S4 pages or tiles left after free");
     free(ga.map); free(ga.wr); free(ga.phys); free(gb.map); free(gb.wr); free(gb.phys);
     printf("  S4 GPU-written R8: a tile shared by its physical memory reads what the GPU wrote through the other texture, pages of their own start as zeros\n");
 }
@@ -253,20 +262,82 @@ static void s5(void) {
     host h = {[dev newBufferWithLength:4 << 20 options:MTLResourceStorageModeShared], 0, rs};
     [rs addAllocation:h.b]; [rs addAllocation:ta]; [rs commit]; [q addResidencySet:rs];
     nvn_stex_guest gga = {&ga, 0, g_mapped, g_changed, NULL, g_backing}; nvn_stex_host hh = {&h, h_stage, h_encoder, h_resident, NULL};
-    uint64_t gl0, gf0, l, f; nvn_stex_lost(NULL, &gl0, &gf0);
-    sync_in(a, &gga, &hh); h.used = 0; nvn_stex_lost(a, &l, &f);
-    CHECK(l == 0 && f == np, "S5 first mapping: %llu lost, %llu fresh, expected 0 and %llu", (unsigned long long)l, (unsigned long long)f, (unsigned long long)np);
-    // tile 1 unmapped (its page goes back: no other tile maps that memory), then mapped again on the same memory: lost
-    ga.map[1] = 0; sync_in(a, &gga, &hh); h.used = 0; ga.map[1] = 1; ga.wr[1] = 1; sync_in(a, &gga, &hh); h.used = 0; ga.wr[1] = 0;
-    nvn_stex_lost(a, &l, &f); CHECK(l == 1 && f == np, "S5 remap onto the dropped memory: %llu lost, %llu fresh, expected 1 and %llu", (unsigned long long)l, (unsigned long long)f, (unsigned long long)np);
-    // tile 2 moves onto memory no tile held: fresh
-    ga.phys[2] = 0x900ull << 16; ga.wr[2] = 1; sync_in(a, &gga, &hh); h.used = 0; ga.wr[2] = 0;
-    nvn_stex_lost(a, &l, &f); CHECK(l == 1 && f == np + 1, "S5 move onto new memory: %llu lost, %llu fresh, expected 1 and %llu", (unsigned long long)l, (unsigned long long)f, (unsigned long long)(np + 1));
-    uint64_t gl, gf; nvn_stex_lost(NULL, &gl, &gf); CHECK(gl - gl0 == 1 && gf - gf0 == np + 1, "S5 totals: %llu lost, %llu fresh", (unsigned long long)(gl - gl0), (unsigned long long)(gf - gf0));
-    [rs removeAllocation:ta]; [rs commit]; ta = nil;
+    uint64_t gk0, gf0, k, f, p0 = nvn_stex_mapped_bytes(); nvn_stex_counts(NULL, &gk0, &gf0);
+    sync_in(a, &gga, &hh); h.used = 0; nvn_stex_counts(a, &k, &f);
+    CHECK(k == 0 && f == np, "S5 first mapping: %llu kept, %llu fresh, expected 0 and %llu", (unsigned long long)k, (unsigned long long)f, (unsigned long long)np);
+    // the GPU writes every tile 0x5a; tile 1 is unmapped (no other tile maps that memory) and mapped again onto the same memory:
+    //   the guest's physical memory still holds what the GPU wrote (it is the game's memory, not the tile's), so the tile reads 0x5a again, counted as kept
+    id<MTLBuffer> src = [dev newBufferWithLength:1024 * 1024 options:MTLResourceStorageModeShared]; memset(src.contents, 0x5a, 1024 * 1024); [rs addAllocation:src]; [rs commit];
+    run(^(id<MTL4ComputeCommandEncoder> ce) { [ce copyFromBuffer:src sourceOffset:0 sourceBytesPerRow:1024 sourceBytesPerImage:1024 * 1024 sourceSize:MTLSizeMake(1024, 1024, 1) toTexture:ta destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)]; });
+    ga.map[1] = 0; sync_in(a, &gga, &hh); h.used = 0;
+    CHECK(nvn_stex_mapped_bytes() - p0 == np << 16 && nvn_stex_retained_bytes() == 0x10000, "S5 tile 1 unmapped: %llu heap pages in use (expected %llu, its page kept for the memory), %llu bytes kept",
+          (unsigned long long)((nvn_stex_mapped_bytes() - p0) >> 16), (unsigned long long)np, (unsigned long long)nvn_stex_retained_bytes());
+    ga.map[1] = 1; ga.wr[1] = 1; int64_t up = sync_in(a, &gga, &hh); h.used = 0; ga.wr[1] = 0;
+    nvn_stex_counts(a, &k, &f);
+    uint8_t *ra = readback(ta, rs, 0, 0, 1024, 1024, 1024); int keep = 1;
+    for (uint32_t y = 0; y < 256; y++) for (uint32_t x = 256; x < 512; x++) keep &= ra[(size_t)y * 1024 + x] == 0x5a;
+    free(ra);
+    CHECK(keep && up == 0 && k == 1 && f == np && nvn_stex_retained_bytes() == 0, "S5 remap onto the same memory: content kept %d (expected 1, was zeros), %lld bytes zeroed (expected 0), %llu kept, %llu fresh (expected 1 and %llu)",
+          keep, (long long)up, (unsigned long long)k, (unsigned long long)f, (unsigned long long)np);
+    // the game frees that physical memory while no tile maps it (pool finalize → nvn_stex_phys_drop): the page goes back; mapping that address later is new memory, zeros
+    ga.map[1] = 0; sync_in(a, &gga, &hh); h.used = 0;
+    unsigned dropped = nvn_stex_phys_drop((0x400 + 1) << 16, (0x400 + 2) << 16);
+    unsigned none = nvn_stex_phys_drop((0x400 + 2) << 16, (0x400 + np) << 16);   // memory still mapped: nothing to drop
+    CHECK(dropped == 1 && none == 0 && nvn_stex_retained_bytes() == 0 && nvn_stex_mapped_bytes() - p0 == (np - 1) << 16, "S5 memory freed: %u pages dropped (expected 1), %u while mapped (expected 0), %llu heap pages in use (expected %llu)",
+          dropped, none, (unsigned long long)((nvn_stex_mapped_bytes() - p0) >> 16), (unsigned long long)(np - 1));
+    ga.map[1] = 1; ga.wr[1] = 1; up = sync_in(a, &gga, &hh); h.used = 0; ga.wr[1] = 0; nvn_stex_counts(a, &k, &f);
+    ra = readback(ta, rs, 0, 0, 1024, 1024, 1024); int zero = 1;
+    for (uint32_t y = 0; y < 256; y++) for (uint32_t x = 256; x < 512; x++) zero &= ra[(size_t)y * 1024 + x] == 0;
+    free(ra);
+    CHECK(zero && up == 0x10000 && k == 1 && f == np + 1, "S5 after the memory was freed, mapping that address: zeros %d, %lld bytes zeroed (expected 65536), %llu kept, %llu fresh (expected 1 and %llu)",
+          zero, (long long)up, (unsigned long long)k, (unsigned long long)f, (unsigned long long)(np + 1));
+    uint64_t gk, gf; nvn_stex_counts(NULL, &gk, &gf); CHECK(gk - gk0 == 1 && gf - gf0 == np + 1, "S5 totals: %llu kept, %llu fresh", (unsigned long long)(gk - gk0), (unsigned long long)(gf - gf0));
+    // the texture goes: its pages are kept for the memory behind them until that memory goes
+    [rs removeAllocation:ta]; [rs removeAllocation:src]; [rs commit]; ta = nil;
     nvn_stex_free(a, q, NULL);
+    CHECK(nvn_stex_retained_bytes() == np << 16, "S5 texture freed: %llu bytes kept (expected %llu, every tile's memory)", (unsigned long long)nvn_stex_retained_bytes(), (unsigned long long)(np << 16));
+    nvn_stex_phys_drop(0x400ull << 16, (0x400ull + np) << 16);
+    CHECK(nvn_stex_retained_bytes() == 0 && nvn_stex_mapped_bytes() == p0, "S5 memory freed after the texture: %llu bytes kept, %llu heap pages in use beyond the start (expected 0 and 0)",
+          (unsigned long long)nvn_stex_retained_bytes(), (unsigned long long)((nvn_stex_mapped_bytes() - p0) >> 16));
     free(ga.map); free(ga.wr); free(ga.phys);
-    printf("  S5 GPU-written R8: a tile mapped again onto memory whose page had gone back counts as lost, onto new memory as fresh\n");
+    printf("  S5 GPU-written R8: a tile mapped again onto its memory reads what the GPU wrote (kept), onto freed memory starts as zeros (fresh)\n");
+}
+
+static void s6(void) {
+    nvn_texdesc d = {1, 0x1, 0x28, 0, 16384, 16384, 1, 1, 0, 0}; nvn_texlayout L; nvn_tex_layout(&d, &L); uint64_t np = L.size >> 16;
+    guest ga = {NULL, L.size, malloc(np), calloc(np, 1), calloc(np, 8)};
+    memset(ga.map, 1, np);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor new]; td.pixelFormat = MTLPixelFormatR8Unorm; td.width = 16384; td.height = 16384; td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    nvn_stex *a = nvn_stex_new(dev, td, &d, 1); CHECK(a != NULL, "S6 GPU-written sparse texture not created"); if (!a) return;
+    id<MTLTexture> ta = nvn_stex_take(a);
+    id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
+    host h = {[dev newBufferWithLength:4 << 20 options:MTLResourceStorageModeShared], 0, rs};
+    [rs addAllocation:h.b]; [rs addAllocation:ta]; [rs commit]; [q addResidencySet:rs];
+    nvn_stex_guest gga = {&ga, 0, g_mapped, g_changed, NULL, NULL}; nvn_stex_host hh = {&h, h_stage, h_encoder, h_resident, NULL, h_retire};
+    sync_in(a, &gga, &hh); h.used = 0;
+    unsigned peak = g_stx_live; int r0 = g_retired; uint64_t need = (np + STX_HEAP_PAGES - 1) / STX_HEAP_PAGES;
+    CHECK(np == 4096 && peak >= need, "S6 all %llu tiles mapped: %u live heaps, expected at least %llu", (unsigned long long)np, peak, (unsigned long long)need);
+    // 只留最后一块：它所在的堆页在用，不能退役
+    int lastpg = a->e[np - 1].page; unsigned lasth = lastpg >= 0 ? (unsigned)lastpg >> 16 : 0;
+    memset(ga.map, 0, np - 1); sync_in(a, &gga, &hh); h.used = 0;
+    CHECK(peak >= 2 && lastpg >= 0 && g_stx_heaps[lasth]->heap != NULL && g_stx_live == 2 && g_retired - r0 == (int)peak - 2,
+          "S6 all but the last tile unmapped: its heap %u %s, %u live heaps (expected 2: the hot one and that one), %d retired (expected %u)",
+          lasth, lastpg >= 0 && g_stx_heaps[lasth]->heap ? "kept" : "RETIRED while a page is in use", g_stx_live, g_retired - r0, peak - 2);
+    ga.map[np - 1] = 0; sync_in(a, &gga, &hh); h.used = 0;
+    CHECK(g_stx_live == 1 && g_retired - r0 == (int)peak - 1 && nvn_stex_heap_bytes() == (uint64_t)STX_HEAP_PAGES * STX_TILE,
+          "S6 all unmapped: %u live heaps (expected 1, the hot one), %d retired (expected %u)", g_stx_live, g_retired - r0, peak - 1);
+    ga.map[0] = 1; ga.wr[0] = 1; sync_in(a, &gga, &hh); h.used = 0; ga.wr[0] = 0;
+    CHECK(g_stx_live == 1 && g_retired - r0 == (int)peak - 1, "S6 one tile mapped again: %u live heaps, %d retired (expected 1 and %u: the hot heap, no new one)", g_stx_live, g_retired - r0, peak - 1);
+    // 不给 retire 的宿主：全空也不还
+    ga.map[0] = 0; nvn_stex_host keep = {&h, h_stage, h_encoder, h_resident, NULL, NULL};
+    memset(ga.map, 1, np); sync_in(a, &gga, &keep); h.used = 0; unsigned peak2 = g_stx_live;
+    memset(ga.map, 0, np); sync_in(a, &gga, &keep); h.used = 0;
+    CHECK(peak2 >= need && g_stx_live == peak2, "S6 host without retire: %u live heaps after unmapping all, expected %u kept", g_stx_live, peak2);
+    [rs removeAllocation:ta]; [rs commit]; ta = nil;
+    nvn_stex_free(a, nil, &hh);
+    CHECK(g_stx_live == 1 && nvn_stex_mapped_bytes() == 0, "S6 freed: %u live heaps (expected 1), %llu bytes of pages in use", g_stx_live, (unsigned long long)nvn_stex_mapped_bytes());
+    free(ga.map); free(ga.wr); free(ga.phys);
+    printf("  S6 empty heaps go back: one hot heap kept, the rest retired out of the residency set\n");
 }
 
 int main(void) {
@@ -277,8 +348,9 @@ int main(void) {
         printf("S2 a Switch 2 racing game's virtual texture shape\n"); s2();
         printf("S3 tiles with one memory behind them share a heap page\n"); s3();
         printf("S4 GPU-written sparse textures\n"); s4();
-        printf("S5 lost-content count of GPU-written sparse textures\n"); s5();
-        printf("%s t_nvn_stex: %d/%d checks passed\n", fails ? "✗" : "✓", checks - fails, checks);
-        return fails ? 1 : 0;
+        printf("S5 GPU-written tiles keep their memory's content across unmap / remap\n"); s5();
+        printf("S6 empty placement heaps go back to the system\n"); s6();
+        printf("t_nvn_stex: %d/%d checks passed\n", checks - fails, checks);
+        return S2A_T_RESULT("t_nvn_stex", fails);
     }
 }

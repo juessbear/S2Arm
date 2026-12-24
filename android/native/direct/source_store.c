@@ -38,7 +38,7 @@ static unsigned g_keep_fail_logged, g_over_budget_logged;
 #ifdef __APPLE__   // macOS 宿主单测：ld64 不接受未定义的弱引用（GNU ld / Android 接受），给一个弱的空实现兜底；Android 构建不走这里
 __attribute__((weak)) void s2a_source_log_line(const char *line) { (void)line; }
 #else
-// 弱链接[androiddraw]：s2a_source_log_line（前端提供；宿主单测不链 source_store.c 时为空）
+// 弱引用 s2a_source_log_line（前端提供；宿主单测不链 source_store.c 时为空）
 extern void s2a_source_log_line(const char *line) __attribute__((weak));
 #endif
 // 红行：先交前端出口（宿主日志）。安卓上宿主日志文件在下一局启动时才以 prev| 进 logcat，当局的 logcat 里一行也没有
@@ -434,6 +434,20 @@ int s2a_source_get_key(const uint8_t key[8], struct s2a_source_entry_view *out) 
     if (e) { fill_view(e, out); hit = 1; }
     pthread_mutex_unlock(&g_mu);
     return hit;
+}
+
+int s2a_source_miss_kind(const uint8_t key[8]) {
+    if (!key) return 1;
+    int kind = 1;
+    pthread_mutex_lock(&g_mu);
+    if (!g_index_ready) kind = 3;
+    else if (find_key_locked(key)) kind = 0;
+    else if (poisoned_locked(key)) kind = 2;
+    else
+        for (int32_t i = g_bucket[bucket_of(key)]; i >= 0; i = g_next[i])
+            if (live(&g_entries[i]) && !memcmp(g_entries[i].key, key, 8)) { kind = 2; break; }   // 有活条目却查不到：歧义或同 key 两份内容
+    pthread_mutex_unlock(&g_mu);
+    return kind;
 }
 
 int s2a_source_has(const uint8_t key[8]) {

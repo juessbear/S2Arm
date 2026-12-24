@@ -39,7 +39,7 @@
 extern "C" {
 #endif
 
-#define NVN_GPU_CONTRACT_VERSION 33   // 改任何签名或语义 +1；两个后端与核心同批改，t_nvn_backend.c 的签名表同批改
+#define NVN_GPU_CONTRACT_VERSION 34   // 改任何签名或语义 +1；两个后端与核心同批改，t_nvn_backend.c 的签名表同批改
 /* 定稿 #1（调用形式）：链接期直接调用 nvn_gpu_*。每个平台构建只链一个后端，Metal 3 / 4 的选择留在 Metal 后端内部。
    理由：零间接、可内联；同进程 A/B 对照没有真实消费者，不为它新增注册实体（vickwv 同意）。 */
 
@@ -106,7 +106,7 @@ enum {
     NVN_GPU_CAP_DYN_RASTER        = 1u << 17,  // 剔除 / 正反面 / 多边形模式是动态状态（Metal 恒有 / Vulkan extended_dynamic_state(3)）
     NVN_GPU_CAP_BLIT_SCALED       = 1u << 18,  // 带缩放 / 格式转换的贴图拷贝原生（Metal 无，核心 copy_t2t_draw 用绘制做；vkCmdBlitImage）
     NVN_GPU_CAP_GPU_DESWIZZLE     = 1u << 19,  // 后端能在 GPU 上解 NVN 块线性排布（Metal 现有 nvn_deswizzle_gpu.h；定稿 #3）
-    NVN_GPU_CAP_BLIT_DEPTH_STENCIL = 1u << 20, // 同格式 D24S8/D32FS8、二维单采样、最近点缩放（含全部模板位）
+    NVN_GPU_CAP_BLIT_DEPTH_STENCIL = 1u << 20, // 同格式 D24S8/D32FS8/D32F/D16、二维单采样、最近点缩放（带模板的写深度与全部模板位）
     NVN_GPU_CAP_NO_ATTACH_PASS    = 1u << 21,  // 能开一个附件都不挂的渲染通道（NVN 不挂目标照样绘制：片元只写存储 / 只为遮挡计数）。尺寸由 pass_desc 的 w / h 给；
                                                //   Vulkan 核心 1.0 恒有（零附件子通道 + 带宽高的帧缓冲）；Metal 的 renderTargetWidth / Height 没接，不置位 → 核心照旧跳过并记账
     NVN_GPU_CAP_REPORT_TIMESTAMP  = 1u << 22,  // 逐报告位置的时间戳：已校准 CLOCK_MONOTONIC ns；首版仅 Vulkan，Metal 明确不置位
@@ -164,6 +164,7 @@ typedef struct {
     size_t caps_record_bytes;
     const char *cache_dir;   // 管线 / 着色器二进制缓存目录；NULL = 不落盘。后端有界维护、收尾时写，不逐帧写盘，不提供公共 checkpoint
     const char *app_label;
+    const char *diag_dir;    // 诊断输出目录（诊断开关落盘，如安卓 nvk_spv_dump）；NULL = 不写诊断文件。平台层给，后端不反查平台层
 } nvn_gpu_open_desc;
 // 接管平台层已建好的设备与队列（单队列、单队列族，首版不扩多队列）。先后：平台 Prepare（建设备 / 选 profile）→ nvn_gpu_open → 平台给窗口 → nvn_gpu_surface_attach。
 // 语义：进程内同时只有一个打开着的后端；重复调用返回 NVN_GPU_E_ORDER。不拥有 host_device 的寿命（close 不销毁它，交还平台）。
@@ -274,6 +275,10 @@ nvn_gpu_rc nvn_gpu_view_create_color_attachment(nvn_gpu_tex t, const view_t *v, 
 //   出错：缺能力 → NVN_GPU_E_UNSUPPORTED；越界 / 不对齐 → NVN_GPU_E_ARG；不许悄悄换格式或截断。线程：[任意]
 nvn_gpu_rc nvn_gpu_view_create_buf(nvn_gpu_buf b, uint64_t off, uint64_t bytes, uint32_t nvn_format, nvn_gpu_view *out, nvn_gpu_err *err);
 void nvn_gpu_view_release(nvn_gpu_view v);
+// v33（B′ GL 直通，可选，只安卓 / 鸿蒙有）：把平台原生缓冲（安卓 AHardwareBuffer* / 鸿蒙 OH_NativeBuffer*）导入成二维贴图（RGBA8、单级单层）。
+//   内容由外部（GL 侧）写，只当 nvn_gpu_present 的源；每帧的外部同步见 nvn_gpu_present_ext_sync。缓冲的引用由驱动持有到贴图 release。线程：[任意]。
+//   出错：NVN_GPU_E_UNSUPPORTED（设备没有导入扩展 / 缓冲格式不是 R8G8B8A8_UNORM，why 写明）、NVN_GPU_E_ARG、NVN_GPU_E_OOM、NVN_GPU_E_STOPPED。
+nvn_gpu_rc nvn_gpu_tex_import_native(void *native, nvn_gpu_tex *out, nvn_gpu_err *err);
 // v21：取视图实际引用的贴图。借用到视图释放为止；缓冲视图和空句柄返回 NULL。
 nvn_gpu_tex nvn_gpu_view_texture(nvn_gpu_view v);
 // 采样器：samp_par 原样。归约 / LOD 偏置不原生时照建一个不带它们的采样器——模拟在核心选的 _se 变体里（能力位已如实报），去重缓存在核心。
@@ -313,6 +318,10 @@ typedef struct {
 // 标记位在采样器槽范围（0..127）之外：不认这种编码的旧消费方会落进「src_reg2 >= 128」的形状检查具名跳过，不会把它当槽号静默绑错。
 #define NVN_GPU_SAMP2_CONST   0x8000u
 #define NVN_GPU_SAMP2_ID_MASK 0x0FFFu
+// src_reg2 的「采样器半在游戏 UBO」编码（#3457）：贴图在 c2 分离贴图槽（src_reg 128..255）、采样器半是游戏 UBO 里的一个字（类型 1 句柄字 / 类型 2 采样器号）。
+//   标记位 | 程序 usrc 表下标（低 8 位，< RP_PROG_USRC_MAX），那一项的 samp 是采样器字来源（NVN_RB_SAMPU）。同样在 0..127 之外：旧消费方具名跳过。
+#define NVN_GPU_SAMP2_UBO     0x4000u
+#define NVN_GPU_SAMP2_UBO_IDX 0x00FFu
 typedef struct {
     const nvn_gpu_layout_ent *ent; uint32_t nent;
     uint32_t push_off, push_bytes;   // 本阶段 push 常量范围（0 字节 = 不用）；nvn_gpu_push 只许写进这个范围
@@ -395,6 +404,14 @@ typedef struct { uint32_t occlusion_slots; const char *label; } nvn_gpu_cmd_desc
 // 开一段命令。一次 NVN 提交可切成多段，段与段按 commit 顺序在 GPU 上执行。线程：[提交]。生命周期：到 commit 或 abort。
 // 出错：NVN_GPU_E_DEVICE / NVN_GPU_E_OOM / NVN_GPU_E_STOPPED / NVN_GPU_E_FAILED（时间线已失败终态，见 commit）。
 nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gpu_err *err);
+// 这个段到目前为止挂了多少暂存字节（上传 / 缓冲写的中转块，段在 GPU 上做完才还）。回放层据此把攒得太多的前置段先交出去，
+//   不让一次提交里成百上千张首用贴图的暂存一起压到段末（12-16 长局：进世界 1 秒建约 2000 张贴图，上传暂存涨到 0.85–1.37 GB）。
+//   可选：没实现的后端（回放层弱链接为空）= 不按暂存量切段
+uint64_t nvn_gpu_cmd_staging_bytes(nvn_gpu_cmd c);
+// 内存余量与总量（回放层回收贴图副本用，rp_res.c rp_res_tex_evict；判据见 nvn_tex_reclaim.h）：*avail = 系统此刻还能给本进程的内存字节，
+//   *total = 物理内存字节（安卓：MemAvailable / MemTotal；手机上显存就是系统内存）。回放层按 total 定可回收副本的预算，avail 低于门槛时加速回收。
+//   返回 0 = 读不到（不回收）。可选：没实现的后端（回放层弱链接为空）= 不回收。线程：[提交]。
+int nvn_gpu_mem_info(uint64_t *avail, uint64_t *total);
 // 丢弃一段未提交的命令（Stop / OOM / 核心放弃本次提交）：不执行、不调 done、不推进时间线；它对句柄的引用（总则 ①）随即解除。线程：[提交]。
 void nvn_gpu_cmd_abort(nvn_gpu_cmd c);
 
@@ -472,7 +489,7 @@ typedef struct {
 // 默认没有消费者调用此接口，不启用游戏编译能力。设备能力不足、上限不足明确返回 UNSUPPORTED 并写明 why。
 // create / release 线程：[任意]；bind 线程：[提交]，失败记该 cmd 的粘滞错误。布局来源须为 NVN_RB_TEXP / NVN_RB_SAMPP，
 // 布局 count 等于池 count + 1；当前布局 count 为 16 位，超过其可表达上限要具名拒绝。
-enum { NVN_GPU_POOL_IMAGE = 1, NVN_GPU_POOL_SAMPLER = 2 };
+enum { NVN_GPU_POOL_IMAGE = 1, NVN_GPU_POOL_SAMPLER = 2, NVN_GPU_POOL_IMAGE_TBUF = 3 };
 enum { NVN_GPU_POOL_EMPTY = 0, NVN_GPU_POOL_READY = 1, NVN_GPU_POOL_UNAVAILABLE = 2 };
 typedef struct {
     uint32_t state;
@@ -592,6 +609,25 @@ void nvn_gpu_blit(nvn_gpu_cmd c, nvn_gpu_view src, const NVNcopyRegion *sr, nvn_
 //   easu：FSR1 EASU（AMD FidelityFX，MIT）把 src 区域放大写满整张 dst（a = 1）。出错：粘滞 ORDER / ARG / UNSUPPORTED。线程：[提交]
 void nvn_gpu_tensor_domain(nvn_gpu_cmd c, nvn_gpu_view src, const int32_t sr[4], nvn_gpu_view dst, int dom);
 void nvn_gpu_easu(nvn_gpu_cmd c, nvn_gpu_view src, const int32_t sr[4], nvn_gpu_view dst);
+// 可选（Vulkan）：NVN2 DLSS 的时域超分一步（回放 rp_dlss.inc）：本帧色经 FSR1 EASU（映射折进 jitter）后，按深度 / 运动向量把 hist_in 重投影并夹取混合，写满 hist_out（RGBA16F，a = 本帧深度）。
+//   color/depth/motion/hist_in 为可采样单采样二维视图，hist_out 为可存储 RGBA16F 二维单级视图且与 hist_in 同尺寸；rect[4] = 各输入视图内的宿主存储像素 {x,y,w,h}；
+//   dst_w/dst_h = 输出内容尺寸（= hist 纹理尺寸）；in_w/in_h = 输入内容像素尺寸（jitter 与运动向量换算用）。
+//   flags 位 0 = 历史重置（忽略 hist_in，只做空间）。成功录制返回 1；管线 / 描述符建不出等不录返回 0（不置粘滞，调用方回落空间路径）。
+//   目前不读偏置掩码 / 曝光纹理 / 叠加调试项；pre_exposure 标量按核内直接乘入当前色后还原（火纹实测为 1）。
+//   参数不合法 / 通道内调用置粘滞错误并返回 0（调用方不要回落）。线程：[提交]
+typedef struct {
+    int32_t color_rect[4];
+    int32_t depth_rect[4];
+    int32_t motion_rect[4];
+    uint32_t dst_w, dst_h;
+    uint32_t in_w, in_h;
+    float jitter[2];
+    float mv_scale[2];
+    float pre_exposure;
+    uint32_t flags;
+} nvn_gpu_dlss_params;
+int nvn_gpu_dlss_temporal(nvn_gpu_cmd c, nvn_gpu_view color, nvn_gpu_view depth, nvn_gpu_view motion,
+                         nvn_gpu_view hist_in, nvn_gpu_view hist_out, const nvn_gpu_dlss_params *p);
 // 可选：CopyTextureToTexture 单层二维颜色变换。源为多采样浮点或归一化格式，目标为单采样颜色。
 // 源端点可反向，按目标中心选源纹素并平均全部样本。成功录制返回 1，失败令命令段报错并返回 0。
 int nvn_gpu_blit_msaa_color(nvn_gpu_cmd c, nvn_gpu_view src, const NVNcopyRegion *sr,
@@ -769,6 +805,17 @@ typedef struct {
     uint8_t _rsv[6];
 } nvn_gpu_present_desc;
 enum { NVN_GPU_SHOWN_AT = 0, NVN_GPU_SHOWN_DROPPED = 1, NVN_GPU_SHOWN_UNKNOWN = 2 };
+// v33（B′ GL 直通，可选）：给这个面的下一次 nvn_gpu_present 挂外部同步。wait_fd ≥ 0：合成读源图前先等这个同步 fd（所有权交给后端，
+//   不论成败都由后端关；设备没有 VK_KHR_external_semaphore_fd 时后端在主机上等它发出再合成，不跳过等待）。want_done = 1：合成段完成时发一个
+//   同步 fd，present 返回后用 nvn_gpu_present_ext_done_fd 取走（调用方关；GL 侧复用这张缓冲前等它）。导入等待 fd 失败时同样主机等。源是 nvn_gpu_tex_import_native 的贴图时，
+//   合成段首尾自己做外部队列族的取得 / 交还。线程：[上屏]。
+void nvn_gpu_present_ext_sync(nvn_gpu_surface s, int wait_fd, int want_done);
+// 取完成 fd。-1 一律表示「已读完、可直接复用」：要了完成 fd 却导不出（没有扩展 / 导出失败）时，这里在主机上等合成段做完才回 -1；
+//   这一帧没提交合成段（没读源图）也回 -1。线程：[上屏]
+int nvn_gpu_present_ext_done_fd(nvn_gpu_surface s);
+// 上屏器的外部图入口（定义与正本说明在 graphics/nvn/replay/rp_present.c / rp_exec.h）：这里再声明一次给 GL 直通的 EGL 层
+//   （graphics/nvn/gfx/gles/gles_egl.c）用，免得它为一个函数引回放层的头。两处签名必须一致：回放层源码经 rp_exec.h 同时看到两份，不一致编不过
+uint64_t rp_present_external(nvn_gpu_view v, uint32_t w, uint32_t h, int wait_fd, int *done_fd, double period_s);
 typedef struct { uint64_t ticket; uint32_t status; double at; } nvn_gpu_shown;   // at 只在 SHOWN_AT 时有意义（主机单调秒）
 typedef void (*nvn_gpu_presented_fn)(void *user, const nvn_gpu_shown *s);
 // 把 src 画进 drawable 并呈现。后端自己持有内部 blit / present 命令，排在同一 owner 之前提交的段之后，寿命归 close 管（定稿 #8）。
@@ -785,6 +832,12 @@ nvn_gpu_rc nvn_gpu_present(nvn_gpu_surface s, const nvn_gpu_drawable *dr, const 
 // 枚举后端自己的计数，name 为稳定的 ASCII 名；取代三十多个 nvn_be_*_stats 出口与安卓那排返回 0 的桩。take = 1：读后清零的计数清零。线程：[任意]。
 typedef void (*nvn_gpu_stat_fn)(void *user, const char *name, uint64_t value);
 void nvn_gpu_stats(nvn_gpu_stat_fn fn, void *user, int take);
+// 慢帧行（回放层上屏点每帧取一次、按帧取差，见 rp_present.c「慢帧」一节）：后端常开的进程累计读数，只读原子量、不加锁。
+//   建管线：绘制路径（游戏线程上按需建）与预热（后台）分开，各给条数与墙钟；首用未命中 = 驱动缓存也没命中、真编了的那部分。
+//   驱动缓存：取数据（vkGetPipelineCacheData，在哪个线程都算）的纳秒、写盘次数，以及此刻是否有写盘在进行。线程：[任意]。
+enum { NVN_SF_DRAW_N, NVN_SF_DRAW_NS, NVN_SF_WARM_N, NVN_SF_WARM_NS, NVN_SF_MISS_N, NVN_SF_MISS_NS,
+       NVN_SF_PLC_GET_NS, NVN_SF_PLC_SAVES, NVN_SF_PLC_BUSY, NVN_SF_N };
+void nvn_vk_slowframe_counters(uint64_t out[NVN_SF_N]);
 
 _Static_assert(NVN_GPU_E_LAST >= NVN_GPU_E_BASE - 99 && NVN_GPU_E_ARG < NVN_GPU_E_BASE, "nvn_gpu 错误码必须留在 [-1099, -1000]");
 

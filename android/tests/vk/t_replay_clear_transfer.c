@@ -22,7 +22,7 @@ static pool_t pool;
 struct list { alignas(8) uint8_t bytes[8192]; size_t size; };
 static struct list commands;
 int g_s2a_logfd = 2, s2a_nvn_rast_flip;
-static int hide_fold_cap, clear_delay_off, use_general, batch_clear, explicit_flags;
+static int hide_fold_cap, clear_delay_off, use_general, batch_clear, explicit_flags, sync_on;
 static pthread_mutex_t trace_mutex = PTHREAD_MUTEX_INITIALIZER;
 static VkCommandBuffer trace_cb;
 static unsigned clear_run, max_clear_run, general_clears, other_clears;
@@ -60,6 +60,12 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice dev
     return real;
 }
 int nvn_plat_flag(const char *name, int dflt) {
+    if (!strcmp(name, "nvk_barrier_opt") || !strcmp(name, "nvk_barrier_dedup") ||
+        !strcmp(name, "nvk_pd_reopen_exact") || !strcmp(name, "nvk_pd_seg_inherit") ||
+        !strcmp(name, "nvk_cs_publish_split")) {
+        REQUIRE(dflt == 0);
+        return sync_on ? 1 : dflt;
+    }
     if (!strcmp(name, "nvk_xfer_general")) return explicit_flags ? use_general : dflt;
     if (!strcmp(name, "nvk_clear_batch")) return explicit_flags ? batch_clear : dflt;
     if (clear_delay_off && !strcmp(name, "nvk_clear_tex_delay")) return 0;
@@ -137,7 +143,7 @@ static uint64_t submit_clear_xfer(queue_t *queue) {
     const uint64_t handle = (uintptr_t)commands.bytes;
     nvn_be_submit(queue, &handle, 1);
     const uint64_t signal = nvn_be_last_fence();
-    REQUIRE(signal && nvn_be_wait(signal, 5000000000ull));
+    REQUIRE(signal && nvn_be_wait(signal, 5000000000ull) == 1);
     // 没有待落地副作用的提交，nvn_be_wait 允许领先一格、不真等；异步提交下此刻录制线程可能还没录完，
     // 下面要读录制侧的清除计数，所以再按时间线真等到这次提交做完
     REQUIRE(nvn_gpu_ok(nvn_gpu_fence_wait(signal, 5000000000ull, NULL)));
@@ -292,10 +298,11 @@ static void clear_xfer_scene(const char *directory) {
 
 int main(int argc, char **argv) {
     REQUIRE(argc == 3);
+    sync_on = !strcmp(argv[2], "sync");
     clear_delay_off = !strcmp(argv[2], "no-delay");
     hide_fold_cap = !strcmp(argv[2], "no-cap");
     explicit_flags = strlen(argv[2]) == 2 && strspn(argv[2], "01") == 2;
-    REQUIRE(!strcmp(argv[2], "default") || clear_delay_off || hide_fold_cap || explicit_flags);
+    REQUIRE(!strcmp(argv[2], "default") || clear_delay_off || hide_fold_cap || explicit_flags || sync_on);
     use_general = !explicit_flags || argv[2][0] == '1';
     batch_clear = !explicit_flags || argv[2][1] == '1';
     char why[256];
@@ -311,7 +318,7 @@ int main(int argc, char **argv) {
     nvn_be_shutdown_session();
     nvn_gpu_shader_release(program.sh[0]);
     nvn_gpu_shader_release(program.sh[1]);
-    REQUIRE(OK(nvn_gpu_close(5000000000ull, &err)));
+    REQUIRE(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)));
     REQUIRE(!s2a_vk_device_destroy(&g_dev, 1));
     return 0;
 }

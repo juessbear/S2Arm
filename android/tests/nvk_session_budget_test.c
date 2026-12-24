@@ -38,13 +38,19 @@ int nvn_vk_pipe_demand_quiescent(void) { return atomic_load(&demand_idle); }
 void nvn_dirty_set_chunk_pages(uint32_t n) { (void)n; }
 void nvn_dirty_set_rearm_max_chunks(uint32_t n) { (void)n; }
 int nvn_dirty_log_configure(int enabled) { if (enabled) log_attempts++; return 0; } // 本夹具不提供真实写跟踪，保守拒绝。
+// 回写读时等（#3343）：会话打开时在 sync_lag=6 且开关开、服务层别名函数都在时注册；本夹具不链服务层（弱符号为空），只要链得上
+void nvn_dirty_rw_configure(void *(*map)(void *, size_t), void (*unmap)(void *, size_t, uintptr_t)) { (void)map; (void)unmap; }
+void nvn_dirty_rw_prep(uint64_t addr, uint64_t len) { (void)addr; (void)len; }
+void s2a_guest_read_prep_register(void (*fn)(uint64_t, uint64_t)) { (void)fn; }
 int nvn_plat_flag(const char *name, int dflt) { return !strcmp(name, "nvk_buf_dirtylog") ? (log_flag < 0 ? dflt : log_flag) : dflt; }   // log_flag -1 = 没设，取缺省
+const char *nvn_plat_dir(int which) { (void)which; return NULL; }   // nvk_session_open 取诊断目录交给后端；本夹具不落盘
 double s2a_direct_vk_display_refresh(void) { return 60; }
 void nvn_unimpl_reset(void) {}
 void nvn_vk_frame_log_dump(void) {}   // nvk_session.c 弱引用：本夹具调用 nvk_session_close，-dead_strip 不再裁掉它，macOS ld64 不收未定义弱引用；本用例不看帧日志
 size_t nvn_unimpl_dump(char *b, size_t n) { if (n) *b=0; return 0; }
 int nvn_unimpl_kinds(void) { return 0; }
 void rp_present_set_surface(nvn_gpu_surface s, int hz) { (void)s; (void)hz; }
+void rp_present_external_only(int on) { (void)on; }
 void rp_present_stats(uint64_t *s, uint64_t *d) { *s = *d = 0; }
 nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *e) { (void)d; (void)e; atomic_fetch_add(&backend_open_calls,1); return (nvn_gpu_rc){NVN_GPU_OK}; }
 void nvn_gpu_caps_get(nvn_gpu_caps *c) { memset(c, 0, sizeof *c); }

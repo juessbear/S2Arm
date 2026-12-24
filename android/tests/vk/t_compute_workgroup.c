@@ -34,8 +34,9 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_pipe_cache")) return 0;
     return dflt;
 }
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
 void nvn_plat_log(int level, const char *cls, const char *text) {
-    (void)level; fprintf(stderr, "[%s] %s\n", cls ? cls : "", text ? text : "");
+    (void)level; s2a_test_logf("[%s] %s\n", cls ? cls : "", text ? text : "");
 }
 static void done(void *u, const nvn_gpu_done *d) { (void)u; (void)d; }
 
@@ -360,7 +361,7 @@ int main(int argc, char **argv) {
     run_case("entry_small", two_entries, sizeof two_entries, "small", NULL, 0);
     run_case("entry_large", two_entries, sizeof two_entries, "large", "maxComputeWorkGroupInvocations", 0);
     if (argc == 3) guard_edges(argv[1]);
-    GPU(nvn_gpu_close(5000000000ull, &error)); REQUIRE(!s2a_vk_device_destroy(&device, 1));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &error)); REQUIRE(!s2a_vk_device_destroy(&device, 1));
     printf("workgroup cases=%u failures=%u\n", cases, failures);
     return failures ? 1 : 0;
 }

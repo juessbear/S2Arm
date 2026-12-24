@@ -42,6 +42,10 @@ namespace Ryujinx.Graphics.Shader
         /// <summary>Whether the host can look up a dynamically loaded guest uniform handle in the descriptor pools.</summary>
         bool QueryHostSupportsBindlessUniformHandles() => false;
 
+        /// <summary>S2A（直连）：追不到槽的贴图缓冲句柄按整池描述符数组回退时，把声明的数值类定为浮点。
+        ///   真机纹理缓冲池（NVN 贴图池里 target=BUFFER 的项）按浮点类建缓冲视图；只有直连翻译器答真，通用模式缺省假（缺事实）。</summary>
+        bool QueryS2APoolTextureBufferFallback() => false;
+
         /// <summary>
         /// S2A：特化状态运行时化（点大小、DepthMode、alpha 测试、绘制参数来源、贴图坐标归一化改读支持缓冲 s2a_flags / s2a_point）。缺省 = 进程开关
         /// TranslatorContext.S2ARuntimeState（通用模式，S2A_RUNTIME_STATE=0 关）；直连翻译器答假：直连宿主不填这几个字段，编成运行时判断只会多读多分支。
@@ -154,6 +158,16 @@ namespace Ryujinx.Graphics.Shader
         /// <param name="stage">翻译中的阶段</param>
         /// <returns>集合与绑定号</returns>
         SetBindingPair CreateS2AStorageOobRecordBinding(ShaderStage stage)
+        {
+            return new SetBindingPair(-1, -1);
+        }
+
+        /// <summary>
+        /// S2A：整池贴图已读标记缓冲（<see cref="S2APoolReadMark"/>）的绑定；宿主不收已读标记、或该阶段不能写存储缓冲时为 (-1, -1)，此时整池读照旧、不记。
+        /// </summary>
+        /// <param name="stage">翻译中的阶段</param>
+        /// <returns>集合与绑定号</returns>
+        SetBindingPair CreateS2APoolMarkBinding(ShaderStage stage)
         {
             return new SetBindingPair(-1, -1);
         }
@@ -474,6 +488,15 @@ namespace Ryujinx.Graphics.Shader
         /// Queries host GPU support for 64-bit floating point (double precision) operations on the shader.
         /// </summary>
         /// <returns>True if the GPU and driver supports double operations, false otherwise</returns>
+        /// <summary>
+        /// S2Arm: the consumer of the generated SPIR-V takes a float add on a 32-bit integer word (OpAtomicFAddEXT through a uint pointer; this tree's
+        /// SPIRV-Cross MSL backend). False keeps the compare-and-swap loop.
+        /// </summary>
+        bool QueryHostSupportsFloatAtomicAdd()
+        {
+            return false;
+        }
+
         bool QueryHostSupportsShaderFloat64()
         {
             return true;
@@ -622,6 +645,12 @@ namespace Ryujinx.Graphics.Shader
 
         /// <summary>S2A: bound sampled-view format for numeric type selection; Unknown preserves the upstream float declaration.</summary>
         TextureFormat QueryS2ASampledTextureFormat(int handle, int cbufSlot = -1)
+        {
+            return TextureFormat.Unknown;
+        }
+
+        /// <summary>S2A: format override for storage image accesses when the host supports formatless reads; Unknown keeps upstream behavior.</summary>
+        TextureFormat QueryS2AStorageImageFormat(int handle, int cbufSlot = -1)
         {
             return TextureFormat.Unknown;
         }

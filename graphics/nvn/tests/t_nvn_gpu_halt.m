@@ -20,6 +20,10 @@
 //      流程走真实截图入口（grab_present + nvn_snap_grab）：截图命令缓冲报内存用满 → nvn_snap_grab 回 -1、不写文件、不安全停、不通知宿主；下一张截图照常取到、写出文件
 //   ⑥ 负对照：截图命令缓冲报挂死 → 照旧安全停、通知宿主
 //   ⑦ 快照读回显卡内容读不成（这里用安全停造出「命令缓冲没交」）：snap_dump_tex 记一次 g_fr_read_lost（nvn_snap_save_body 据此判这份快照没存成，不拿缺贴图的新快照盖旧的）；负对照：正常读回不记、存下 1 张
+//   ⑩ 安全停时放掉 GPU 上等宿主事件（ev_wait 票号）的命令缓冲：停前确实等着（负对照），停后 2 秒内完成、事件值到已发最大票号（12-18 D-MN9Q）
+//   ⑨ 挂死在飞清单（12-18 D-6NRB，qf_keys_write，诊断包按它带着色器）：照 D-6NRB 0009 局提交 38 的在飞名单造 4 组——顶点/片元对 6ca3…/d120…、计算 a0dc…、
+//      同一顶点配另一片元 6ca3…/2f25…、计算 f989…。期望（手写）：首行注释，随后计算在前 a0dc… f989…，再按出现序 6ca3… d120… 2f25…（6ca3… 只一行），共 5 行键；
+//      没设兜底目录（DM_MSL_FALLBACK 空）→ 不写
 //      反证：去掉 grab_present 里显存不足那一支 → ⑤ 红（安全停）；nvn_snap_grab 不判空 → ⑤ 回 0、写空文件；fr_blit_planes 换回 cb_run && !cb.error → ⑦ 红
 #include "nvn_mtl_view.h"   // nvn_mtl.m 的声明视图（tools/nvn_mtl_view.py）：nvn_mtl.m 编一次、各单测共用，链 $(NVN_MTL_VIEW_LIB)
 #include "s2a_t_result.h"
@@ -60,6 +64,20 @@ int main(void) {
         char map[] = "/tmp/t_gpu_halt_map_XXXXXX"; int fd = mkstemp(map); if (fd < 0) return 2; close(fd); setenv("DM_NVN_SHMAP", map, 1);
         mtl_init();
         g_gpu_halt_notify = rec_notify; g_gpu_stuck_notify = rec_stuck;
+        {   char kd[] = "/tmp/t_gpu_halt_keys_XXXXXX"; if (!mkdtemp(kd)) return 2;
+            qf_set *q = malloc(sizeof *q + 4 * sizeof q->e[0]); q->n = 4;
+            q->e[0] = (qf_ent){0x6ca3fd09ebf7ef2bull, 0xd12080a378f76764ull, 0}; q->e[1] = (qf_ent){0xa0dc05788602dfa7ull, 0, 5};
+            q->e[2] = (qf_ent){0x6ca3fd09ebf7ef2bull, 0x2f2574cbe7fb2c94ull, 0}; q->e[3] = (qf_ent){0xf989993ee3712c8full, 0, 5};
+            char kp[300]; snprintf(kp, sizeof kp, "%s/gpufault.keys", kd);
+            unsetenv("DM_MSL_FALLBACK"); qf_keys_write(q, "main replay", 38);
+            VERIFY(access(kp, F_OK) != 0, "⑨ 没设兜底目录：不写清单");
+            setenv("DM_MSL_FALLBACK", kd, 1); qf_keys_write(q, "main replay", 38); unsetenv("DM_MSL_FALLBACK");
+            NSString *got = [NSString stringWithContentsOfFile:@(kp) encoding:NSUTF8StringEncoding error:nil];
+            NSArray *lines = [got componentsSeparatedByString:@"\n"];
+            NSString *keys = lines.count > 1 ? [[lines subarrayWithRange:NSMakeRange(1, lines.count - 1)] componentsJoinedByString:@","] : @"";
+            VERIFY([got hasPrefix:@"#"] && [keys isEqualToString:@"a0dc05788602dfa7,f989993ee3712c8f,6ca3fd09ebf7ef2b,d12080a378f76764,2f2574cbe7fb2c94,"],
+                   "⑨ 清单：首行注释、键 %s（期望 a0dc…,f989…,6ca3…,d120…,2f25…,）", keys.UTF8String);
+            free(q); unlink(kp); rmdir(kd); }
         NSError *hang = mtl4_err(1, @"Caused GPU Hang Error (00000003:kIOGPUCommandBufferCallbackErrorHang)", 3);
         NSError *victim = mtl4_err(1, @"Discarded (victim of GPU error/recovery) (00000005:kIOGPUCommandBufferCallbackErrorInnocentVictim)", 5);
         NSError *ignored = mtl4_err(5, @"Ignored (for causing prior/excessive GPU errors) (00000004:kIOGPUCommandBufferCallbackErrorSubmissionsIgnored)", 4);
@@ -176,16 +194,29 @@ int main(void) {
         [ok waitUntilCompleted];
         VERIFY(atomic_load(&g_gpu_commits) == c0 + 1, "负对照：安全停前放行计数 +1（%llu → %llu）", (unsigned long long)c0, (unsigned long long)atomic_load(&g_gpu_commits));
         VERIFY(mtl_gpu_cb_error(victim, "main replay", 6703) == 0 && mtl_gpu_cb_error(ignored, "segment", 6716) == 0 && !mtl_gpu_halted() && !g_notified, "InnocentVictim / SubmissionsIgnored 不触发全停");
+        // ⑩ 安全停放掉 GPU 上等宿主事件的命令缓冲（12-18 D-MN9Q：进程停下后退出卡住、整台手机被挡）：造一条真在 GPU 上等 g_evw_ev 到票号 5 的
+        //   命令缓冲（已放行到 2，票号 3–5 还在等）。期望（手写）：停之前 300 ms 内它不完成（负对照：确实在等）；安全停之后 2 秒内完成、事件值 = 5、待放表清空
+        if (!g_evw_ev) g_evw_ev = [g_dev newSharedEvent];
+        pthread_mutex_lock(&g_evw_mu); g_evw_ev.signaledValue = 2; g_evw_released = 2; g_evw_next = 5; g_nevw = 0;
+        static volatile uint32_t evv; for (uint64_t k = 3; k <= 5; k++) g_evw[g_nevw++] = (evw_t){&evv, 1, (uint32_t)k, k};
+        pthread_mutex_unlock(&g_evw_mu);
+        id<MTLCommandBuffer> wcb = [g_q commandBuffer]; [wcb encodeWaitForEvent:g_evw_ev value:5]; [wcb commit];
+        usleep(300000);
+        VERIFY(wcb.status != MTLCommandBufferStatusCompleted, "⑩ 负对照：安全停前等票号 5 的命令缓冲 300 ms 没完成（状态 %ld）", (long)wcb.status);
         VERIFY(mtl_gpu_cb_error(hang, "main replay", 6701) == 1 && mtl_gpu_halted(), "Hang → 安全停置位");
+        for (int i = 0; i < 200 && wcb.status != MTLCommandBufferStatusCompleted; i++) usleep(10000);
+        VERIFY(wcb.status == MTLCommandBufferStatusCompleted && g_evw_ev.signaledValue == 5 && g_evw_released == 5 && g_nevw == 0,
+               "⑩ 安全停放掉 GPU 等待：命令缓冲完成（状态 %ld）、事件值 %llu（期望 5）、待放 %d（期望 0）", (long)wcb.status, (unsigned long long)g_evw_ev.signaledValue, g_nevw);
         VERIFY(g_notified == 1 && strstr(g_note, "6701") && strstr(g_note, "kIOGPUCommandBufferCallbackErrorHang") && strstr(g_note, "main replay"), "宿主侧通知一次，带提交序号、队列与第一条错误原文");
         VERIFY(mtl_gpu_cb_error(hang, "main replay", 6709) == 1 && g_notified == 1, "再来 Hang 不重复通知");
 
         // ③ 停后一切提交入口不交
         uint64_t c1 = atomic_load(&g_gpu_commits), r1 = atomic_load(&g_gpu_refused);
         id<MTLCommandBuffer> a = [g_q commandBuffer]; int pa = cb_put(a);
-        id<MTLCommandBuffer> b = [g_q commandBuffer]; uint64_t t0 = now_ns(); int rb = cb_run(b); double ms = (now_ns() - t0) / 1e6;
+        id<MTLCommandBuffer> b = [g_q commandBuffer]; int rb = cb_run(b);
         VERIFY(!pa && a.status == MTLCommandBufferStatusNotEnqueued, "cb_put 不交（状态 %ld，0 = 未入队）", (long)a.status);
-        VERIFY(!rb && b.status == MTLCommandBufferStatusNotEnqueued && ms < 50, "cb_run 不交也不等（%.2f ms）", ms);
+        // 不量墙钟（12-17 墙钟上限普查）：cb_run 只在交了之后才等（commit → waitUntilCompleted），返回 0 且状态未入队 = 没交也就没等
+        VERIFY(!rb && b.status == MTLCommandBufferStatusNotEnqueued, "cb_run 不交也不等（返回 %d、状态 %ld，期望 0 / 0 未入队）", rb, (long)b.status);
         id<MTLCommandBuffer> c = [g_q3 ?: g_q commandBuffer]; m3_commit(c, nil, nil, 0);
         VERIFY(c.status == MTLCommandBufferStatusNotEnqueued, "m3_commit 不交");
         if (!g_m3 && g_q4) { id cb4 = [g_dev newCommandBuffer]; rec_commit_upload(cb4, nil); VERIFY(1, "Metal 4 rec_commit_upload 安全停后返回（没交未开始的命令缓冲，交了会抛异常）"); }
@@ -193,8 +224,10 @@ int main(void) {
         VERIFY(present_now(NULL, 1 / 60.0, 1, 1, NULL, nil, 0) == 0 && g_present_n == pn, "上屏 present_now 不交（上屏计数 %llu 不涨）", (unsigned long long)g_present_n);
         tex_t tx; memset(&tx, 0, sizeof tx);
         VERIFY(present_enqueue(&tx, 1 / 60.0, NULL, 0) == 0, "present_enqueue 回票号 0（游戏不等这一帧）");
-        t0 = now_ns(); nvn_be_drain(); ms = (now_ns() - t0) / 1e6;
-        VERIFY(ms < 50, "进后台排空 nvn_be_drain 立即返回（%.2f ms），不交不等", ms);
+        // 进后台排空：安全停后入口就返回，不再去交（拒交计数不动）、不碰上屏（计数不动）——不量墙钟（12-17 墙钟上限普查：原先 < 50 ms）
+        uint64_t r2 = atomic_load(&g_gpu_refused); pn = g_present_n; nvn_be_drain();
+        VERIFY(atomic_load(&g_gpu_refused) == r2 && g_present_n == pn, "进后台排空 nvn_be_drain 入口就返回：没去交（拒交 +%llu 次）、上屏计数不涨（期望 +0 / 不涨）",
+               (unsigned long long)(atomic_load(&g_gpu_refused) - r2));
         VERIFY(atomic_load(&g_gpu_commits) == c1 && atomic_load(&g_gpu_refused) > r1, "安全停后放行计数不涨（%llu），拒交 %llu 次", (unsigned long long)atomic_load(&g_gpu_commits), (unsigned long long)(atomic_load(&g_gpu_refused) - r1));
         // ⑧ 收尾只走一次（D-BZQY / D-H6WA / D-9NNQ）：没交的命令缓冲释放时 Metal 照样调完成回调，先挂后交会收尾两遍
         {   __block int n8 = 0; int put8 = -1;

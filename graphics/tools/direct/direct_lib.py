@@ -28,6 +28,7 @@ S2A_DIRECT_TARGETS=android（#783，发布目标 S2A_DIRECT_PUBLISH=android）�
 import ctypes, ctypes.util, collections, errno, fnmatch, glob, json, os, re, shutil, signal, subprocess, sys, threading, time
 
 WIN = os.name == 'nt'
+TOOL_HINT = '包已出好，可以玩；部分画面首次出现时可能卡一下，已自动记进诊断'   # 直连库工具出错的玩家提示（同 pack/stage_extract.sh tool_error 行；不叫失败、不用红，12-21）
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', '..', '..', 'tools'))
 from progress import Ticker  # noqa: E402
@@ -63,6 +64,39 @@ def die(msg=None, code=1):
 
 
 RED_LINES, RED_BYTES = 20, 1600   # 报红行里带的子命令原文：至多 20 行、按字节封顶（UTF-8 按字节截、不截半个字）
+
+
+def vk_fail_notes(tsv, pkg, smap, top=5):
+    """安卓 Vulkan 库翻译失败的诊断行（12-23 D-784W：一款 10723 键全失败，诊断只有总数，没有逐键原因、没有原件，定不了因）：
+    ① 失败原因按类计数（地址 / 16 位键 / 记录序号抹成占位，同一原因不因地址不同拆成上万类），取前 top 类；
+    ② 第一支失败的着色器（vk_build.tsv 按键名排序的第一个 failed）：shader_map.tsv 来源列里抽取认出的容器类型（「/路径#BNSH@0x2000#var0」取 BNSH）
+       与来源，加机器码前 32 字节十六进制——只取格式头、不取着色器内容，判抽取格式没认出（11-30 D-ASSQ「0x0 读到像头部的数据」）不用原件。
+    只读、只出文字：读不到哪样就写哪样读不到，不报红、不挡出包。不放 vklib/ 里：那个目录整个进 Vulkan 指纹 VkFp，改了玩家旧包的离线库全失效"""
+    out = []
+    try: rows = [l.split('\t') for l in lines_of(tsv) or []]
+    except Exception as e: return [f'Vulkan 失败诊断：vk_build.tsv 读不了（{type(e).__name__}）']
+    bad = [r for r in rows if len(r) > 2 and r[2] == 'failed']
+    if not bad: return out
+    norm = lambda w: re.sub(r'#\d+', '#…', re.sub(r'\b[0-9a-f]{16}\b', '<键>', re.sub(r'0x[0-9A-Fa-f]+', '0x…', w)))[:160]
+    for why, n in collections.Counter(norm(r[3] if len(r) > 3 else '') for r in bad).most_common(top):
+        out.append(f'Vulkan 失败原因 ×{n}：{why or "（没写原因）"}')
+    key = bad[0][0]
+    try:
+        loc = next((c for c in (l.split('\t') for l in lines_of(smap) or [] if not l.startswith('#')) if len(c) > 3 and c[3] == key), None)
+        if loc is None: return out + [f'Vulkan 第一支失败 {key}：shader_map.tsv 里没有这个键']
+        src = loc[4] if len(loc) > 4 else ''
+        m = re.search(r'#([A-Za-z0-9_]+)@', src)
+        kind = m.group(1) if m else '没认出'
+        head = '读不了'
+        try:
+            sys.path.insert(0, HERE)
+            import merge_extract as mx
+            code, _ = mx.split_rec(mx.Pack(os.path.join(pkg, loc[0]))[int(loc[1])])
+            head = f'{len(code)} 字节，前 32 字节 {code[:32].hex()}'
+        except Exception as e: head = f'读不了（{type(e).__name__}: {str(e)[:80]}）'
+        out.append(f'Vulkan 第一支失败 {key}（{loc[2]}，{loc[0]}#{loc[1]}）：容器 {kind}，来源 {src[:160]}；机器码 {head}')
+    except Exception as e: out.append(f'Vulkan 第一支失败 {key}：查不到位置（{type(e).__name__}: {str(e)[:80]}）')
+    return out
 
 
 def tail_of(text, n=RED_LINES, cap=RED_BYTES):
@@ -741,14 +775,18 @@ class Lib:
             # 退 4 = 直连用的工具自己出错（extract.py 头注释）：各目标都同退 3 出空库、运行时现编兜底（11-05 维护者定：直连库编不出照出包；安卓运行时也有现场编译），
             #   另打一行 🔴 写明工具出错（和合法缺口分得开），但不拦出包。12-10 起安卓目标在这里整单报红，Unreal + Oodle 存档这类款安卓出包全部失败（#2584），撤掉
             if xrc in (3, 4):
+                # 抽取各步的日志（split / s2x / ue_pak / glslc、RomFS 普查）在 X 下，工作目录随后整个删掉：X 也作 --logs-from 交给同一个进程拷进直连缓存 logs/，
+                #   出包收尾带进诊断包（#3315：0 支两款的诊断里只有一句结论，只能回头找玩家要日志和文件清单）
                 cmd = [PY, R + '/graphics/tools/direct/runtime_only_lib.py', OS, V, TID, 'auto', W + '/direct_gap.txt', PROF + '/game.tsv', '--gap-from', W + '/extract.log',
-                       '--swap-to', OUT, '--logs-from', W, '--logs-to', C]
+                       '--swap-to', OUT, '--logs-from', W, '--logs-from', X, '--logs-to', C]
                 rc, o = run(cmd, capture=True)
                 if o: print(o, flush=True)
                 if rc != 0: red('出运行时现编空直连库失败', cmd, rc, run.err + '\n' + o)
                 g = (lines_of(W + '/direct_gap.txt') or [''])[0].strip()
                 why = '直连抽取工具出错（不是合法缺口，见 extract.log），' if xrc == 4 else ''
-                if xrc == 4: say(f'🔴 {TID} 直连抽取工具出错（{g[:200]}）；照出运行时现编空直连库，不拦出包')   # 红行留着看得见，退出码照旧 0
+                if xrc == 4:   # 红行留着看得见，退出码照旧 0；降级表记 tool_error：玩家只见普通提示，出包入口（oneclick_win.py / oneclick.sh）见它整单退 5、内部按失败计（12-21）
+                    say(f'🔴 {TID} 直连抽取工具出错（{g[:200]}）；照出运行时现编空直连库，不拦出包')
+                    self.deg('tool_error', 1, TOOL_HINT, '直连库工具出错：' + re.sub(r'^直连库失败：', '', g)[:240])
                 done[0] = True; say(f'🟡 {TID} {why}离线 0 支、运行时首遇现编（{g[:200]}）'); raise Exit(0)
             if xrc != 0: red(f'抽取失败（{X}）', [self.PY, self.R + '/graphics/tools/direct/extract.py'], xrc, log_text(W + '/extract.log'), W + '/extract.log')
         # 翻译编译开工前复核盘（pack/jobs/space_rule.py，#265）：预估不够只打黄、照常开编（space_rule.py 恒退 0，不许堵门）；真写满时写盘报 ENOSPC，那才是物理停（disk_full）
@@ -826,7 +864,7 @@ class Lib:
         return p.wait()
 
     # ④⑤ 安卓（VK=1，#783）：graphics/tools/direct/vklib/dsh_vklib.py 按需编 dsh_vklib 再调：逐键出 Vulkan 产物，把成功批次打成 LibPack 容器 <临时输出>/b-<链>-vk/；
-    #   收表、出 keys.tsv（只列出成的键）、vk_build.tsv 副本与 direct_lib.json，换进位。不编 Metal，不出 ps_inputs / c1_full / cb_extent / 管线种子表
+    #   收表、出 keys.tsv（只列出成的键）、vk_build.tsv 副本、管线种子表（同苹果 seed_table）与 direct_lib.json，换进位。不编 Metal，不出 ps_inputs / c1_full / cb_extent
     def android(self, st):
         R, PY, TID, W, OS, P = self.R, self.PY, self.TID, self.W, self.OS, st['P']
         V = st['V']
@@ -835,8 +873,10 @@ class Lib:
         brc = self.nostall([W + '/vk', OS], vcmd := [PY, R + '/graphics/tools/direct/vklib/dsh_vklib.py', 'build', '--pkg', W + '/merged/pkg', '--profile', P, '--out', K,
                                              '--lib', L, '--chain', V, '--dsx', os.environ.get('DSX_LIB') or R + '/build/dsx/libdsx.dylib', '--work', W + '/vk/work',
                                              '--cas', self.cache_dir() + '/store', '--jobs', self.J], W + '/build.log')
+        notes = vk_fail_notes(K + '/vk_build.tsv', W + '/merged/pkg', P + '/shader_map.tsv')
+        for n in notes: say(n)
         if not (brc == 0 and os.path.isfile(K + '/vk_build.tsv') and nonempty(L + '/lib.idx')):
-            red(f'安卓 Vulkan 库出库失败 rc={brc}', vcmd, brc, log_text(W + '/build.log'), W + '/build.log')
+            red(f'安卓 Vulkan 库出库失败 rc={brc}' + ''.join('；' + n for n in notes), vcmd, brc, log_text(W + '/build.log'), W + '/build.log')
         try: shutil.copy(K + '/vk_build.tsv', OS + '/vk_build.tsv')
         except OSError as e: red('vk_build.tsv 拷不进输出目录', text=str(e))
         rows = [l.split('\t') for l in lines_of(K + '/vk_build.tsv') or []]
@@ -848,10 +888,11 @@ class Lib:
         tb = secs() - st['s']
         self.prog('收表')
         self.collect()
+        self.seed_table(st['KN'])
         nu, nk, miss = self.counts()
         m = json.load(open(W + '/merged/merge.json', encoding='utf-8'))
         put_json(OS + '/direct_lib.json', {'title': TID, 'chain': V, 'target': 'android', 'union': nu, 'built': nk, 'missing': miss, 'profile_only': st['PROF_ONLY'], 'aoc_dirs': st['AOCS'], 'merge': m,
-                                           'jobs': int(self.J), 'wall_s': {'split': st['ts'], 's2a_extract': st['tx'], 'merge': st['tm'], 'build': tb, 'total': secs() - st['T0']}})
+                                           'pso_seed': 'gen' if self.PSO_GEN else 'profile', 'jobs': int(self.J), 'wall_s': {'split': st['ts'], 's2a_extract': st['tx'], 'merge': st['tm'], 'build': tb, 'total': secs() - st['T0']}})
         self.prog('换进位')
         self.swap_out()
         self.done[0] = True
@@ -859,6 +900,29 @@ class Lib:
         head = '🟢' if miss == 0 else f'🟡 直连缺口（部分出库）：{GAPS or f"没出成 {miss} 支"}（运行时走现编）；'
         say(f'{head} {TID} 安卓 Vulkan 库 b-{V}-vk：并集 {nu}，出库 {nk}，没出成 {miss}；用时 抽取 {st["ts"]}+{st["tx"]} / 合并 {st["tm"]} / 出库 {tb} / 合计 {secs() - st["T0"]} 秒（{last_line(W + "/build.log")[:80]}）')
         raise Exit(0)
+
+    def seed_table(self, KN):
+        """⑤ 收表之后的管线种子表（苹果 / 安卓同一条路：两端宿主都按 R 行预建，安卓 android/native/gfx_plat/nvk_gfx_canon_warm.inc、nvk_gpl_warm.inc）。
+        配置档没有时 direct_lib.json 记 pso_seed=gen；配置档维护过的记 profile、收表时原样带了。经 pack/stage_direct.sh 出库（S2A_PSO_SEED_STAGE=1）不在这里生成，
+        归轻阶段 pack/stage_direct_seed.sh；这里只不发布配置档那份只有表头的空表。单独调用（Windows 出包 pack/orch/oneclick_win.py、单测）照旧在这里按快照的 seen.tsv 生成。
+        （12-16：安卓原先不进这一步，零配置推导的占位空表原样随包，玩家安卓包开局预热一直没料）"""
+        R, PY, TID, W, OS = self.R, self.PY, self.TID, self.W, self.OS
+        if self.PSO_GEN and os.environ.get('S2A_PSO_SEED_STAGE', '0') == '1': rmtree(OS + '/pso_manifest.tsv')
+        elif self.PSO_GEN:
+            # 种子表是锦上添花（审计 #1592 P1-100）：出不来只打【黄】、放只有表头的空表，库照常换进位
+            def seedsoft(why):
+                say(f'🟡 {TID} 管线种子表这次没生成：{why}；库照常出，缺的是首局管线预建（首遇现编）；包里那张空表的表头记着同一原因')
+                put(OS + '/pso_manifest.tsv', f'# Prewarm seed list: empty (generation failed at packing time: {why.replace(chr(9), "").replace(chr(10), "")[:200]}); pipelines compile at their first use\n')
+            if not os.path.isfile(KN + '/seen.tsv'): seedsoft(f'跑局知识快照缺 seen.tsv（{KN}）')
+            else:
+                rc, SK = run([PY, R + '/graphics/tools/direct/pso_layout.py', 'skey-size'], capture=True, err=W + '/pso_seed.log')
+                if rc != 0: seedsoft(f'量不出管线键字节数（{W}/pso_seed.log）')
+                elif run([PY, R + '/graphics/tools/direct/pso_seed.py', OS + '/pso_manifest.tsv', OS + '/keys.tsv', W + '/merged/shader_map.tsv', SK, KN + '/seen.tsv'], log=W + '/pso_seed.log', mode='a') != 0:
+                    seedsoft(f'pso_seed.py 失败：{last_line(W + "/pso_seed.log")[:200]}')
+                else: say(last_line(W + '/pso_seed.log')[:300])
+                # 来源 0 份不静默（同 pack/stage_direct_seed.sh zero_note）：份数取本次快照 run_knowledge.py 的汇总行「来源 N 份」
+                if re.search(r'^跑局知识快照：来源 0 份', '\n'.join(lines_of(W + '/run_knowledge.log') or []), re.M):
+                    say(f'【黄】{TID} 种子来源 0 份，开局预热无料（本机 pso_seed/ 没有这款、没设 S2A_PSO_SOURCES、云端也没取到）：包里种子表只有表头，首局管线全部首遇现编')
 
     def collect(self):   # ⑤ 收表（苹果 / 安卓同一张清单 TABLES）
         P = f'{self.W}/profile/{self.TID}'
@@ -887,6 +951,7 @@ class Lib:
         if rc != 0: red('spirv-cross 进程内库编不出', cmd, rc, run.err + '\n' + SPVC)
         BA = ['--pkg', W + '/merged/pkg', '--profile', P, '--game', BG, '--chain', V, '--inputs', BI, '--profile-rows', W + '/profile_rows.txt', '--out', MS, '--iosout', OS, '--publish', st['PUB'],
               '--cas', C + '/store', '--dsx', os.environ.get('DSX_LIB') or R + '/build/dsx/libdsx.dylib', '--spvc', SPVC, '-j', self.J, '--lock', self.TR + '/dmsh_chain.lock']
+        if os.environ.get('S2A_DIRECT_PIN'): BA += ['--pin', os.environ['S2A_DIRECT_PIN']]   # 本单留底目录（手机出包：作业目录下，缓存仓被系统清时从这里读回）
         if st['NOMAC']: BA.append('--no-mac')
         if st['NOIOS']: BA.append('--no-ios')
         if KM: BA += ['--export-mac', KM]
@@ -944,21 +1009,7 @@ class Lib:
         # ⑤ 收表、出 keys.tsv（以实际出成的 iOS 库为准）
         if not os.path.isdir(f'{OS}/b-{V}'): red(f'没出 b-{V}（出库退 0 却没写库目录）', bcmd, brc, log_text(log), f'{OS}/b-{V}；{log}')
         self.collect()
-        # 管线种子表（配置档没有时，direct_lib.json 记 pso_seed=gen；配置档维护过的记 profile、上面收表时原样带了）：经 pack/stage_direct.sh 出库（S2A_PSO_SEED_STAGE=1）不在这里生成，
-        #   归轻阶段 pack/stage_direct_seed.sh；这里只不发布配置档那份只有表头的空表。单独调用（Windows 出包 pack/orch/oneclick_win.py、单测）照旧在这里按快照的 seen.tsv 生成
-        if self.PSO_GEN and os.environ.get('S2A_PSO_SEED_STAGE', '0') == '1': rmtree(OS + '/pso_manifest.tsv')
-        elif self.PSO_GEN:
-            # 种子表是锦上添花（审计 #1592 P1-100）：出不来只打【黄】、放只有表头的空表，库照常换进位
-            def seedsoft(why):
-                say(f'🟡 {TID} 管线种子表这次没生成：{why}；库照常出，缺的是首局管线预建（首遇现编）；包里那张空表的表头记着同一原因')
-                put(OS + '/pso_manifest.tsv', f'# Prewarm seed list: empty (generation failed at packing time: {why.replace(chr(9), "").replace(chr(10), "")[:200]}); pipelines compile at their first use\n')
-            if not os.path.isfile(KN + '/seen.tsv'): seedsoft(f'跑局知识快照缺 seen.tsv（{KN}）')
-            else:
-                rc, SK = run([PY, R + '/graphics/tools/direct/pso_layout.py', 'skey-size'], capture=True, err=W + '/pso_seed.log')
-                if rc != 0: seedsoft(f'量不出管线键字节数（{W}/pso_seed.log）')
-                elif run([PY, R + '/graphics/tools/direct/pso_seed.py', OS + '/pso_manifest.tsv', OS + '/keys.tsv', W + '/merged/shader_map.tsv', SK, KN + '/seen.tsv'], log=W + '/pso_seed.log', mode='a') != 0:
-                    seedsoft(f'pso_seed.py 失败：{last_line(W + "/pso_seed.log")[:200]}')
-                else: say(last_line(W + '/pso_seed.log')[:300])
+        self.seed_table(KN)
         nu, nk, miss = self.counts()
         m = json.load(open(W + '/merged/merge.json', encoding='utf-8'))
         put_json(OS + '/direct_lib.json', {'title': TID, 'chain': V, 'union': nu, 'built': nk, 'missing': miss, 'profile_only': st['PROF_ONLY'], 'aoc_dirs': st['AOCS'], 'merge': m,

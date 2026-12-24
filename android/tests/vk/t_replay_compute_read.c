@@ -27,8 +27,19 @@ VkResult nvn_plat_vk_surface_create(VkInstance i,void *w,VkSurfaceKHR *s){(void)
 int nvn_plat_window_size(void *w,uint32_t *x,uint32_t *y){(void)w;(void)x;(void)y;return 0;}
 void nvn_plat_safepoint(void){}
 static int disable_compute_access;
-static int dq_mode;
+static int dq_mode, publish_split, seg_inherit;
 int nvn_plat_flag(const char *n,int d){
+ // 只切换后端同步开关，默认档仍检查原先的单屏障路线。
+ if(!strcmp(n,"nvk_barrier_opt") || !strcmp(n,"nvk_barrier_dedup") ||
+    !strcmp(n,"nvk_cs_publish_split") || !strcmp(n,"nvk_pd_seg_inherit") || !strcmp(n,"nvk_pd_reopen_exact")){
+  REQUIRE(d==0);
+  const char *mode=getenv("S2A_COMPUTE_READ_PD");
+  REQUIRE(!mode || !strcmp(mode,"0") || !strcmp(mode,"1"));
+  int on=mode ? atoi(mode) : d;
+  if(!strcmp(n,"nvk_cs_publish_split"))publish_split=on;
+  if(!strcmp(n,"nvk_pd_seg_inherit"))seg_inherit=on;
+  return on;
+ }
  if(!strcmp(n,"nvk_cgr"))return !disable_compute_access;
  // 关跟踪负控走通道自带依赖（片元级重叠关）：重叠开时后端在每次派发后的首个通道补一道与 dep[0] 等价的显式屏障
  //   （backend_vulkan_pass_overlap.inc open_att_emit_in_dep，源含计算着色器写、目标片元各阶段），片元阶段的读本就被它罩住，
@@ -40,7 +51,8 @@ int nvn_plat_flag(const char *n,int d){
  if(!strcmp(n,"nvk_dq")){const char *e=getenv("S2A_COMPUTE_READ_DQ");REQUIRE(!e||!strcmp(e,"0")||!strcmp(e,"1"));dq_mode=e?atoi(e):d;return dq_mode;}
  return d;
 }
-void nvn_plat_log(int l,const char *c,const char *s){(void)l;fprintf(stderr,"[%s] %s\n",c?c:"",s?s:"");}
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
+void nvn_plat_log(int l,const char *c,const char *s){(void)l;s2a_test_logf("[%s] %s\n",c?c:"",s?s:"");}
 static void done(void *u,const nvn_gpu_done *d){(void)u;(void)d;}
 void rp_buf_reset(void);
 static nvn_gpu_shader shader(const char *dir,const char *name,nvn_gpu_stage stage,const nvn_gpu_layout *layout){
@@ -80,6 +92,7 @@ int rp_depth_zero(void){return 0;}int rp_origin_lower_left(void){return 1;}
 static uint64_t serial=1;
 static uint64_t mirror_ubo_binds;
 void rp_perf_add(int i,uint64_t n){if(i==RP_PERF_UBO_MIRROR_N)mirror_ubo_binds+=n;}uint64_t rp_seg_serial(void){return serial;}
+int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）
 uint64_t rp_sub_serial(void){return serial;}uint64_t rp_sub_fence(void){return serial;}
 int rp_fence_done(uint64_t f){return f<=nvn_gpu_fence_done();}
 static nvn_gpu_cmd active;
@@ -117,6 +130,7 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c,int samp,int base,uint32_t n,uint
  if(why)*why="pool_table_unresolved";
  return NULL;
 }
+nvn_gpu_buf rp_pool_mark_buf(void){return NULL;} void rp_pool_unmarked_note(void){}   // 本夹具不出整池数组：已读标记缓冲没有
 // 本夹具不提供格式重解释；不认识的视图严格拒绝。
 nvn_gpu_view rp_view_for(const tex_t *t,const view_t *v,nvn_gpu_cmd c){(void)t;(void)v;(void)c;return NULL;}
 nvn_gpu_view rp_view_for_plain(const tex_t *t, const view_t *v, nvn_gpu_cmd c) { (void)t; (void)v; (void)c; return NULL; }   // rp_tensor.inc 的出口层落地视图：本夹具没有张量核网络程序，走不到
@@ -143,10 +157,13 @@ static void pass(nvn_gpu_cmd c,int clear){
 }
 int rp_pass_begin(nvn_gpu_cmd c){if(!pass_open)pass(c,0);return 1;}
 void rp_pass_flush(nvn_gpu_cmd c){if(pass_open){nvn_gpu_pass_end(c);pass_open=0;}}
+void rp_pass_flush_for(nvn_gpu_cmd c,const tex_t*const*texs,int ntex,const uint64_t*spans,int nspan,const rp_pass_read*reads,int nread){(void)texs;(void)ntex;(void)spans;(void)nspan;(void)reads;(void)nread;rp_pass_flush(c);}   // 替身：按资源落地不在这里测，一律整体落地（同旧行为）
 void rp_pass_end(nvn_gpu_cmd cmd) { rp_pass_flush(cmd); }
 // Vulkan 调用观察器：动态入口与直接符号均转发真函数，不能把未支持入口伪造成可用。
 static int explicit_settings=1,trace_window,normalize_dependencies,cross_segment;
 static unsigned nbar,ndispatch,ndraw,ncompute_bar;
+static unsigned publish_frag,publish_all,prefrag_ordered;
+static VkPipelineStageFlags prefrag_dst;
 // Only the real vkCmd observer writes these. With DQ enabled it runs on the
 // recorder thread; inspect snapshots after the normal final commit/fence, never
 // insert a drain or GPU wait between the producer and its consumers.
@@ -210,6 +227,15 @@ static PFN_vkCmdDrawIndexed real_direct_indexed_draw;
 static PFN_vkCmdBeginRenderPass real_begin;
 static void VKAPI_CALL count_barrier(VkCommandBuffer cb,VkPipelineStageFlags s,VkPipelineStageFlags t,VkDependencyFlags f,uint32_t nm,const VkMemoryBarrier *m,uint32_t nb,const VkBufferMemoryBarrier *b,uint32_t ni,const VkImageMemoryBarrier *im){
  nbar++;
+ if(trace_window && nm==1){
+  const VkAccessFlags rw=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
+  const VkPipelineStageFlags frag=VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT|
+      VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+  if(s==VK_PIPELINE_STAGE_ALL_COMMANDS_BIT && t==frag && m->srcAccessMask==VK_ACCESS_MEMORY_WRITE_BIT && m->dstAccessMask==rw)publish_frag++;
+  if(s==(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT) && t==VK_PIPELINE_STAGE_ALL_COMMANDS_BIT &&
+     m->srcAccessMask==VK_ACCESS_MEMORY_WRITE_BIT && m->dstAccessMask==rw)publish_all++;
+  if(s==VK_PIPELINE_STAGE_ALL_COMMANDS_BIT && t==prefrag_dst && m->srcAccessMask==rw && m->dstAccessMask==rw)prefrag_ordered++;
+ }
  if(s==VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT&&nm==1&&m[0].srcAccessMask==VK_ACCESS_SHADER_WRITE_BIT&&(t&VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)&&(m[0].dstAccessMask&VK_ACCESS_INDIRECT_COMMAND_READ_BIT))ncompute_bar++;
  if(trace_window){printf("TRACE barrier cb=%p stage=%#x->%#x memory=%u buffer=%u image=%u\n",(void*)cb,s,t,nm,nb,ni);for(uint32_t i=0;i<nm;i++)printf("TRACE memory access=%#x->%#x\n",m[i].srcAccessMask,m[i].dstAccessMask);}
  real_barrier(cb,s,t,f,nm,m,nb,b,ni,im);
@@ -259,6 +285,10 @@ int main(int argc,char **argv){
  explicit_settings=strcmp(arm,"automatic-env")!=0;normalize_dependencies=strstr(arm,"normalized")!=NULL;
  REQUIRE(manual||no_producer||!strcmp(arm,"automatic")||!explicit_settings||!strcmp(arm,"automatic-normalized")||unrelated||repeat||zero||disable_compute_access||cross_segment||game||rewrite||readonly);
  struct s2a_vk_device d;char why[256];if(s2a_vk_device_create(&d,why,sizeof why)){fprintf(stderr,"%s\n",why);return 2;}
+ prefrag_dst=VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT|VK_PIPELINE_STAGE_VERTEX_INPUT_BIT|VK_PIPELINE_STAGE_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+ if(d.core_features.geometryShader)prefrag_dst|=VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
+ if(d.core_features.tessellationShader)prefrag_dst|=VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT|VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT;
+ if(d.transform_feedback_enabled)prefrag_dst|=VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT;
  printf("device: %s (%s)\n",d.properties.deviceName,d.driver_name);
  nvn_gpu_open_desc od={0};od.host_device=&d;od.app_label="replay-compute-read";GPU(nvn_gpu_open(&od,&err));
  prog.is_compute=1;prog.nent[0]=1;
@@ -300,10 +330,13 @@ int main(int argc,char **argv){
  REQUIRE(ndraw==expected_draws&&ndispatch==(unsigned)(!no_producer&&!zero)+(unsigned)rewrite);
  unsigned before=ndispatch?dispatch_bar[0]:draw_bar[0],after=draw_bar[ndraw-1],compute_after=draw_compute_bar[ndraw-1];
  if(no_producer||zero||readonly||game||disable_compute_access){REQUIRE(compute_after==0);}
+ // 继承段首还欠 WAR，compute_to_graphics 将计算发布和前光栅读写排序合成一道。
+ else if(cross_segment && seg_inherit){REQUIRE(compute_after==0 && prefrag_ordered==1);}
  else if(!manual){REQUIRE(compute_after==1u+(unsigned)rewrite);}
  if(unrelated)REQUIRE(draw_compute_bar[0]==dispatch_compute_bar[0]);
  if(repeat)REQUIRE(draw_compute_bar[0]==draw_compute_bar[1]);
- if(game)REQUIRE(after-before==1);
+ if(game && publish_split)REQUIRE(after-before==2 && publish_frag==1 && publish_all==1);
+ else if(game)REQUIRE(after-before==1);
  const uint32_t *args=(const void*)((const uint8_t*)nvn_gpu_buf_cpu(mirror)+off);REQUIRE(!memcmp(args,expected,sizeof expected));
  unsigned bad=0;const uint8_t *pixels=nvn_gpu_buf_cpu(rb);for(unsigned i=0;i<4096;i++){
   const uint8_t *p=pixels+i*4;if(p[0]||p[1]!=255||p[2]||p[3]!=255)bad++;
@@ -312,7 +345,7 @@ int main(int argc,char **argv){
  for(int k=0;k<nw;k++)rp_buf_gpu_write_land(wkey[k],wid[k],0);
  rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(graphics.sh[0]);nvn_gpu_shader_release(graphics.sh[1]);
  nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);nvn_gpu_buf_release(rb,NULL,NULL);
- GPU(nvn_gpu_close(5000000000ull,&err));REQUIRE(!s2a_vk_device_destroy(&d,1));return bad?1:0;
+ GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));REQUIRE(!s2a_vk_device_destroy(&d,1));return bad?1:0;
 }
 // 页版本真实稳定，未知块代号不能伪造块命中。
 int nvn_dirty_block_snapshot(const void *s,const void *a,size_t n,uint64_t *v,uint64_t *e){(void)s;(void)a;(void)n;(void)v;(void)e;return 0;}

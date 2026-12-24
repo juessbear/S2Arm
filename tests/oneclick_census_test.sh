@@ -14,6 +14,7 @@
 #   ⑦ --target android / ohos：报红「开发中」、退出 3，一个阶段都不跑（不刷新、不出包、不建输出目录）
 #   ⑨ --lite（普查精简档，11-07 随通用模式拆掉）：已不是参数 → 报「不认得的参数 --lite」、非零退出、一个阶段都不跑
 #   ⑩b 解包目录只换了 romfs 里的文件 / 只多了追加内容 → 要重播种（审计 #1534 P1-54）
+#   ⑩c 不阻断玩家：键没变、但现行 romfs.std 是认不出的软链（没有身份记录，旧根 / 建链后中途断掉）→ 照样重播种、出包成功、打一行认不出
 #   ⑧ 不认得的目标（--target windows）→ 报红、退出 2，一个阶段都不跑；旧的 --mac 不再认（报「不认得的参数」、退出非 0）
 #   ⑪ 多程序合集：Mac 运行版与 iPhone 包都解序号 1、物化 programs/1/，title_id 为 …8001；只给序号 0 的解包目录且无原件 → 报红
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); bad=0; trap 'rm -rf "$T"' EXIT
@@ -23,10 +24,11 @@ cp "$H/pack/oneclick/oneclick.sh" "$H/pack/oneclick/cachehits.py" "$H/pack/onecl
 cp "$H/pack/direct_profile_input.py" $R/pack/   # 一键出包写直连版本旁注调它（算法只一份，解包阶段也调它）
 mkdir -p "$R/pack/jobs" "$R/compat/tree"; cp "$H"/pack/jobs/*.py "$R/pack/jobs/"; cp "$H/compat/tree/global.json" "$R/compat/tree/"   # 一键出包判 .NET SDK 调 pack/jobs/ipa.py dotnet_sdk()（版本按 global.json，全仓一处判法）
 cp "$H/pack/roots.sh" "$H/pack/srcs.sh" "$H/pack/build_id.sh" "$H/pack/multi_program.py" $R/pack/
-mkdir -p "$R/pack/orch" && cp "$H/pack/orch/current.py" "$R/pack/orch/"   # roots.sh 写现行指针 / 迁移老库（pack/orch/current.py）
+for f in $(python3 "$H/pack/roots_cli.py" deps); do mkdir -p "$R/${f%/*}" && cp "$H/$f" "$R/$f"; done   # 产物根实现（pack/roots.sh 转调 pack/roots_cli.py，判定在 pack/orch/roots.py）要的文件
+git -C "$R" init -q && git -C "$R" -c user.email=t@t -c user.name=t commit -q --allow-empty -m t   # 产物根记来源提交号（.root_src）：假仓库也要有 HEAD
 mkdir -p $R/graphics/nvn/tools; cp "$H/graphics/nvn/tools/romfs_list.py" $R/graphics/nvn/tools/   # 播种键盘点 romfs/ 与 aoc/（审计 #1534 P1-54）
 mkdir -p "$R/tools"; cp "$H/tools/pool_workers.py" "$H/tools/clonedir.py" "$H/tools/plock.sh" "$H/tools/flock_hold.py" "$R/tools/"   # romfs_list / 多程序物化与产物根锁
-for f in cores.sh progress.sh machine.sh; do cp "$H/tools/$f" $R/tools/; done
+for f in cores.sh progress.sh machine.sh clip.sh; do cp "$H/tools/$f" $R/tools/; done
 cat > $R/pack/seed_root.sh <<'EOF'
 #!/bin/bash
 echo $(( $(cat "$(dirname "$S2A_ROOTS")/../seed.n" 2> /dev/null || echo 0) + 1 )) > "$(dirname "$S2A_ROOTS")/../seed.n"   # 播种次数（⑩）：S2A_ROOTS = $T/<输出>/roots
@@ -35,6 +37,7 @@ EOF
 cat > $R/pack/refresh.sh <<EOF
 #!/bin/bash
 cur="\$S2A_ROOTS/\$(cat "\$S2A_ROOTS/\$1@现行")"; [ -z "\${FAKE_AOC_MISS:-}" ] || printf '追加内容缺\t%s\t假原因\n' "\$FAKE_AOC_MISS" > "\$cur/aoc.log"   # 追加内容阶段记下没解出的包（审计 P2-30）
+[ -z "\${FAKE_DEG:-}" ] || printf '# 阶段\t类别\t处数\t玩家提示\t说明\nextract\t%s\t1\t%s\t%s\n' "\$FAKE_DEG" "\$FAKE_DEG_HINT" "\$FAKE_DEG_NOTE" > "\$cur/degrade.extract.tsv"   # 抽取阶段的降级表（⑥d：tool_error = 直连库工具出错）
 mkdir -p "\$cur/shaders/direct"; printf 'keys.tsv\n' > "\$cur/shaders/direct/keys.tsv"; cp "\$cur/exefs/main.npdm" "\$cur/main.npdm"; cp "\$cur/exefs/main" "\$cur/main"
 echo "CP=\${S2A_CPATCH_DIRS:-无}" >> $T/cpatch.log; echo "PLAT=\${S2A_PACK_PLAT:-无} WPKG=\${S2A_WIDEN_PKG:-无} WAUTO=\${S2A_WIDEN_AUTO_RUN:-无}" >> $T/refresh.log; echo "LITE=\${S2A_PACK_LITE:-无}" >> $T/lite.log; echo "🟢 刷新桩"
 EOF
@@ -111,6 +114,16 @@ e6m=$(python3 -c 'import json,sys; print(" ".join(json.loads(open(sys.argv[1]).r
 ck "⑥c 有缺：rc=${r6m}、完成行带黄字、result aoc_missing=${e6m}" '[ $r6m = 0 ] && [[ "$(grep "🟢 完成：" <<< "$o6m")" == *"🟡 追加内容 dlc2.nsp 未能解出，包内不含"* ]] && [ "$e6m" = dlc2.nsp ]'
 o6k=$(OC --from-extract $R/x --target ios --out $T/o6k --events $T/k.events); e6k=$(python3 -c 'import json,sys; print(json.loads(open(sys.argv[1]).read().splitlines()[-1])["aoc_missing"])' $T/k.events 2> /dev/null)
 ck "⑥c 没缺：完成行没有黄字、aoc_missing=${e6k}" '[[ "$o6k" != *"未能解出"* ]] && [ "$e6k" = "[]" ]'
+# ⑥d 直连库工具出错（产物根降级表 tool_error 行，12-21）：包照出、result ok=true 带 direct_tool_error / direct_tool_hint；完成行不打 🟢、打 🔴 带「直连库工具出错：原因」；整单退 5（出包道 / 普查按失败计）。
+#   合法缺口（offline_zero）照旧 🟢、退 0。期望按规则手写
+H1='包已出好，可以玩；部分画面首次出现时可能卡一下，已自动记进诊断'
+o6t=$(FAKE_DEG=tool_error FAKE_DEG_HINT="$H1" FAKE_DEG_NOTE='直连库工具出错：桩原因' OC --from-extract $R/x --target ios --out $T/o6t --events $T/t.events); r6t=$?
+e6t=$(python3 -c 'import json,sys; r=json.loads(open(sys.argv[1]).read().splitlines()[-1]); print(r["ok"], r.get("direct_tool_error"), r.get("direct_tool_hint"), sep="|")' $T/t.events 2> /dev/null)
+ck "⑥d 工具出错 iOS：rc=${r6t}（期望 5）、完成行 🔴 带原因、没有 🟢 完成行、result「${e6t}」" '[ $r6t = 5 ] && grep -q "🔴 完成：.*直连库工具出错：桩原因" <<< "$o6t" && ! grep -q "🟢 完成" <<< "$o6t" && [ "$e6t" = "True|直连库工具出错：桩原因|$H1" ]'
+o6u=$(FAKE_DEG=tool_error FAKE_DEG_HINT="$H1" FAKE_DEG_NOTE='直连库工具出错：桩原因' OC --from-extract $R/x --target mac --out $T/o6u); r6u=$?
+ck "⑥d 工具出错 Mac 产物根：rc=${r6u}（期望 5）、🔴 完成（Mac 产物根）带原因、logs/mac_root.txt 照写" '[ $r6u = 5 ] && grep -q "🔴 完成（Mac 产物根）.*直连库工具出错：桩原因" <<< "$o6u" && [ -s $T/o6u/logs/mac_root.txt ]'
+o6v=$(FAKE_DEG=offline_zero FAKE_DEG_HINT='这款的着色器没能提前编好，第一次进新场景会卡一下，遇到请反馈' FAKE_DEG_NOTE='直连库失败：桩缺口' OC --from-extract $R/x --target ios --out $T/o6v --events $T/v.events); r6v=$?
+ck "⑥d 合法缺口：rc=${r6v}（期望 0）、🟢 完成、result 没有 direct_tool_error" '[ $r6v = 0 ] && grep -q "🟢 完成：" <<< "$o6v" && ! grep -q direct_tool_error $T/v.events'
 rm -f $T/refresh.log $T/ipa.log
 for tg in ohos; do o7=$(OC --from-extract $R/x --target $tg --out $T/o7$tg); r7=$?
   ck "⑦ --target ${tg}：rc=${r7}（3）、报红开发中、没刷新没出包、没建输出目录" '[ $r7 = 3 ] && [[ "$o7" == *"🔴 目标 ${tg}：开发中"* ]] && [ ! -e $T/refresh.log ] && [ ! -e $T/ipa.log ] && [ ! -e $T/o7$tg ]'; done
@@ -149,6 +162,12 @@ printf 'BBBB' > $R/x/romfs/a.bin; OC --from-extract $R/x --target mac --out $T/o
 OC --from-extract $R/x --target mac --out $T/o10b > /dev/null; k3=$(cat $T/o10b/.seeded)
 mkdir -p $R/x/aoc/0; printf 'dlc' > $R/x/aoc/0/d.bin; OC --from-extract $R/x --target mac --out $T/o10b > /dev/null; k4=$(cat $T/o10b/.seeded); rm -rf $R/x/romfs $R/x/aoc
 ck "⑩b 只换 romfs 文件 / 只多追加内容要重播种：播种桩 $(cat $T/seed.n 2> /dev/null || echo 0) 次（期望 3）、键 ${k1} → 换 romfs ${k2} → 不变 ${k3} → 加 aoc ${k4}" '[ "$(cat $T/seed.n)" = 3 ] && [ "$k1" != "$k2" ] && [ "$k2" = "$k3" ] && [ "$k3" != "$k4" ]'
+# ⑩c 键没变、现行 romfs.std 换成没有身份记录的软链（玩家机上的旧根形态）→ 要重播种、rc 0、说明原因；删掉坏链接再出一次（认得出、键没变）不再重播
+rm -f $T/seed.n; OC --from-extract $R/x --target mac --out $T/o10c > /dev/null
+c=$(cd -P "$T/o10c/roots/$(cat "$T/o10c/roots/t0100abcd00001000@现行")" && pwd); printf 'IMG' > "$T/o10c/old.std"; rm -f "$c/romfs.std"; ln -s "$T/o10c/old.std" "$c/romfs.std"
+o10c=$(OC --from-extract $R/x --target mac --out $T/o10c); r10c=$?; n1=$(cat $T/seed.n)
+rm -f "$c/romfs.std"; OC --from-extract $R/x --target mac --out $T/o10c > /dev/null; n2=$(cat $T/seed.n)
+ck "⑩c 现行镜像认不出要重播种：rc=${r10c}、播种桩 ${n1} 次（期望 2）、再出一次 ${n2} 次（期望 2）、输出提到认不出" '[ $r10c = 0 ] && [ "$n1" = 2 ] && [ "$n2" = 2 ] && [[ "$o10c" == *"RomFS 认不出"* ]]'
 # ⑪ 多程序合集：两条苹果交付路都调用共享构建器；假读取器按 --program-index 写序号 1 的合成 NSO。
 mkdir -p "$T/multi-src" "$T/multi-x"; cp -R "$R/x/exefs" "$T/multi-x/"; printf 'synthetic' > "$T/multi-src/game.nsp"; printf 'header_key = %064d\n' 0 > "$T/multi.keys"
 printf 'title_id\t0100C6F01C4F8000\nname\tMulti Fixture\ndisplay_version\t1.3.0\nbase\t4096\nprograms\t2\nprogram_index\t0\n' > "$T/multi-x/unpack.tsv"

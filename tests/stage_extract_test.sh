@@ -14,12 +14,14 @@ export S2A_NX_UNPACK=$T/nx_unpack-unused
 ck() { if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 mkdir -p $T/repo/pack $T/repo/tools $T/repo/graphics/tools/direct $T/repo/graphics/tools/shbake $T/repo/translator $T/repo/graphics/nvn/games $T/repo/graphics/nvn/tools $T/roots
 cp "$H/pack/resource_input_key.py" $T/repo/pack/; cp "$H/pack/stage_keyfiles.sh" $T/repo/pack/; cp "$H/tools/stage_deps.py" $T/repo/tools/; cp -R "$H/tools/stage_deps_hook" $T/repo/tools/   # 各阶段实际读入进键（pack/stage_keyfiles.sh，10-30）
-cp "$H/pack/roots.sh" "$H/pack/srcs.sh" "$H/pack/stage_extract.sh" "$H/pack/ue_pak.py" "$H/pack/decoder_need.sh" $T/repo/pack/; mkdir -p $T/repo/pack/orch && cp "$H/pack/orch/current.py" $T/repo/pack/orch/; cp "$H/tools/clonedir.py" "$H/tools/host_build.sh" "$H/tools/plock.sh" "$H/tools/flock_hold.py" "$H/tools/machine.sh" "$H/tools/nostall.py" "$H/tools/progress.sh" "$H/tools/progress.py" "$H/tools/nospace.sh" $T/repo/tools/
+cp "$H/pack/roots.sh" "$H/pack/srcs.sh" "$H/pack/stage_extract.sh" "$H/pack/ue_pak.py" "$H/pack/decoder_need.sh" $T/repo/pack/; for f in $(python3 "$H/pack/roots_cli.py" deps); do mkdir -p "$T/repo/${f%/*}" && cp "$H/$f" "$T/repo/$f"; done; cp "$H/tools/clonedir.py" "$H/tools/host_build.sh" "$H/tools/plock.sh" "$H/tools/flock_hold.py" "$H/tools/machine.sh" "$H/tools/nostall.py" "$H/tools/progress.sh" "$H/tools/progress.py" "$H/tools/nospace.sh" $T/repo/tools/
 cp "$H/graphics/tools/direct/extract.py" $T/repo/graphics/tools/direct/; cp "$H/graphics/tools/shbake/pak_crypto.py" "$H/graphics/tools/shbake/unreal_pak.py" "$H/graphics/tools/shbake/zstd_lib.py" $T/repo/graphics/tools/shbake/
 # romfs_list.py：仓库里唯一的 RomFS 遍历（11-03），被测脚本经它列 RomFS
 cp "$H/graphics/nvn/tools/romfs_list.py" $T/repo/graphics/nvn/tools/
 mkdir -p "$T/repo/tools"; cp "$H/tools/pool_workers.py" "$H/tools/progress.py" "$T/repo/tools/"   # romfs_list / pak_crypto 经它取核数（#1332：核数唯一来源）
 cp "$H/graphics/nvn/tools/gfx_api.py" $T/repo/graphics/nvn/tools/
+cp "$H/graphics/tools/shbake/ue3pkg.py" $T/repo/graphics/tools/shbake/   # 判本款有没有按块 Oodle 压缩的 UE3 式包（有才并进键，12-17 #3288）
+cp "$H/graphics/tools/shbake/frostbite_cas.py" $T/repo/graphics/tools/shbake/   # 判本款有没有带 Oodle 块的 Frostbite 数据卷（有才并进键，12-21 #3315）
 for f in translator/uepak.py translator/unityfs.py graphics/nvn/games/game.py graphics/nvn/tools/nso_syms.py graphics/nvn/tools/nso_image.py graphics/nvn/tools/lz4blk.py; do echo x > $T/repo/$f; done   # 只进键，假抽取器不导入
 # 假抽取器：记一行「工具 J DM_GAME DM_UE_SHADERS」（另记一行「splitcap DM_GLSLC_CAPTURE」），出最小产物；FAKE_FAIL=split 时 shader_split 失败；
 #   FAKE_FAIL=zero：shader_split 照常退 0、打运行时 GLSLC 的红行、表里 0 行，S2Arm 抽取 rows.tsv 只有表头（两边都 0 支）
@@ -89,7 +91,8 @@ ck "romfs 有 .pak → 先跑 ue_pak（$(tail -1 $c/extract/ue_pak.log 2>/dev/nu
 rin 'echo r3 > romfs/h'; b=$(cur); o=$(FAKE_FAIL=split S 2>&1); r=$?
 # 10-26 空洞骑士：只给直连用的直连抽取抽不出 → 退出 3（refresh 据此只出通用包），红行「直连库失败：」带切分器的原因
 ck "直连抽取失败 → 照常提交（11-05 运行时现编兜底）：退出 0（rc=${r}）、现行换新、extract/direct_gap.txt 带原因、【黄】抽取缺口、日志副本在 .failed/（$(echo "$o" | grep -a 抽取缺口 | cut -c1-90)）" '[ $r = 0 ] && [ "$(cur)" != "$b" ] && grep -q "直连库失败：直连抽取失败（Data/x: Unity serialized fi" "$(cur)/extract/direct_gap.txt" && [[ "$o" == *"【黄】acnh 抽取缺口：直连库失败：直连抽取失败"* ]] && [ -f $T/roots/.failed/acnh_extract.log ]'
-ck "直连抽取失败：degrade.extract.tsv 记 offline_zero 1、带玩家提示（实得 $(grep -v '^#' $(cur)/degrade.extract.tsv 2> /dev/null | cut -f1-4 | tr '\n\t' '; ' | cut -c1-80)）" '[ "$(grep -v "^#" $(cur)/degrade.extract.tsv | cut -f2,3 | tr "\n\t" "; ")" = "offline_zero 1;" ] && grep -q "第一次进新场景会卡一下" $(cur)/degrade.extract.tsv'
+# 12-21：这条是工具出错（下一条核 direct_gap.tool）→ 降级表记 tool_error（出包入口据此整单退 5、内部按失败计），玩家提示是普通一句、不说失败；说明列「直连库工具出错：原因」
+ck "直连抽取工具出错：degrade.extract.tsv 记 tool_error 1、玩家提示「包已出好，可以玩…」、说明「直连库工具出错：<原因>」（实得 $(grep -v '^#' $(cur)/degrade.extract.tsv 2> /dev/null | cut -f2-5 | tr '\n\t' '; ' | cut -c1-160)）" '[ "$(grep -v "^#" $(cur)/degrade.extract.tsv | cut -f2,3 | tr "\n\t" "; ")" = "tool_error 1;" ] && [ "$(grep -v "^#" $(cur)/degrade.extract.tsv | cut -f4)" = "包已出好，可以玩；部分画面首次出现时可能卡一下，已自动记进诊断" ] && grep -v "^#" $(cur)/degrade.extract.tsv | cut -f5 | grep -q "^直连库工具出错：直连抽取失败（Data/x: Unity serialized fi"'
 ck "12-10 直连抽取进程出错（extract.py 退 4）→ 另留 extract/direct_gap.tool 标记（安卓直连库阶段据此报红）" '[ -e "$(cur)/extract/direct_gap.tool" ]'
 rin 'echo r3b > romfs/h2'; b=$(cur); o=$(FAKE_FAIL=s2x S 2>&1); r=$?   # 上一条照常提交了：换输入让这条真去重抽
 c=$(cur)
@@ -101,6 +104,7 @@ ck "S2Arm 抽取收尾出错：🟡 行与降级表写「缺 112 支」和原因
 rin 'rm -f romfs/x.pak'; b=$(cur); h0=$(grep -c ^host $T/calls); o=$(FAKE_FAIL=zero S 2>&1); r=$?
 ck "两边抽取 0 支 → 照常提交：退出 0（rc=${r}）、现行换新、direct_gap.txt 写「直连抽取 0 支着色器」带切分器红行（$(cat "$(cur)/extract/direct_gap.txt" 2> /dev/null | cut -c1-120)）" '[ $r = 0 ] && [ "$(cur)" != "$b" ] && grep -q "直连库失败：直连抽取 0 支着色器（缺口：" "$(cur)/extract/direct_gap.txt" && [[ "$o" == *"【黄】acnh 抽取缺口：直连库失败：直连抽取 0 支着色器"* ]]'
 ck "12-10 两边抽取 0 支是合法缺口 → 不留 direct_gap.tool" '[ ! -e "$(cur)/extract/direct_gap.tool" ]'
+ck "12-21 合法缺口照旧记 offline_zero 1（保持黄、不算工具出错），提示照旧「第一次进新场景会卡一下」（实得 $(grep -v '^#' $(cur)/degrade.extract.tsv 2> /dev/null | cut -f2,3 | tr '\n\t' '; ')）" '[ "$(grep -v "^#" $(cur)/degrade.extract.tsv | cut -f2,3 | tr "\n\t" "; ")" = "offline_zero 1;" ] && grep -q "第一次进新场景会卡一下" $(cur)/degrade.extract.tsv'
 ck "没有 .pak、不需要离线编（--need no）→ 不编宿主、shader_split 不带 DM_GLSLC_CAPTURE（编宿主 $h0 → $(grep -c ^host $T/calls) 次、$(grep ^splitcap $T/calls | tail -1)）" '[ "$(grep -c ^host $T/calls)" = "$h0" ] && [ "$(grep ^splitcap $T/calls | tail -1)" = "splitcap -" ]'
 rin 'echo r4 > romfs/i'; o=$(FAKE_GLSLC=1 S 2>&1); r=$?; c=$(cur)
 ck "要离线编 → 先编宿主、glslc_offline 拿到 J（与 S2Arm 抽取并行时分到 6 − 3 = 3）与产物根、shader_split 拿到 DM_GLSLC_CAPTURE=extract/glslc_capture（rc=${r}，$(grep ^splitcap $T/calls | tail -1)；输出末尾 $(printf '%s' "$o" | tail -2 | tr '\n' ' ' | cut -c1-200)）" '[ $r = 0 ] && [ "$(grep -c ^host $T/calls)" = $((h0 + 1)) ] && grep "^glslc" $T/calls | tail -1 | grep -q "^glslc 3 " && grep ^splitcap $T/calls | tail -1 | grep -q "/extract/glslc_capture$" && [ -f $c/extract/glslc_capture/glslc_0.glslc ]'
@@ -111,8 +115,9 @@ rin 'echo r6 > romfs/k'; h1=$(grep -c ^host $T/calls); touch $T/fake_host; o=$(F
 ck "有内置宿主（S2A_BUNDLED_HOST）→ 不编宿主、跳过 host_build（编宿主 $h1 → $(grep -c ^host $T/calls) 次，$(echo "$o" | grep -a '使用发版' | cut -c1-60)）" '[ $r = 0 ] && [ "$(grep -c ^host $T/calls)" = "$h1" ] && [[ "$o" == *"使用发版 App 内置 Mac 宿主"* ]]'
 # P2-53 合成输入基线提交：回到原来的测试位置
 # #1233 P2-53：同路径同长度变内容，两个真实阶段必须各自失效并调用后端；不改原断言。
-mkdir -p "$(cur)/aoc/1"
-rin "printf 'a\\n' > romfs/p253-small.bin"; printf 'd\n' > "$(cur)/aoc/1/p253-small.bin"
+# 追加内容 aoc/ 是共用数据树（pack/orch/roots.py SHARED_TREES）：开发 / 门禁机（S2A_ROMFS_SEAL=1）开工克隆时就封成只读、只许整份换不许原地写（硬链接下会改坏别的版本），
+#   夹具也经 rin 在新版本里删了重建（新文件，不碰旧版本那份），不往现行里原地写
+rin "printf 'a\\n' > romfs/p253-small.bin; mkdir -p aoc/1; printf 'd\\n' > aoc/1/p253-small.bin"
 rin "python3 -c 'import pathlib; pathlib.Path(\"romfs/p253-large.bin\").write_bytes(b\"A\" * (3 * 65536))'"
 o=$(S 2>&1); r=$?; p253k=$(cat "$(cur)/.stage_extract" 2>/dev/null)
 ck "P2-53 合成输入基线提交（rc=${r}）" '[ $r = 0 ] && [ -n "$p253k" ]'
@@ -122,7 +127,7 @@ p253_changed() {
   ck "P2-53 $1：同长度变字节应重做（rc=${r}）" '[ $r = 0 ] && [ "$p253k" != "$previous" ] && [ "$(n split)" = "$((count_before + 1))" ]'
 }
 rin "chmod u+w romfs/p253-small.bin; printf 'b\\n' > romfs/p253-small.bin"; p253_changed 'romfs'
-printf 'e\n' > "$(cur)/aoc/1/p253-small.bin"; p253_changed 'aoc'
+rin "rm -f aoc/1/p253-small.bin; printf 'e\\n' > aoc/1/p253-small.bin"; p253_changed 'aoc'
 rin "chmod u+w romfs/p253-large.bin; python3 -c 'f = open(\"romfs/p253-large.bin\", \"r+b\"); f.write(b\"B\"); f.close()'"
 p253_changed '大文件首块'
 rin "chmod u+w romfs/p253-large.bin; python3 -c 'f = open(\"romfs/p253-large.bin\", \"r+b\"); f.seek(-1, 2); f.write(b\"C\"); f.close()'"
@@ -321,23 +326,103 @@ class ResourceMemo(unittest.TestCase):
  def replay_result(self,relative,data):
   self.measured();source=self.root;work=self.clone();dest=work/relative;dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(data)
   env=dict(os.environ,S2A_ROOTS=str(source.parent),S2A_ROOTS_SHARED=str(self.base/'unrelated-shared'),S2A_ROOTS_NO_BOOT='1')
-  command='source "$1"; W=$(root_begin fixture newer) || exit; echo marker > "$W/other_stage"; root_commit fixture newer || exit; _root_replay "$2" "$(root_cur fixture)" "$3"'
-  subprocess.check_call(['bash','-c',command,'test',str(REPO/'pack/roots.sh'),str(work),relative],env=env);self.root=work;return self.measured()
+  command='source "$1"; W=$(root_begin fixture newer) || exit; echo marker > "$W/other_stage"; root_commit fixture newer || exit; python3 -B -I -c "$4" "$5" "$2" "$3"'
+  replay='import sys;from pathlib import Path;sys.path[0]=sys.argv[1];from pack.orch import roots as R;rs=R.Roots();R.Transaction(rs,"fixture","x",Path(sys.argv[2]))._replay(rs.cur("fixture",pin=False),(sys.argv[3],))'
+  subprocess.check_call(['bash','-c',command,'test',str(REPO/'pack/roots.sh'),str(work),relative,replay,str(REPO)],env=env);self.root=work;return self.measured()
  def test_real_replay_clone_retains_unchanged_input_digests(self):
   key,c=self.replay_result('shaders/direct/guest_key.tsv',b'newguest');self.assertEqual(c['bytes'],0);self.assertEqual(c['key_assemblies'],0)
  def test_real_replay_changed_input_only_rehashes_changed_file(self):
   key,c=self.replay_result('romfs/a',b'BB');self.assertEqual(c['bytes'],2);self.assertEqual(c['key_assemblies'],1)
  def test_optional_clone_cache_failure_does_not_abort_root(self):
-  repo=self.base/'cache-fails-repo';(repo/'pack').mkdir(parents=True);(repo/'tools').mkdir();shutil.copy(REPO/'pack/roots.sh',repo/'pack/roots.sh');(repo/'pack/orch').mkdir();shutil.copy(REPO/'pack/orch/current.py',repo/'pack/orch/current.py');shutil.copy(REPO/'tools/clonedir.py',repo/'tools/clonedir.py');shutil.copy(REPO/'tools/plock.sh',repo/'tools');shutil.copy(REPO/'tools/flock_hold.py',repo/'tools');(repo/'pack/resource_input_key.py').write_text('raise SystemExit(7)\n')
+  repo=self.base/'cache-fails-repo';(repo/'pack').mkdir(parents=True);(repo/'tools').mkdir();[(repo/f).parent.mkdir(parents=True,exist_ok=True) or shutil.copy(REPO/f,repo/f) for f in subprocess.check_output([sys.executable,str(REPO/'pack/roots_cli.py'),'deps'],text=True).split()];(repo/'pack/resource_input_key.py').write_text('raise SystemExit(7)\n');subprocess.check_call(['git','init','-q',str(repo)]);subprocess.check_call(['git','-C',str(repo),'-c','user.email=t@t','-c','user.name=t','commit','-q','--allow-empty','-m','t'])
   (self.root.parent/'fixture@现行').write_text(self.root.name + '\n');env=dict(os.environ,S2A_ROOTS=str(self.root.parent),S2A_ROOTS_SHARED=str(self.base/'unrelated-shared'),S2A_ROOTS_NO_BOOT='1');out=subprocess.check_output(['bash','-c','source "$1"; W=$(root_begin fixture fallback) || exit; test -f "$W/.root_pid" || exit; root_commit fixture fallback || exit; root_cur fixture','test',str(repo/'pack/roots.sh')],env=env,text=True);self.assertTrue((Path(out.strip())/'romfs/a').is_file())
 if __name__=='__main__':unittest.main(argv=['resource-memo'],verbosity=2)
 
 P253_MEMO_TESTS
 [ $? = 0 ] || bad=1
+# 12-17 #3288：ue3pkg.py 只在本款 RomFS 真有按块 Oodle 压缩的 UE3 式包时进键（别的款改它键不变，有这种包的款改它键变）；判不了 → 报红退出，不当「没有」
+#   只算键模式（S2A_STAGE_KEYS，pack/roots.sh root_stage_done）取键；改 ue3pkg.py = 末尾加一行注释再提交
+cp $T/gfx_api.py $T/repo/graphics/nvn/tools/gfx_api.py; (cd $T/repo && git -c user.email=t@t -c user.name=t commit -qam u3-nvn)   # 上面换成了 gl / vulkan 假判：换回真判（NVN 款才抽）
+export ONCE_CALLS=$T/count-u3; : > "$ONCE_CALLS"   # 上面换上的游戏输入键记账包装要它
+KS=$T/stage_keys; kk() { : > $KS; S2A_STAGE_KEYS=$KS S > $T/kk.log 2>&1; cut -f2 $KS; }
+u3edit() { echo "# $1" >> $T/repo/graphics/tools/shbake/ue3pkg.py; (cd $T/repo && git -c user.email=t@t -c user.name=t commit -qam "u3-$1"); }
+ka=$(kk); u3edit a; kb=$(kk)
+ck "⑮ 没有 UE3 式包的款：改 ue3pkg.py 键不变（$ka → ${kb}）" '[ -n "$ka" ] && [ "$ka" = "$kb" ]'
+rin "python3 -c 'import struct,sys; open(sys.argv[1],\"wb\").write(struct.pack(\"<Ii\",0x9E2A83C1,0x009d0301)+bytes(0x38)+struct.pack(\"<6Q\",0x9E2A83C1,0x20000,8,0x100,8,0x100)+bytes([0x8c,6])+bytes(6))' romfs/A_shaders.xxx"
+kc=$(kk); u3edit b; kd=$(kk)
+ck "⑮ 有按块 Oodle 压缩的 UE3 式包的款：改 ue3pkg.py 键变（$kc → ${kd}）" '[ -n "$kc" ] && [ -n "$kd" ] && [ "$kc" != "$kd" ]'
+cp $T/repo/graphics/tools/shbake/ue3pkg.py $T/ue3pkg.keep; echo 'raise SystemExit(2)' > $T/repo/graphics/tools/shbake/ue3pkg.py; (cd $T/repo && git -c user.email=t@t -c user.name=t commit -qam u3-bad)
+o=$(S 2>&1); r=$?
+ck "⑮ 判不了（ue3pkg.py need 退 2）→ 报红退出（rc=${r}），不当没有" '[ $r != 0 ] && [[ "$o" == *判\ UE3\ 式包失败* ]]'
+cp $T/ue3pkg.keep $T/repo/graphics/tools/shbake/ue3pkg.py; (cd $T/repo && git -c user.email=t@t -c user.name=t commit -qam u3-back)
+# ⑯ 判定结果按游戏输入键 + ue3pkg.py 哈希记在根外（$S2A_ROOTS/.ue3-need/）：第一次扫 1 次并记下，之后（热出包 / 只算键）扫 0 次、键不变
+#   期望按规则手写：扫没扫用 S2A_PYTHON 包装数「ue3pkg.py need」调用次数（12-17：大款冷页缓存一次 19.4 秒，原先每次出包都付）
+#   包装照抽取阶段自己的取法转给原解释器（S2A_PYTHON / S2A_PY / tools/machine.sh）：键里有解释器与 lz4 / numpy 版本，换成别的 python3 键就变（12-17 门禁机设了自己的解释器，⑯ 因此红过）
+U3REAL=${S2A_PYTHON:-${S2A_PY:-$(bash "$T/repo/tools/machine.sh" get S2A_PY 2> /dev/null)}}; U3REAL=${U3REAL:-python3}
+printf '#!/bin/bash\ncase "${1:-}" in */ue3pkg.py) echo need >> %s;; esac\nexec %q "$@"\n' "$T/u3calls" "$U3REAL" > $T/u3py; chmod +x $T/u3py
+u3n() { : > $T/u3calls; S2A_PYTHON=$T/u3py "$@" > $T/u3.log 2>&1; grep -c need $T/u3calls; }
+u3k() { : > $KS; S2A_STAGE_KEYS=$KS u3n S; }
+rm -rf $T/roots/.ue3-need
+n0=$(u3k); kq=$(cut -f2 $KS); r0=$(cat $T/roots/.ue3-need/* 2>/dev/null)
+n1=$(u3k); kq1=$(cut -f2 $KS)
+ck "⑯ 只算键：第一次扫 1 次（${n0}）记下「有」（${r0}）、再算扫 0 次（${n1}）；两次键都同 ⑮（$kq / $kq1 = ${kd}）" '[ "$n0" = 1 ] && [ "$r0" = 0 ] && [ "$n1" = 0 ] && [ "$kq" = "$kd" ] && [ "$kq1" = "$kd" ]'
+n2=$(u3n S)
+ck "⑯ 冷出包（键没命中）：判键扫 0 次，只剩键没命中才走的解码器判据 pack/decoder_need.sh 扫 1 次（${n2}）" '[ "$n2" = 1 ]'
+n3=$(u3n S); o3=$(cat $T/u3.log)
+ck "⑯ 热出包：扫 0 次（${n3}）、判跳过" '[ "$n3" = 0 ] && [[ "$o3" == *现行已是抽取* ]]'
+kh=$(u3k > /dev/null; cut -f2 $KS); u3edit c; n4=$(u3k); kc2=$(cut -f2 $KS)
+ck "⑯ ue3pkg.py 一改，记录失效：再算扫 1 次（${n4}）、键变（$kh → ${kc2}）" '[ "$n4" = 1 ] && [ -n "$kh" ] && [ "$kh" != "$kc2" ]'
+# ⑰ 12-21 #3315：frostbite_cas.py 同 ue3pkg.py 只在本款 RomFS 真有带 Oodle 块的 Frostbite 数据卷时进键（期望按规则手写）；
+#   改 frostbite_cas.py = 末尾加一行注释再提交。夹具卷：开头裸数据 + 5 块，第 3 块载荷开头是 Oodle 块头（同 tests/host_decoder_test.py ⑯）
+fbedit() { echo "# $1" >> $T/repo/graphics/tools/shbake/frostbite_cas.py; (cd $T/repo && git -c user.email=t@t -c user.name=t commit -qam "fb-$1"); }
+ke=$(kk); fbedit a; kf=$(kk)
+ck "⑰ 没有 Frostbite 数据卷的款：改 frostbite_cas.py 键不变（$ke → ${kf}）" '[ -n "$ke" ] && [ "$ke" = "$kf" ]'
+cat > $T/mkcas.py <<'PY'
+import struct, sys
+b = b'RIFF' + b'\x5a' * 0x40
+for i in range(5):
+    c = b'\x8c\x0c' + b'\x11' * 0x30 if i == 2 else bytes([i + 1]) * 0x100
+    b += struct.pack('>IBBH', 0x100, 0x19 if i == 2 else 0, 0x70, len(c)) + c
+open(sys.argv[1], 'wb').write(b)
+PY
+rin "mkdir -p romfs/Data/sb && python3 $T/mkcas.py romfs/Data/sb/cas_01.cas"
+kg=$(kk); fbedit b; kh2=$(kk)
+ck "⑰ 有带 Oodle 块的 Frostbite 数据卷的款：改 frostbite_cas.py 键变（$kg → ${kh2}）" '[ -n "$kg" ] && [ -n "$kh2" ] && [ "$kh2" != "$kg" ]'
+cp $T/repo/graphics/tools/shbake/frostbite_cas.py $T/fbcas.keep; echo 'raise SystemExit(2)' > $T/repo/graphics/tools/shbake/frostbite_cas.py; (cd $T/repo && git -c user.email=t@t -c user.name=t commit -qam fb-bad)
+o=$(S 2>&1); r=$?
+ck "⑰ 判不了（frostbite_cas.py need 退 2）→ 报红退出（rc=${r}），不当没有" '[ $r != 0 ] && [[ "$o" == *判\ Frostbite\ 数据卷失败* ]]'
+cp $T/fbcas.keep $T/repo/graphics/tools/shbake/frostbite_cas.py; (cd $T/repo && git -c user.email=t@t -c user.name=t commit -qam fb-back)
+# ⑱ 12-23 条件等价（pack/stage_inputs/equiv.tsv 第 6 列「全成功」，pack/stage_extract.sh）：期望按规则手写——
+#   改 shader_split.py（末尾加一行注释再提交）并登记「新内容 ≡ 旧版本、全成功」：
+#   上次抽取全成功（根上没有 degrade.extract.tsv）的款 → 键不变、跳过；上次有降级行（这里用 S2Arm 抽取失败造 partial 行）的款 → 重抽，修复落到它身上；
+#   重抽后同代码再出（不论新根全成功与否）→ 跳过，不反复重抽；只算键模式（S2A_STAGE_KEYS）给的键与判跳过用的同一把
+EQ=$T/repo/pack/stage_inputs/equiv.tsv; SP=translator/shader_split.py
+gc() { (cd $T/repo && git add -A && git -c user.email=t@t -c user.name=t commit -qm "$1"); }
+# 登记：当前提交里的 shader_split.py 为旧版本，加一行注释为新内容；$2 = 第 6 列（空 = 旧逻辑：无条件等价）
+speq() { local obj old new; obj=$(git -C $T/repo rev-parse HEAD:$SP); old=$(shasum -a 256 < $T/repo/$SP | cut -c1-16)
+  local ch; ch=$(awk -F'\t' -v h=$old '$2 == h { print $3, $4 }' $EQ 2> /dev/null | tail -1); [ -z "$ch" ] || read -r obj old <<< "$ch"   # 顺着链取最早一版（同 tools/stage_equiv.py add）
+  echo "# $1" >> $T/repo/$SP; new=$(shasum -a 256 < $T/repo/$SP | cut -c1-16)
+  printf '%s\t%s\t%s\t%s\t%s%s\n' $SP $new $obj $old "单测 ⑱ $1：全成功的款新旧产物逐键相同（夹具）" "${2:+	$2}" >> $EQ; gc "sp-$1"; }
+rin 'echo e1 > romfs/eq1'; o=$(S 2>&1); c=$(cur); kc=$(cat $c/.stage_extract)
+ck "⑱ 起点：全成功的根（没有 degrade.extract.tsv）" '[ -n "$kc" ] && [ ! -e $c/degrade.extract.tsv ]'
+n0=$(n split); speq a 全成功; o=$(S 2>&1); r=$?
+ck "⑱ 全成功的款：改 shader_split.py + 条件等价 → 跳过、不重抽（split $n0 → $(n split) 次，键 $kc → $(cat $(cur)/.stage_extract)）" '[ $r = 0 ] && [ "$(n split)" = "$n0" ] && [[ "$o" == *跳过* ]] && [ "$(cat $(cur)/.stage_extract)" = "$kc" ]'
+: > $KS; S2A_STAGE_KEYS=$KS S > /dev/null 2>&1
+ck "⑱ 全成功的款：只算键模式给的键 = 根上记的键（实 $(cut -f2 $KS)）" '[ "$(cut -f2 $KS)" = "$kc" ]'
+rin 'echo e2 > romfs/eq2'; o=$(FAKE_FAIL=s2x S 2>&1); c=$(cur); kd=$(cat $c/.stage_extract)
+ck "⑱ 造带降级行的根（S2Arm 抽取失败 → degrade.extract.tsv）" '[ -s $c/degrade.extract.tsv ] && [ -n "$kd" ]'
+n1=$(n split); speq b 全成功; : > $KS; S2A_STAGE_KEYS=$KS S > /dev/null 2>&1; kq=$(cut -f2 $KS)
+ck "⑱ 带降级行的款：只算键模式给的键 ≠ 根上记的键（$kd → ${kq}）" '[ -n "$kq" ] && [ "$kq" != "$kd" ]'
+o=$(S 2>&1); r=$?; c=$(cur)
+ck "⑱ 带降级行的款：同样的改动 + 条件等价 → 重抽（split $n1 → $(n split) 次），新根全成功" '[ $r = 0 ] && [ "$(n split)" = "$((n1 + 1))" ] && [ ! -e $c/degrade.extract.tsv ]'
+n2=$(n split); o=$(S 2>&1); r=$?
+ck "⑱ 重抽后（新根全成功）同代码再出 → 跳过（split $n2 → $(n split) 次）" '[ $r = 0 ] && [ "$(n split)" = "$n2" ] && [[ "$o" == *跳过* ]]'
+rin 'echo e3 > romfs/eq3'; o=$(FAKE_FAIL=s2x S 2>&1); speq c 全成功; o=$(FAKE_FAIL=s2x S 2>&1); n3=$(n split); c=$(cur)
+ck "⑱ 带降级行的款重抽后仍有降级行（S2Arm 抽取照旧失败）" '[ -s $c/degrade.extract.tsv ]'
+o=$(FAKE_FAIL=s2x S 2>&1); r=$?
+ck "⑱ 仍有降级行、同代码再出 → 跳过，不反复重抽（split $n3 → $(n split) 次）" '[ $r = 0 ] && [ "$(n split)" = "$n3" ] && [[ "$o" == *跳过* ]]'
 [ -n "${KEEP:-}" ] || _root_rm $T   # 现行 RomFS 存储整棵只读，裸 rm -rf 删不掉（pack/roots.sh）
-# KF 清单里的每个文件在本仓库真实存在（10-25：清单里留着已删掉的 s2a_progress.py，夹具照清单造假文件、单测照绿，main 上抽取阶段取不到对象号、所有正式包退成纯通用）
-KF=$(sed -n '/^KF="/,/"$/p' "$H/pack/stage_extract.sh" | tr -d '"' | sed 's/^KF=//')
-miss=$(for f in $KF; do git -C "$H" rev-parse -q --verify "HEAD:$f" > /dev/null || git -C "$H" ls-files --error-unmatch "$f" > /dev/null 2>&1 || echo "$f"; done)
-ck "KF 清单里的文件都在仓库里（缺：${miss:-无}）" '[ -z "$miss" ]'
+# 「抽取代码键里的文件都在仓库里」由 tests/stage_keys_test.sh ① 核（表里每个文件都在 HEAD）。这里原有一项按 KF="…" 切清单，
+#   10-26 键改由 pack/stage_inputs/extract.tsv 声明后脚本里不再有 KF，切到空清单、缺件判空照绿，空转两个月（12-21 删）
 [ $bad = 0 ] && echo "抽取阶段单测：全通" || echo "抽取阶段单测：有不通"
 exit $bad

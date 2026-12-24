@@ -49,9 +49,10 @@ int nvn_plat_flag(const char *n, int d) {
     if (!strcmp(n, "nvk_tex_upload_pool")) return 0;   // Isolate segment prewarm from 16 MiB tex staging prewarm
     return d;
 }
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
 void nvn_plat_log(int l, const char *c, const char *s) {
     (void)l;
-    fprintf(stderr, "[%s] %s\n", c ? c : "", s ? s : "");
+    s2a_test_logf("[%s] %s\n", c ? c : "", s ? s : "");
 }
 
 // ---- Vulkan call interceptors ----
@@ -234,7 +235,7 @@ static void run_burst_case(struct s2a_vk_device *dev, int flag_val, const char *
 
     free(src_all);
     nvn_gpu_buf_release(dst, NULL, NULL);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 }
 
 static void run_gate_cases(struct s2a_vk_device *dev) {
@@ -247,7 +248,7 @@ static void run_gate_cases(struct s2a_vk_device *dev) {
     if (nvn_vk_dbg_seg_prewarm_state) nvn_vk_dbg_seg_prewarm_state(st);
     CHECK(st[0] == 0 && st[1] == 0 && st[2] == 0 && st[3] == 0,
           "pretouch=0 must disable seg_prewarm got=%u/%u/%u/%u", st[0], st[1], st[2], st[3]);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 
     // 2) nvk_seg_reuse=0 must not prewarm seg pools (stg/cmd/q).
     g_seg_prewarm_flag = 1; g_stg_pretouch_flag = 1; g_seg_reuse_flag = 0; g_dset_rec_flag = 1;
@@ -256,7 +257,7 @@ static void run_gate_cases(struct s2a_vk_device *dev) {
     // 暂存块归 stg_headroom_prewarm（它读的 nvk_seg_reuse 按进程缓存，本夹具同进程里来回切测不准），这里只核本预热的两类
     CHECK(st[1] == 0 && st[2] == 0,
           "seg_reuse=0 must leave cmd / query pools empty got=%u/%u/%u", st[0], st[1], st[2]);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 
     // 3) nvk_dset_rec=0 must not prewarm descriptor pool, while seg pools still prewarm.
     g_seg_prewarm_flag = 1; g_stg_pretouch_flag = 1; g_seg_reuse_flag = 1; g_dset_rec_flag = 0;
@@ -264,7 +265,7 @@ static void run_gate_cases(struct s2a_vk_device *dev) {
     if (nvn_vk_dbg_seg_prewarm_state) nvn_vk_dbg_seg_prewarm_state(st);
     CHECK(st[0] == 192 && st[1] == 8 && st[3] == 0,
           "dset_rec=0 expected stg=192 cmd=8 dpool=0 got=%u/%u/%u/%u", st[0], st[1], st[2], st[3]);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 
     // 4) Graceful OOM stop during open: allow 5 x 256K buffers & 3 command pools, then fail.
     g_seg_prewarm_flag = 1; g_stg_pretouch_flag = 1; g_seg_reuse_flag = 1; g_dset_rec_flag = 1;
@@ -285,7 +286,7 @@ static void run_gate_cases(struct s2a_vk_device *dev) {
     memset(sl.cpu, 0x5A, 4096);
     GPU(nvn_gpu_cmd_commit(cmd, ++g_sig, on_done_ok, NULL, &err));
     GPU(nvn_gpu_fence_wait(g_sig, S2A_TEST_FENCE_NS, &err));
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 
     printf("seg-prewarm gates+oom failures=%u\n", g_failures);
 }

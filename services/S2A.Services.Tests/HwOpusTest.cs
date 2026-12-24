@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.InteropServices;
 
 namespace S2A.Services.Tests
@@ -276,8 +277,10 @@ namespace S2A.Services.Tests
                     $"结果全 0、{OpusPackets} 包样本数 {frame}、consumed 对 {OpusPackets} 包、与直调 libopus 逐样本比 {n} 样本不一致 0",
                     $"结果{(rc == 0 ? "全 0" : $" 0x{rc:X}")}、{samplesOk} 包样本数 {frame}、consumed 对 {consumedOk} 包、与直调 libopus 逐样本比 {n} 样本不一致 {bad}{diff}");
 
-                // 错误码（期望按上游映射：坏包 → OpusInvalidPacket 0x10A6F、包头长度超出输入 / 输出缓冲不足 → InvalidLength 0x66F；
-                //   空包：包内样本数报 OPUS_BAD_ARG，上游 DecodeInterleaved 只在样本数成功时往下走、否则落到末尾回成功，consumed 0 / samples 0）
+                // 错误码映射：SDK 的 DecodeOpusInterleavedWithHardware 只把服务结果 0x226F（模块 111、描述 17）转成 OpusResult 4（坏包）交给游戏，
+                //   其余服务结果 AbortImpl；所以 libopus 解码失败统一回 OpusInvalidPacket（0x226F），不能再回 0x66F / 0x1046F。
+                //   包头长度超出输入 / 输出缓冲不足（SDK 调用服务前自己已核过，这里仍保留）→ InvalidLength 0x66F；
+                //   空包：包内样本数报 OPUS_BAD_ARG，上游 DecodeInterleaved 只在样本数成功时往下走、否则落到末尾回成功，consumed 0 / samples 0
                 if (c.Cmd == 8 || c.Cmd == 9)
                 {
                     // 坏包：TOC 0xFB（配置 31、码 3）、帧数字节 0x41（1 帧、带填充）、填充长度 0xFF（254 + 下一字节）却已到包尾——
@@ -287,7 +290,7 @@ namespace S2A.Services.Tests
                     uint r2 = Call(dec, OpusDecodeMsg(c.Cmd, inBuf, packets[0], packets[0].Length + 1, outBuf, outBytes, false)).Result;
                     uint r3 = Call(dec, OpusDecodeMsg(c.Cmd, inBuf, packets[0], packets[0].Length, outBuf, outBytes - 2, false)).Result;
                     Reply r4 = Call(dec, OpusDecodeMsg(c.Cmd, inBuf, Array.Empty<byte>(), 0, outBuf, outBytes, false));
-                    Check($"hwopus {c.Name} 错误码（坏包 / 包头超长 / 输出不足 / 空包）", "0x10A6F / 0x66F / 0x66F / 0x0 consumed 0 samples 0",
+                    Check($"hwopus {c.Name} 错误码（坏包 / 包头超长 / 输出不足 / 空包）", "0x226F / 0x66F / 0x66F / 0x0 consumed 0 samples 0",
                         $"0x{r1:X} / 0x{r2:X} / 0x{r3:X} / 0x{r4.Result:X} consumed {*(int*)r4.Data} samples {*(int*)(r4.Data + 4)}");
                 }
 
@@ -305,6 +308,115 @@ namespace S2A.Services.Tests
 
             TestHwOpusLimit(hwo, cases[0]);
             TestHwOpusCreateFailure(hwo);
+            TestHwOpusChurnReturnsEveryReservation(hwo, cases[0], Array.Find(cases, x => x.Map != null));
+            TestHwOpusCloseReturnsReservationBeforeReturning(hwo, cases[0]);
+        }
+
+        // D-EDAM / D-34WP / D-PY8V（三款撞「同时存活的解码器已到上限 16」后崩）：判我们自己漏不漏名额。100 轮反复开关，第 i 轮开 1 + i % 17 个
+        //   （单流 / 多流交替；第 17 个必回 0x3026F），每轮再走两条出错路：libopus 拒绝的参数（构造失败，名额已占要还）与非法采样率（占名额前就拒）；
+        //   按轮号换关闭次序（正序 / 倒序 / 先关单数位）。期望手算：成功开 = 5 × (1+…+16+16) + (1+…+15) = 5 × 152 + 120 = 880；撞上限 5 次；
+        //   参数被拒 100 次（开满 16 个的 10 轮回 0x3026F，其余 90 轮回 0x1046F = 111 | 130 << 9）、非法采样率 100 次回 0x7D26F（111 | 1001 << 9），
+        //   都不给会话；每轮全关后存活回到 0、全程最多 16
+        // 名额在关闭返回之前就已还回（同真机）：游戏 CloseHandle 由原生层在同一线程上同步回调 handle_closed → 服务端 CloseSessionImpl → Dispose；
+        //   CMIF 关会话消息（类型 2）同样当场处理。所以「关一个马上开一个」不会撞上限。开满 16 → 关 1 → 立刻开 1（中间不等），两种关法各 16 次：
+        //   只关句柄 / 先发关会话消息再关句柄。期望手算：32 次关后存活都是 15、32 次立刻再开都成功、结束存活 0
+        private static void TestHwOpusCloseReturnsReservationBeforeReturning(uint hwo, OpusCase c)
+        {
+            var live = () => Ryujinx.Horizon.Sdk.Codec.Detail.HardwareOpusDecoder.LiveCount;
+            WaitFor(() => live() == 0, 5_000);
+            int before = live(), at15 = 0, reopened = 0;
+            var held = new List<uint>();
+
+            for (int k = 0; k < 16; k++)
+            {
+                uint d = OpusOpen(hwo, c);
+                if (d != 0) held.Add(d);
+            }
+
+            int full = live();
+
+            for (int i = 0; i < 32; i++)
+            {
+                if (held.Count == 0) break;   // 名额没还：再开都失败、手里没得关了，读数照常落表（不抛除零）
+                uint victim = held[i % held.Count];
+                held.Remove(victim);
+
+                if (i >= 16)
+                {
+                    Msg close = Msg.Cmif(0);
+                    close.Type = 2;   // CmifCloseSession：服务端不回应答
+                    try { Call(victim, close); } catch (InvalidOperationException) { }
+                }
+
+                FakeNative.HandleClose(victim);
+                at15 += live() == 15 ? 1 : 0;   // 不等：关闭一返回就读
+                uint d = OpusOpen(hwo, c);
+                if (d != 0) { held.Add(d); reopened++; }
+            }
+
+            foreach (uint d in held) FakeNative.HandleClose(d);
+
+            Check("hwopus 关闭返回前已还名额：开始前存活 / 开满 / 关后立刻读存活为 15 的次数 / 立刻再开成功 / 结束存活（只关句柄 16 次 + 关会话消息再关句柄 16 次）",
+                "0 / 16 / 32 / 32 / 0",
+                $"{before} / {full} / {at15} / {reopened} / {live()}");
+        }
+
+        private static void TestHwOpusChurnReturnsEveryReservation(uint hwo, OpusCase single, OpusCase multi)
+        {
+            var live = () => Ryujinx.Horizon.Sdk.Codec.Detail.HardwareOpusDecoder.LiveCount;
+            WaitFor(() => live() == 0, 5_000);
+            int before = live(), opened = 0, refused = 0, badArg = 0, badRate = 0, notBack = 0, peak = 0, firstNotBack = -1;
+
+            for (int i = 0; i < 100; i++)
+            {
+                int n = 1 + i % 17;
+                var held = new List<uint>();
+                for (int k = 0; k < n; k++)
+                {
+                    uint d = OpusOpen(hwo, (i + k) % 2 == 0 ? single : multi);
+                    if (d != 0) { held.Add(d); opened++; } else if (k == 16) refused++;
+                    peak = Math.Max(peak, live());
+                }
+
+                // 构造失败：多流声道映射指到不存在的第 5 路
+                int owb = 0x40000;
+                uint tm = FakeNative.TmemCreate((ulong)FakeNative.Alloc(owb), (ulong)owb, 0);
+                byte* prm = FakeNative.Alloc(0x110);
+                new Span<byte>(prm, 0x110).Clear();
+                *(int*)prm = 48000; *(int*)(prm + 4) = 2; *(int*)(prm + 8) = 1; *(int*)(prm + 12) = 1;
+                prm[16] = 0; prm[17] = 5;
+                Msg om = Msg.Cmif(2, BitConverter.GetBytes(owb));
+                om.X.Add(((ulong)prm, 0x110));
+                om.Copy.Add(tm);
+                Reply rb = Call(hwo, om);
+                FakeNative.HandleClose(tm);
+                // 这一轮已开满 16 个（n ≥ 16，i % 17 为 15 / 16 的 10 轮）时先撞名额、回 0x3026F；名额检查在构造之前（真机同）
+                if (rb.Result == (n >= 16 ? 0x3026Fu : 0x1046Fu) && rb.Move.Count == 0) badArg++;
+
+                // 非法采样率：占名额之前就拒
+                uint tm2 = FakeNative.TmemCreate((ulong)FakeNative.Alloc(owb), (ulong)owb, 0);
+                byte[] a = new byte[12];
+                BitConverter.TryWriteBytes(a.AsSpan(0), 12345); BitConverter.TryWriteBytes(a.AsSpan(4), 2); BitConverter.TryWriteBytes(a.AsSpan(8), owb);
+                Msg om2 = Msg.Cmif(0, a);
+                om2.Copy.Add(tm2);
+                Reply rr = Call(hwo, om2);
+                FakeNative.HandleClose(tm2);
+                if (rr.Result == 0x7D26F && rr.Move.Count == 0) badRate++;
+
+                IEnumerable<uint> order = (i % 3) switch
+                {
+                    0 => held,
+                    1 => Enumerable.Reverse(held),
+                    _ => held.Where((_, x) => x % 2 == 1).Concat(held.Where((_, x) => x % 2 == 0)),
+                };
+                foreach (uint d in order.ToList()) FakeNative.HandleClose(d);
+                // 漏了就停：每轮等满 5 秒会拖过整套 150 秒上限、读数打不出来（负对照「Dispose 不还名额」实测 rc=124）
+                if (!WaitFor(() => live() == 0, 5_000)) { notBack++; firstNotBack = i; break; }
+            }
+
+            Check("hwopus 反复开关 100 轮（含撞上限 / 参数被拒 / 非法采样率）：开始前存活 / 成功开 / 撞上限 / 参数被拒 / 非法采样率 / 全关后没回到 0 的轮 / 峰值 / 结束存活",
+                "0 / 880 / 5 / 100 / 100 / 0 / 16 / 0",
+                $"{before} / {opened} / {refused} / {badArg} / {badRate} / {notBack}{(firstNotBack >= 0 ? $"（首见第 {firstNotBack} 轮，存活 {live()}）" : "")} / {peak} / {live()}");
         }
 
         // 审计 P2-276：libopus 拒绝的参数（多流声道映射指到不存在的流）要回参数错误，名额还回去、工作缓冲句柄关掉；不能让异常冲出服务分发。

@@ -1,7 +1,7 @@
 // vawin.c 的 Android 平台实现；保留同一 guest 窗口接口，不伪装 Mach 地址表。
 // 即时存档地址（开关见 snap_pin_prop：debug.s2a.snap=1 / =0 强制开 / 关，其余看 S2A_SNAP_MODE，缺省关；snap_win_reserve）：开快照的局把窗口与其后的命令记录区、虚拟池区、模块区连成一块占在确定基址；
 //   恢复局（S2A_SNAP_RESTORE）在构造期按快照清单原址占窗口与命令记录区，模块区紧接清单「命令记录区」之后占。恢复局占窗口的长度取 S2A_WIN_SIZE 而不是清单里的长度：
-//   清单记的是收尾（s2a_window_trim）之后的长度，自检（selfcheck_android.inc）要求整 72 GiB，布局之后同样会收尾。
+//   清单记的是收尾（s2a_window_trim）之后的长度，自检（selfcheck_android.inc）要求整块窗口，布局之后同样会收尾。
 #include "native.h"
 #include "platform/plat.h"
 #include "memory.h"   // s2a_android_reserve_at / s2a_android_reserve_ladder
@@ -204,18 +204,27 @@ __attribute__((constructor(101))) static void vawin_reserve(void) {
         LOG("Android 地址窗口：诊断禁用持有，不能启动游戏");
         return;
     }
-    void *base = (void *)(uintptr_t)snap_win_reserve();   // 即时存档地址；开关关且不是恢复局时回 0、不打行，下面照原来占
-    int error = base ? 0 : plat_vm_reserve(S2A_WIN_SIZE, 1ull << 30, 1ull << 39, &base);
+    void *base = (void *)(uintptr_t)snap_win_reserve();   // 即时存档地址（占的是整 S2A_WIN_SIZE）；开关关且不是恢复局时回 0、不打行，下面照原来占
+    // 先按最大值 75 GiB 保留（别名区上限不定 + Switch 2 大堆的款要这么多，s2a_window.h）；保留不到退回 72 GiB：
+    //   只有那类款起不来（布局失败行写明窗口和需求），其余款的布局与原先相同。两次都不到就不持有窗口。
+    uint64_t want = S2A_WIN_SIZE;
+    int error = base ? 0 : plat_vm_reserve(want, 1ull << 30, 1ull << 39, &base);
     if (error) {
-        LOG("【红】Android 地址窗口：72 GiB 保留失败 errno=%d，不回退", error);
+        LOG("【红】Android 地址窗口：%llu GiB 保留失败 errno=%d，退回 %llu GiB", (unsigned long long)(want >> 30), error,
+            (unsigned long long)(S2A_WIN_SIZE_MIN >> 30));
+        want = S2A_WIN_SIZE_MIN;
+        error = plat_vm_reserve(want, 1ull << 30, 1ull << 39, &base);
+    }
+    if (error) {
+        LOG("【红】Android 地址窗口：%llu GiB 保留失败 errno=%d，不再回退", (unsigned long long)(want >> 30), error);
         return;
     }
     uint64_t b = (uint64_t)(uintptr_t)base;
-    if (!b || (b & ((1ull << 30) - 1)) || b > (1ull << 39) - S2A_WIN_SIZE)
+    if (!b || (b & ((1ull << 30) - 1)) || b > (1ull << 39) - want)
         die("Android plat_vm_reserve 返回不符合 39 位 / 1 GB 对齐契约的窗口");
     // 所有权留到进程退出或 layout 主动 trim。不能像能力探针那样立刻 munmap。
     g_base = b;
-    g_size = g_res = S2A_WIN_SIZE;
+    g_size = g_res = want;
     g_ok = 1;
     LOG("Android 所有游戏初始窗口已持有 [%#llx, %#llx)，%llu MiB；非不定款按原布局 trim；客体地址约束 39 位（非宿主 VA 位宽）",
         (unsigned long long)b, (unsigned long long)(b + g_size), (unsigned long long)(g_size >> 20));
@@ -292,8 +301,8 @@ void s2a_low_holes(uint64_t *total, uint64_t *largest) {
     struct map_range r = {.lo = 1ull << 32, .hi = g_ok ? g_base : 1ull << 39};
     *total = *largest = 0;
     if (range_holes(&r)) return;
-    if (g_ok && g_size < S2A_WIN_SIZE) {
-        struct map_range tail = {.lo = g_base + g_size, .hi = g_base + S2A_WIN_SIZE};
+    if (g_ok && g_size < g_res) {
+        struct map_range tail = {.lo = g_base + g_size, .hi = g_base + g_res};
         if (range_holes(&tail)) return;
         r.total += tail.total;
         if (tail.largest > r.largest) r.largest = tail.largest;

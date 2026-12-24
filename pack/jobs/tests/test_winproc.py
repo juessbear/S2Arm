@@ -276,7 +276,7 @@ class WindowsBoundaries(OriginalContracts):
         # 12-07: the busy case uses a 7 s no-progress limit (was 1.5 s) so a host stall of up to 5 s cannot read as
         #   "no progress"; the child stays busy for 10 s, longer than the limit. The idle case is judged by order,
         #   not by seconds (was < 6 s): the stall is reported while the idle child is still asleep.
-        busy = self.child('import time\nt = time.time()\nwhile time.time() - t < 10: pass\nprint("done")')
+        busy = self.child('import time\nt = time.monotonic()\nwhile time.monotonic() - t < 10: pass\nprint("done")')
         out, _ = self.w.communicate_nostall(busy, 7, poll=0.3)
         self.assertEqual((busy.returncode, out.strip()), (0, b'done'))
         idle = self.child('import time; time.sleep(60)')
@@ -301,6 +301,16 @@ class WindowsBoundaries(OriginalContracts):
             with self.subTest(forged=bool(forged)), self.assertRaises(Failure) as caught:
                 self.w.cancel_verified(p.pid,forged,'TERM')
             self.assertEqual(caught.exception.code,'job_pid_reused');self.assertIsNone(p.poll())
+        self.w.cancel_verified(p.pid,actual,'TERM');p.wait(timeout=5)
+
+    def test_cancel_unreadable_creation_time_no_signal(self):
+        # 期望手写：句柄拿到了、GetProcessTimes 却读不到启动时刻（满载 / 被拒）→ 不发信号、报无法确认，子进程还活着
+        from errors import Failure
+        p=self.child('import time;time.sleep(30)',managed=False)
+        actual=self.w.pid_start(p.pid)
+        with patch.object(self.w,'_creation_time',side_effect=OSError(5,'GetProcessTimes 失败')), self.assertRaises(Failure) as caught:
+            self.w.cancel_verified(p.pid,actual,'TERM')
+        self.assertEqual(caught.exception.code,'job_pid_unverified');time.sleep(0.2);self.assertIsNone(p.poll())
         self.w.cancel_verified(p.pid,actual,'TERM');p.wait(timeout=5)
 
     def test_core_cancel_verifies_before_signalling_and_supports_kill(self):

@@ -31,7 +31,8 @@ int nvn_plat_flag(const char *n,int d){
     if(!strcmp(n,"nvk_feedback_pool_mb"))return pool_mb;
     return d;
 }
-void nvn_plat_log(int l,const char *c,const char *s){(void)l;fprintf(stderr,"[%s] %s\n",c?c:"",s?s:"");}
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
+void nvn_plat_log(int l,const char *c,const char *s){(void)l;s2a_test_logf("[%s] %s\n",c?c:"",s?s:"");}
 static atomic_uint n_create_image, n_alloc;
 extern __typeof__(vkCreateImage) __real_vkCreateImage;
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateImage(VkDevice d,const VkImageCreateInfo *p,const VkAllocationCallbacks *a,VkImage *o){
@@ -66,7 +67,7 @@ static void open_session(struct s2a_vk_device *dev,const char *dir,int mb){
 }
 static void close_session(void){
     nvn_gpu_samp_release(g_samp);nvn_gpu_shader_release(g_vs);nvn_gpu_shader_release(g_fs);
-    GPU(nvn_gpu_close(5000000000ull,&err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));
 }
 static struct target make_target(unsigned w,unsigned h){
     struct target t={0};t.w=w;t.h=h;

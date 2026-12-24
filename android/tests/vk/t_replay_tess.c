@@ -57,7 +57,8 @@ VkResult nvn_plat_vk_surface_create(VkInstance i, void *w, VkSurfaceKHR *s) { (v
 int nvn_plat_window_size(void *w, uint32_t *x, uint32_t *y) { (void)w; (void)x; (void)y; return 0; }
 void nvn_plat_safepoint(void) {}
 int nvn_plat_flag(const char *n, int d) { (void)n; return d; }
-void nvn_plat_log(int l, const char *c, const char *s) { (void)l; fprintf(stderr, "[%s] %s\n", c ? c : "", s ? s : ""); }
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
+void nvn_plat_log(int l, const char *c, const char *s) { (void)l; s2a_test_logf("[%s] %s\n", c ? c : "", s ? s : ""); }
 // 独立夹具没有平台抓帧目录。
 const char *nvn_plat_dir(int which) { (void)which; return NULL; }
 static void done(void *u, const nvn_gpu_done *d) { (void)u; (void)d; }
@@ -144,6 +145,7 @@ int rp_depth_zero(void) { return 0; }
 int rp_origin_lower_left(void) { return 1; }
 uint64_t rp_frame(void) { return 1; }
 void rp_perf_add(int i, uint64_t n) { (void)i; (void)n; }
+int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）
 uint64_t rp_seg_serial(void) { return serial; }
 uint64_t rp_sub_serial(void) { return serial; }
 uint64_t rp_sub_fence(void) { return next_fence; }
@@ -180,6 +182,7 @@ nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c, int samp, int base, uint32_t n, 
     if (why) *why = "pool_table_unresolved";
     return NULL;
 }
+nvn_gpu_buf rp_pool_mark_buf(void){return NULL;} void rp_pool_unmarked_note(void){}   // 本夹具不出整池数组：已读标记缓冲没有
 nvn_gpu_samp rp_samp_by_id(int i) { (void)i; return NULL; }
 nvn_gpu_samp rp_samp_for_tex(int sid, int tid) { (void)tid; return rp_samp_by_id(sid); }
 nvn_gpu_samp rp_samp_or_default(int sid, int tid) { return rp_samp_for_tex(sid, tid); }   // 同 rp_samp_for_tex：替身不给默认采样器（产品 rp_res.c 没登记的号绑默认采样器）
@@ -220,6 +223,7 @@ static void pass(nvn_gpu_cmd c, int clear) {
 }
 int rp_pass_begin(nvn_gpu_cmd c) { if (!pass_open) pass(c, 0); return 1; }
 void rp_pass_flush(nvn_gpu_cmd c) { if (pass_open) { nvn_gpu_pass_end(c); pass_open = 0; } }
+void rp_pass_flush_for(nvn_gpu_cmd c,const tex_t*const*texs,int ntex,const uint64_t*spans,int nspan,const rp_pass_read*reads,int nread){(void)texs;(void)ntex;(void)spans;(void)nspan;(void)reads;(void)nread;rp_pass_flush(c);}   // 替身：按资源落地不在这里测，一律整体落地（同旧行为）
 
 static void bind_stages_mask(uint32_t mask, uint64_t prog_serial) {
     memset(&g_snap_prog, 0, sizeof g_snap_prog);
@@ -530,7 +534,7 @@ static void run_normal_arm(struct s2a_vk_device *device, const char *dir) {
     const struct timespec pause = {.tv_nsec = 1000000};
     for (int i = 0; i < 5000 && atomic_load(&retired) < target_retired; i++) nanosleep(&pause, NULL);
     REQUIRE(atomic_load(&retired) == target_retired);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     printf("replay-tess arm=0 max_patch=%u tri_subdiv=ok quad_cp4=ok rejections=ok failures=%u\n",
            caps.max_patch_size, failures);
 }
@@ -590,7 +594,7 @@ static void run_missing_feature_arm(struct s2a_vk_device *device, const char *di
     rp_buf_reset();
     nvn_gpu_shader_release(sh_vs);
     nvn_gpu_shader_release(sh_fs);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     printf("replay-tess arm=1 missing_feature_unsupported=ok failures=%u\n", failures);
 }
 

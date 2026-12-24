@@ -8,6 +8,9 @@
 # 并行：J = 调用方给的 J / S2A_CPU_BAKE（tools/cores.sh）/ 本机核数，两个抽取器都按 J 开进程池。
 set -u
 G=${1:?款}; H=$(cd "$(dirname "$0")" && pwd); R=$(cd "$H/.." && pwd); source "$H/roots.sh"
+# ue3pkg.py（UE3 式包，12-17 #3288）/ frostbite_cas.py（Frostbite 数据卷，12-21 #3315）只按本款判出的结果进键（下面「按块压缩的厂商包」一节），
+#   实际读入清单不整份记它们：否则人人都导入它们，改它们会让所有款重跑
+export S2A_DEPS_KEYED=graphics/tools/shbake/ue3pkg.py:graphics/tools/shbake/frostbite_cas.py${S2A_DEPS_KEYED:+:$S2A_DEPS_KEYED}
 source "$H/stage_keyfiles.sh"; stage_deps_on || exit 1; SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")   # 实际读入进键（声明表管调用到的代码，实际读入管真读了哪些文件和表）
 # 安卓 guest 的 /dev/shm 是 root:root 0000（glibc POSIX 具名信号量 + Python multiprocessing 共享内存堆）：
 # 只在本阶段进程树里经 libshmredirect.so（LD_PRELOAD）把 /dev/shm 改写到可写目录。抽取链全是
@@ -45,12 +48,39 @@ PK=$("$PY" -c 'import json,sys;print(json.loads(sys.argv[1])["profile_key"])' "$
 source "$H/srcs.sh"; TID=$(prog_id "$CUR"); [ -n "$TID" ] || { echo "【红】$G 取不到程序号"; exit 1; }
 # 抽取代码键（10-26 维护者收窄）：只算 pack/stage_inputs/extract.tsv「入」的文件（两个抽取器与它们的依赖闭包）；原先手列 KF 含整棵 graphics/tools/shbake（C# 烘焙器也进键）
 source "$H/stage_keyfiles.sh"; KT=$(stage_files_key extract "$R") || exit 1
+# 条件等价（equiv.tsv 第 6 列「全成功」，12-23）：修复只改「上次读错 / 抽不出」那部分产物时，上次抽取全部成功（现行根没有 degrade.extract.tsv）的款
+#   按旧版本算键、照旧跳过；上次有降级行的款按真实代码算键（raw）→ 键变、重抽，修复才生效。重抽后记哪把键看新根是否全成功（下面 stage_deps_save 那行），
+#   之后同代码再出包两种款都判跳过，不反复重抽。没有条件等价行时两把键相同，行为不变
+KTC=$KT; KTR=$(stage_files_key extract "$R" raw) || exit 1
+[ -e "$CUR/degrade.extract.tsv" ] && KT=$KTR
 KV=$("$VPY" -c 'import sys, lz4, numpy; print(sys.version.split()[0], lz4.__version__, numpy.__version__)' 2>&1)
 # 图形接口只按判出的类别进键（gfx_api.py 本身在 extract.tsv 归「外」）：类别变了才重抽
 # 试跑开关 S2A_DIRECT_RUNTIME_ONLY=1（普查第②层：不抽不预编，全部着色器运行时首遇现编，9.9 万支的款几分钟起局）：开了才进键，不开时键与原先逐字节相同
 RTO=; [ "${S2A_DIRECT_RUNTIME_ONLY:-0}" = 1 ] && RTO='
 runtime-only'
-K=$(printf '%s\n%s\n%s\n%s\n%s%s\n' "$KR" "$KT" "$KV" "$PK" "${API%%	*}" "$RTO" | shasum -a 256 | cut -c1-16)
+# 按块压缩的厂商包：UE3 式包（12-17 #3288，ue3pkg.py）、Frostbite 数据卷（12-21 #3315，frostbite_cas.py）。两个模块在 extract.tsv 归「外」，
+#   只在本款 RomFS 真有这种包时把它的内容哈希并进键（每种一行「<模块>-<哈希>」，次序固定）——别的游戏键与原先逐字节相同
+#   （它们对认不出这种包的游戏不改产物；nxsh_extract.py / decoder_need.sh / 本脚本为接它们改的那几行登记在 equiv.tsv）。
+#   判一次要读遍 RomFS 每个文件的头（大款十几秒），结果只取决于 RomFS 内容与模块：按游戏输入键 KR（本阶段判跳过用的同一把键）+ 模块哈希
+#   记在产物根外 $S2A_ROOTS/.<简名>-need/（同游戏输入键自己的根外记录 .resource-input-cache/，只算键模式也写），键命中的热出包不再扫
+U3=
+for VM in "ue3pkg:ue3:UE3 式包" "frostbite_cas:frostbite:Frostbite 数据卷"; do   # 模块:简名:说法
+  VN=${VM%%:*}; VW=${VM#*:}; VD=${VW%%:*}; VW=${VW#*:}; VS=$(shasum -a 256 < "$R/graphics/tools/shbake/${VN}.py" | cut -c1-16); VC="$(dirname "$CUR")/.${VD}-need/$KR-$VS"
+  case $(cat "$VC" 2> /dev/null) in 0|1) VR=$(cat "$VC");; *)
+    "$VPY" "$R/graphics/tools/shbake/${VN}.py" need "$CUR/romfs" > /dev/null; VR=$?
+    case $VR in 0|1)
+      if mkdir -p "${VC%/*}" && echo $VR > "$VC.$$" && mv -f "$VC.$$" "$VC"; then :; else echo "【黄】$G ${VW}判定结果没记下（${VC}），下次出包会再扫一遍"; fi;;
+    esac;;
+  esac
+  case $VR in
+    0) U3="$U3
+${VN}-$VS";;
+    1) ;;
+    *) echo "【红】$G 判 ${VW}失败（graphics/tools/shbake/${VN}.py need）"; exit 1;;
+  esac
+done
+ekey() { printf '%s\n%s\n%s\n%s\n%s%s%s\n' "$KR" "$1" "$KV" "$PK" "${API%%	*}" "$RTO" "$U3" | shasum -a 256 | cut -c1-16; }
+K=$(ekey "$KT")
 KB=$K; K=$(stage_deps_key "$CUR" extract "$KB" "$SELF") || exit 1
 root_stage_done "$CUR" extract "$K" && { echo "🟢 $G 现行已是抽取 ${K}，跳过"; exit 0; }
 TAG=$(root_tag "$G" "ex-${K:0:8}"); W=$(root_begin "$G" "$TAG") || { root_abort "$G" "$TAG"; exit 1; }
@@ -110,13 +140,17 @@ if [ $xrc != 0 ]; then mkdir -p "$S2A_ROOTS/.failed" && cp "$W/extract.log" "$S2
 # 降级汇总（v0.3.1）：离线 0 支（direct_gap.txt）、S2Arm 抽取没跑成 / 跳过读不了的部分（extract/s2x/degrade.tsv）→ 产物根 degrade.extract.tsv
 #   （格式同 degrade.rewrite.tsv：阶段 / 类别 / 处数 / 玩家提示 / 说明；出包作业收尾读它上屏、诊断包收它）；没有降级就删掉旧表
 { rows=$(cat "$W/extract/s2x/degrade.tsv" "$W/extract/split/degrade.tsv" 2> /dev/null)
-  [ -s "$W/extract/direct_gap.txt" ] && rows="${rows:+$rows
-}extract	offline_zero	1	这款的着色器没能提前编好，第一次进新场景会卡一下，遇到请反馈	$(head -1 "$W/extract/direct_gap.txt")"
+  # 直连用的工具出错（direct_gap.tool，extract.py 退 4）记 tool_error：包照出（玩家只见普通提示），出包入口（oneclick.sh / oneclick_win.py）见它整单退 5、内部按失败计（12-21）
+  if [ -s "$W/extract/direct_gap.txt" ] && [ -e "$W/extract/direct_gap.tool" ]; then rows="${rows:+$rows
+}extract	tool_error	1	包已出好，可以玩；部分画面首次出现时可能卡一下，已自动记进诊断	直连库工具出错：$(head -1 "$W/extract/direct_gap.txt" | sed 's/^直连库失败：//')"
+  elif [ -s "$W/extract/direct_gap.txt" ]; then rows="${rows:+$rows
+}extract	offline_zero	1	这款的着色器没能提前编好，第一次进新场景会卡一下，遇到请反馈	$(head -1 "$W/extract/direct_gap.txt")"; fi
   if [ -n "$rows" ]; then n=$(printf '%s\n' "$rows" | grep -c .)
     [ -s "$W/extract/direct_gap.txt" ] || rows="extract	partial	${n}	这款有部分着色器没能提前编好，第一次进新场景可能会卡一下，遇到请反馈	逐类见下
 $rows"
     printf '# 阶段\t类别\t处数\t玩家提示\t说明\n%s\n' "$rows" > "$W/degrade.extract.tsv" || { root_abort "$G" "$TAG"; exit 1; }
   else rm -f "$W/degrade.extract.tsv"; fi; }
+if [ "$KTC" != "$KTR" ]; then if [ -e "$W/degrade.extract.tsv" ]; then KB=$(ekey "$KTR"); else KB=$(ekey "$KTC"); fi; fi   # 条件等价：按新根是否全成功记键
 K=$(stage_deps_save "$W" extract "$KB" "$SELF") || { root_abort "$G" "$TAG"; exit 1; }; echo "$K" > "$W/.stage_extract"
 # 与改写 / 能力表 / RomFS 索引并行（refresh.sh 快路，11-06）：本阶段只写这些，提交时现行被别的阶段改过就重放到新现行
 ROOT_REPLAY='extract extract.log host_build.log degrade.extract.tsv .stage_extract .stage_extract.deps' root_commit "$G" "$TAG" || exit 1

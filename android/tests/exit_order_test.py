@@ -42,6 +42,8 @@ class ParentActivity {
     android.content.Intent getIntent() { return baseIntent; }
     protected void onNewIntent(android.content.Intent intent) { }
     protected void onDestroy() { }
+    // 换程序 / 同程序重启（relaunch）把下一局交给库页：只记一笔，看它排在收局前面
+    void startActivity(android.content.Intent intent, android.os.Bundle options) { events.add("library_handoff_"+intent.extras.get("program")); }
 }
 class android {
     static class os {
@@ -122,6 +124,9 @@ public class ExitOrderFixture extends ParentActivity {
     android.os.Handler saveAtomicProbe=new android.os.Handler(android.os.Looper.getMainLooper());
     Runnable saveAtomicSample=() -> {};   // 存档原子提交判定：onStop 前 removeCallbacks（#473 补桩）
     DguardNotice dguardNotice=null;       // #473 onDestroy 新加 dguardNotice.pause()（安全网提示桩）
+    android.os.Handler padWaitProbe=new android.os.Handler(android.os.Looper.getMainLooper());
+    Runnable padWaitSample=() -> {};      // #3180 等手柄接回提示：onResume 起 0.5 秒轮询、onPause 停轮询并收起提示（桩）
+    void dismissPadWait() { }
     Library library=new Library();
     static class Surface { void setKeepScreenOn(boolean value) { } void setVisibility(int value) { } }
     static class Probe { void removeCallbacks(Runnable r) { } void removeCallbacksAndMessages(Object token) { } }
@@ -165,6 +170,7 @@ public class ExitOrderFixture extends ParentActivity {
     long snapSaveBefore = SNAP_NONE, snapSaveDeadline;
     int snapClears;   // snapClearSaving 次数（U7-B 标记）：我们自己正常收局、存档结果到了才删
     void snapClearSaving() { ++snapClears; }
+    void diagPad(android.content.Intent intent) { }   // #3180 诊断手柄（onNewIntent 新加，本夹具不测它）
     long host=7;
     Session gameSession;
     TouchPad touchPad=new TouchPad();
@@ -205,6 +211,14 @@ public class ExitOrderFixture extends ParentActivity {
     }
     // onSessionStop 把认得出的停局原因换成玩家文案（PlayerError.stopText，vk_api_floor_test.sh 核原因短语）；本夹具测收局次序，桩成认不出
     static class PlayerError { static String stopText(Object context,String detail) { return null; } }
+    // 真类在 ProgramRelaunch.java：停局种类 4 = 换程序 / 同程序重启，序号由详情带来；起页选项与库页 intent 是安卓边界，这里只留序号
+    static class ProgramRelaunch {
+        static final int STOP_RELAUNCH=4;
+        static int parse(String detail) { return "1".equals(detail) ? 1 : -1; }
+        static int program(android.content.Intent intent) { return 0; }
+        static android.content.Intent toLibrary(Object context, android.content.Intent game, int program) { return new android.content.Intent().put("program",program); }
+        static android.os.Bundle quietStart(Object context) { return new android.os.Bundle(); }
+    }
     void showFailure(String player,String debug) { }   // 认得出的停局原因上加载页（showFailure）；本夹具认不出，不会走到
     void sessionMark(int state) { events.add("mark_"+state); }
     void requestOrientation(android.content.Intent intent) { }
@@ -263,10 +277,18 @@ public class ExitOrderFixture extends ParentActivity {
             "the game asking to exit is a clean end: marker set to end before native teardown");
         check(android.widget.Toast.shown==1, "an ordinary HostApi stop still shows its notice");
         // 「回到这一刻」本进程自己发起的收局（026f024f8 U4）：回显的 onSessionStop 不弹英文调试 Toast，收局次序与 hostExit 相同
-        ExitOrderFixture relaunch=fresh(); relaunch.gameSession=new Session(); relaunch.snapRelaunching=true;
-        relaunch.onSessionStop(0,"snapshot restore");
+        ExitOrderFixture snapRestore=fresh(); snapRestore.gameSession=new Session(); snapRestore.snapRelaunching=true;
+        snapRestore.onSessionStop(0,"snapshot restore");
         check(android.widget.Toast.shown==0 && events.equals(List.of("mark_3","session_stop","native_stop_admitted","fallback_queued")) && NativeBridge.lastNormal,
             "snapshot restore relaunch: no Toast, same native-first stop order as the game exiting");
+        ExitOrderFixture relaunch=fresh(); relaunch.gameSession=new Session();
+        relaunch.onSessionStop(ProgramRelaunch.STOP_RELAUNCH,"1");
+        check(events.equals(List.of("library_handoff_1","mark_3","session_stop","native_stop_admitted","fallback_queued")) && NativeBridge.lastNormal,
+            "relaunch: hand the next program to the library first, then end this session cleanly (marker end before native teardown)");
+        ExitOrderFixture badRelaunch=fresh(); badRelaunch.gameSession=new Session();
+        badRelaunch.onSessionStop(ProgramRelaunch.STOP_RELAUNCH,"x");
+        check(events.equals(List.of("session_stop","native_stop_admitted","fallback_queued")),
+            "malformed relaunch index: no library handoff, and the stop keeps the session marker");
         for (int reason : new int[]{1,2}) {
             ExitOrderFixture errorStop=fresh(); errorStop.gameSession=new Session();
             errorStop.onSessionStop(reason,"");
@@ -355,6 +377,7 @@ public class ExitOrderFixture extends ParentActivity {
             "back press while already stopping must be ignored");
 
         System.out.println("PASS: double-back exit guard: first/expired back shows toast only, second within window stops cleanly, ignored while stopping");
+        System.out.println("PASS: relaunch: library handoff before a clean native-first stop; a malformed index hands nothing over and keeps the marker");
         System.out.println("PASS: session marker: clean ends write end before native teardown, error/destroy/host-zero stops leave it, only live sessions write fg/bg");
         System.out.println("PASS: cold/live/callback native-first ordering and ten-second fallback, consumed control, deferred destroy idempotence, host-zero and diagnostic paths");
         System.out.println("BOUNDARY: actual source methods, fake Android task/native boundaries; no Android scheduling or GPU/cleanup proof");
@@ -455,6 +478,7 @@ def main():
         'private void requestDebugLifecycle(android.content.Intent intent)',
         'protected void onNewIntent(android.content.Intent intent)',
         'public void onSessionStop(int reason, String detail)',
+        'private void relaunch(String detail)',
         'protected void onDestroy()',
         'private void stopAfterSave()',
         'private void onGameBack()']

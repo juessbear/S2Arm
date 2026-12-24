@@ -4,7 +4,7 @@
 
 """缺页只认领自己的范围 + 同页连续重执行上限（12-20 真机 D5 T5：地址 0xe38 的读缺页被回写读时等认领、原地重执行）的变异负对照。
 
-正对照：t_dirty_readwait、t_dirty_pages、t_dirty_log、tracking failure_test（Linux）全绿。
+正对照：t_dirty_readwait、t_dirty_pages、tracking failure_test（Linux）全绿。
 负对照：在 build/dirty-rx-mutations/ 副本里对 nvn_dirty.c / track.c 做点变异（不碰源码树），每项必红且命中预期的用例。
 
 用法：CC=gcc python3 graphics/nvn/tests/dirty_rx_mutation_test.py
@@ -37,12 +37,11 @@ def build_and_run(name, src, code):
     copy.write_text(code, encoding='utf-8')
     exe = d / 't'
     inc = '-I' + str(ROOT / Path(src).parent)
-    if src == DIRTY and name.startswith('lg'):
-        cmds = [[*CC, '-O2', '-g', '-w', '-DS2A_TEST_DIRTY_LOG', '-std=c11', '-D_DEFAULT_SOURCE', '-Iruntime/include', inc,
-                 'graphics/nvn/tests/t_dirty_log.c', str(copy), '-lpthread', '-o', str(exe)]]
+    if src == DIRTY and name.startswith('rw'):   # 编法同 runtime/tests/mk/dirty_readwait.mk
+        cmds = [[*CC, '-O2', '-g', '-w', '-D_GNU_SOURCE', '-DS2A_TEST_DIRTY_RW', '-Iruntime/include', inc, 'graphics/nvn/tests/t_dirty_readwait.c', str(copy),
+                 'runtime/src/direct_host.c', '-lpthread', '-o', str(exe)]]
     elif src == DIRTY:
-        test = 'graphics/nvn/tests/t_dirty_readwait.c' if name.startswith('rw') else 'graphics/nvn/tests/t_dirty_pages.c'
-        cmds = [[*CC, '-O2', '-g', '-w', '-Iruntime/include', inc, test, str(copy), '-lpthread', '-o', str(exe)]]
+        cmds = [[*CC, '-O2', '-g', '-w', '-Iruntime/include', inc, 'graphics/nvn/tests/t_dirty_pages.c', str(copy), '-lpthread', '-o', str(exe)]]
     else:
         obj = d / 'track.o'
         cmds = [[*CC, *TRK_FLAGS, '-DS2A_TRACK_TEST', inc, '-c', str(copy), '-o', str(obj)],
@@ -52,32 +51,23 @@ def build_and_run(name, src, code):
     return subprocess.run([str(exe)], capture_output=True, text=True, cwd=ROOT, timeout=120)
 
 
-# 名字前缀决定跑哪个测试：rw = t_dirty_readwait，pg = t_dirty_pages，lg = t_dirty_log，tr = tracking failure_test。
+# 名字前缀决定跑哪个测试：rw = t_dirty_readwait，pg = t_dirty_pages，tr = tracking failure_test。
 # (名字, 说明, 文件, [(原文, 变异), …], 必须命中的红)
 MUTANTS = [
-    ('rw_sentinel', '恢复 0 哨兵（武装过表直接存页地址，空格 0 = 第 0 页）', DIRTY,
-     [('const uintptr_t key = pg | 1;', 'const uintptr_t key = pg;')], '✗ ⑦b'),
-    ('rw_range', '不在现存范围的过期读缺页永远重执行（不计次）', DIRTY,
-     [('if (!r) ret = rx_note(pg, arm) == 1;', 'if (!r) ret = 1;')], '✗ ⑧'),
-    ('rw_cap', '去掉 H2a 连续重执行上限（永远回 1）', DIRTY,
-     [('if (c == 1) ret = 1;', 'if (c >= 1) ret = 1;')], '✗ ⑨'),
-    ('rw_heal', 'H2a 第 2 次不按账设回保护', DIRTY,
-     [('ret = rw_protect(r, p, p, 0);', 'ret = 1;')], '✗ ⑨'),
-    ('rw_hash', '计数表散列退回 (x*K) % 64（页对齐地址同格）', DIRTY,
-     [('return (unsigned)(((uint64_t)(id ^ (th * 31)) * 0x9E3779B97F4A7C15ull) >> 58);',
-       'return (unsigned)((((id >> 4) ^ (th >> 4)) * 0x9E3779B1u) % RX_N);')], '✗ ⑪'),
-    ('rw_logfd', '红行写 fd 2（不走宿主日志 fd）', DIRTY,
-     [('ssize_t w = write(g_s2a_logfd, b, (size_t)k);', 'ssize_t w = write(2, b, (size_t)k);')], '✗ ⑨ 红行'),
+    ('rw_readable', '过期读缺页不核当下可读（第 0 页、不可读页也重执行）', DIRTY,
+     [('const int readable = rw_readable(a);', 'const int readable = 1;')], '✗ 从没武装过的不可访问页'),
+    ('rw_ours', '过期读缺页不核跟踪范围（范围外可读地址也重执行）', DIRTY,
+     [('int ours = 0;\n        for', 'int ours = 1;\n        for')], '✗ 已销毁池的地址不能吞掉无关读故障'),
+    ('rw_key', 'H1 账面键只认写代号（连续几轮合法解除被数成一串）', DIRTY,
+     [('rx_note(id, g ^ off)', 'rx_note(id, g)')], '✗ 连续 5 轮刚解除的写缺页'),
+    ('pg_logfd', '红行写 fd 2（不走宿主日志 fd）', DIRTY,
+     [('ssize_t w = write(g_s2a_logfd, b, (size_t)k);', 'ssize_t w = write(2, b, (size_t)k);')], '✗ 第 9 组 红行'),
     ('pg_cap', '去掉 H1 连续重执行上限（永远回 1）', DIRTY,
      [('if (n == 1) return 1;\n            if (n > 2)', 'if (n >= 1) return 1;\n            if (n > 2)')], '✗ 第 9 组'),
     ('pg_heal', 'H1 第 2 次不按账设回可写', DIRTY,
      [('const int ok = unprotect_chunk(r, p);   // 按账', 'const int ok = 1;   // 按账')], '✗ 第 9 组'),
     ('pg_rekey', 'H1 自愈后不换账面键（第 3 次又从 1 数起）', DIRTY,
-     [('rx_rekey(id, atomic_load(&r->gen[p]));', '(void)0;')], '✗ 第 9 组'),
-    ('lg_admit', '过期读缺页不进缺页准入（注销不等它）', DIRTY,
-     [('const unsigned bit = fault_phase_bit(atomic_fetch_add(&g_fault_walks, 1));\n    range_t *r = NULL; uintptr_t base',
-       'const unsigned bit = fault_phase_bit(atomic_load(&g_fault_walks));\n    range_t *r = NULL; uintptr_t base'),
-      ('    atomic_fetch_sub(&g_fault_walks, 1);\n    return ret;', '    return ret;')], 'stale_remove_done'),
+     [('rx_rekey(id, atomic_load(&r->gen[p]) ^ off);', '(void)0;')], '✗ 第 9 组'),
     ('tr_scope', 'READFLUSH 竞争分支恢复「lastp 带可读位就认」（0xff 也认）', TRACK,
      [('(lp == PROT_READ || lp == (PROT_READ | PROT_WRITE))', '(lp != PROT_NONE && (lp & PROT_READ))')], 'FAIL H2b 没跟踪过的页'),
     ('tr_fe', 'lastp 0xfe 第一次就交回（不给重执行）', TRACK,
@@ -104,7 +94,7 @@ def main():
     # failure_test 用 memfd_create / MAP_FIXED_NOREPLACE，只在 Linux 上编；track 那两项变异随之只在 Linux 跑
     linux = sys.platform.startswith('linux')
     mutants = [m for m in MUTANTS if linux or not m[0].startswith('tr')]
-    for name, src, ok in (('rw_pos', DIRTY, '✓ t_dirty_readwait'), ('pg_pos', DIRTY, '✓ t_dirty_pages'), ('lg_pos', DIRTY, '✓ t_dirty_log'),
+    for name, src, ok in (('rw_pos', DIRTY, '✓ t_dirty_readwait'), ('pg_pos', DIRTY, '✓ t_dirty_pages'),
                           *((('tr_pos', TRACK, 'PASS Linux tracking failures'),) if linux else ())):
         r = build_and_run(name, src, orig[src])
         if r.returncode != 0 or ok not in r.stdout + r.stderr:
@@ -116,7 +106,7 @@ def main():
         mut = orig[src]
         for old, new in edits:
             assert old in mut, f'变异 #{idx} 锚点未命中：{old!r}'
-            mut = mut.replace(old, new)   # 全部替换（哨兵在 add / has 两处）
+            mut = mut.replace(old, new)
         r = build_and_run(name, src, mut)
         out = r.stdout + r.stderr
         if r.returncode == 0 or expect not in out:

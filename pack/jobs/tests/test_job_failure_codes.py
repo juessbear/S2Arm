@@ -19,6 +19,7 @@ import zipfile
 from jobcase import JobCase, JOBS, ROOT, ios_fixture
 from core import Context, Failure, Cancelled, atomic
 from errors import RECOVERY, WINDOWS_RECOVERY
+import errors
 import build
 import ipa
 import install
@@ -107,8 +108,11 @@ class PackageFailures(JobCase):
                 self.assertEqual(len(ds), 1)
                 self.assertEqual(ds[0]["exitCode"], 17)
                 self.assertEqual(ds[0]["code"], code)
-                # 11-07 维护者：阶段名 / 原因原文不上屏，只进 detail（复制错误摘要）
-                self.assertNotIn("synthetic reason", ds[0]["summary"])
+                # 阶段名不上屏；原因原文 12-15 起接在话术后面上屏（维护者：失败页要显示真实原因），detail 里照旧有
+                if code in errors.VAGUE:   # 只说得出哪一步没成的码才接原因；说得出为什么的（content_invalid 等）话术照旧
+                    self.assertTrue(ds[0]["summary"].endswith("原因：synthetic reason"), ds[0]["summary"])
+                else:
+                    self.assertNotIn("synthetic reason", ds[0]["summary"])
                 self.assertNotIn("（" + phase + "）", ds[0]["summary"])
                 self.assertIn("synthetic reason", ds[0]["detail"])
 
@@ -324,6 +328,7 @@ class InstallFailures(JobCase):
                  ("Developer Mode is disabled on this device", "developer_mode_required"),
                  ("The pairing record is invalid. Please pair the device again", "device_pairing_required"),
                  ("The provisioning profile has expired", "provisioning_expired"),
+                 ("Failed to find image for variant: DeveloperDiskImage", "xcode_device_image_missing"),
                  ("synthetic unknown installation error", "device_install_failed"))
         for raw, code in cases:
             with self.subTest(code=code):
@@ -342,6 +347,18 @@ class InstallFailures(JobCase):
             with self.assertRaises(Failure) as got: install.push_pack(self.c, "fixture", "fixture.app", pack)
         self.assertEqual(got.exception.code, "resource_transfer_failed")
         self.assertIn("synthetic cable disconnect", str(got.exception))
+
+    def test_resource_transfer_xcode_device_image_keeps_specific_code(self):
+        pack = self.root / "pack"; pack.mkdir(exist_ok=True); (pack / "manifest.json").write_text('{"version": 2, "index_sha256": "x"}')
+        def failed(*args, **kw):
+            log = Path(args[1]); log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text("devicectl 原话（推 game.img，退出码 1）：ERROR: Failed to find image for variant: DeveloperDiskImage\n"
+                           "S2A_PUSH_CODE xcode_device_image_missing\tXcode 比设备系统旧：电脑上的 Xcode 找不到这台手机 / 平板系统版本需要的开发组件。\n", encoding="utf-8")
+            raise Failure("generic", code="tool_exit")
+        with patch.object(self.c, "run", side_effect=failed):
+            with self.assertRaises(Failure) as got: install.push_pack(self.c, "fixture", "fixture.app", pack)
+        self.assertEqual(got.exception.code, "xcode_device_image_missing")
+        self.assertIn("Xcode", str(got.exception)); self.assertNotIn("数据线", str(got.exception))
 
     def test_classification_does_not_guess_from_unrelated_expiry_or_maximum(self):
         for raw, expected in (("Your session has expired", "xcode_account_missing"),
@@ -421,12 +438,17 @@ class FreeAccountLimits(unittest.TestCase):
         self.assertEqual((install.classify(raw), impactor.explain(raw)), ("app_id_taken", "app_id_taken"))
         self.assertTrue(loc.get(RECOVERY["app_id_taken"]) and spec["app_id_taken"]["title"]["en"] and "app_id_taken" in guide)
         self.assertEqual(ctl.AI_NEXT["app_id_taken"][0], "human")
-        # apple_session_expired（玩家错误摘要原文，Windows v0.2.7 plumesign 恢复保存的会话时报）：认成登录过期、给 Impactor 重新登录的办法，各处都登记；
+        # apple_session_expired（玩家错误摘要原文，plumesign 恢复保存的会话时 Apple 1100，#3374 D-AY2J）：认成登录过期、按平台给两份办法，各处都登记；
         #   旁边的 9401 / 两步验证 / 密码错各自仍归原码，不被这条吞掉
         raw = "Error: Developer API error 1100 (HTTP Some(200)): Your session has expired. Please log in. (listTeams.action)"
         self.assertEqual(impactor.explain(raw), "apple_session_expired")
-        self.assertIn("移除账号", RECOVERY["apple_session_expired"]); self.assertIn("添加账号", RECOVERY["apple_session_expired"])
-        self.assertTrue(loc.get(RECOVERY["apple_session_expired"]) and spec["apple_session_expired"]["title"]["en"] and "apple_session_expired" in guide)
+        # Mac 通用壳（launcher 自带登录面板）：指向「登录 Apple ID / 换一个 Apple ID」+ 双重认证、不提 Impactor；Windows：自带 Impactor 界面（移除 / 添加账号）
+        self.assertNotIn("Impactor", RECOVERY["apple_session_expired"])
+        self.assertIn("换一个 Apple ID", RECOVERY["apple_session_expired"]); self.assertIn("双重认证", RECOVERY["apple_session_expired"])
+        self.assertIn("移除账号", WINDOWS_RECOVERY["apple_session_expired"]); self.assertIn("添加账号", WINDOWS_RECOVERY["apple_session_expired"]); self.assertIn("Impactor", WINDOWS_RECOVERY["apple_session_expired"])
+        for table in (RECOVERY, WINDOWS_RECOVERY):
+            self.assertTrue(loc.get(table["apple_session_expired"]))
+        self.assertTrue(spec["apple_session_expired"]["title"]["en"] and "apple_session_expired" in guide)
         self.assertEqual(ctl.AI_NEXT["apple_session_expired"][0], "human")
         # apple_team_not_chosen（D-QH77）：恢复会话之后的 not a terminal 是旧 plumesign 在多个团队时弹选单，不是登录过期；各处都登记，办法里不叫玩家重新登录
         raw = "[2026-12-01T11:11:40Z INFO  plumesign::commands::account] Restoring session for [EMAIL]...\n[x INFO omnisette::remote_anisette_v3] S2A_ANISETTE_IDENTITY\nError: IO error: not a terminal"
@@ -451,6 +473,29 @@ class FreeAccountLimits(unittest.TestCase):
         self.assertIn("mac-ani.jkcoxson.com", RECOVERY["signing_server_unreachable"]); self.assertIn("DNS", RECOVERY["signing_server_unreachable"])
         self.assertTrue(loc.get(RECOVERY["signing_server_unreachable"]) and spec["signing_server_unreachable"]["title"]["en"] and "signing_server_unreachable" in guide)
         self.assertEqual(ctl.AI_NEXT["signing_server_unreachable"][0], "human")
+        # signing_server_down（D-BA48，12-19 mac-ani.jkcoxson.com 对所有人回 502）：探过是服务器坏了就不叫玩家查网络；各处都登记
+        self.assertTrue(loc.get(RECOVERY["signing_server_down"]) and spec["signing_server_down"]["title"]["en"] and "signing_server_down" in guide)
+        self.assertEqual(ctl.AI_NEXT["signing_server_down"][0], "human")
+        for word in ("DNS", "检查这台电脑的网络"):
+            self.assertNotIn(word + "后", RECOVERY["signing_server_down"])
+        self.assertIn("不是你的网络", RECOVERY["signing_server_down"])
+        # 探测：期望按 (服务器回应, 对照回应) 手写——服务器回正常 JSON = ok；5xx / 4xx / 200 但不是 JSON = down；
+        #   服务器不回应而苹果回了（哪怕 404）= down；两头都不回应 = network。地址按报错原文里的取（补丁 0001 的备用服务器），没有就用缺省
+        J, H = (200, b'{"client_info": "<MacBookPro13,3>"}'), (200, b"<html>Bad Gateway</html>")
+        for srv, ctrl, want in ((J, None, "ok"), ((502, b""), (200, b""), "down"), ((404, b""), (200, b""), "down"), (H, (200, b""), "down"),
+                                (None, (200, b"Success"), "down"), (None, (404, b""), "down"), (None, None, "network")):
+            with self.subTest(srv=srv, ctrl=ctrl):
+                seen = []
+                def reach(url, timeout, srv=srv, ctrl=ctrl, seen=seen):
+                    seen.append(url); return ctrl if url == impactor.NET_CONTROL else srv
+                self.assertEqual(impactor.anisette_probe("", reach=reach), want)
+                self.assertEqual(seen[0], impactor.ANISETTE_V3 + "/v3/client_info")
+        seen = []
+        impactor.anisette_probe("error sending request for url (https://ani.sidestore.io/v3/client_info)", reach=lambda u, t: seen.append(u) or J)
+        self.assertEqual(seen, ["https://ani.sidestore.io/v3/client_info"])
+        for probed, want in (("down", "signing_server_down"), ("network", "signing_server_unreachable"), ("ok", "signing_server_unreachable")):
+            self.assertEqual(impactor.refine_server("signing_server_unreachable", "", probe=lambda t, p=probed: p), want)
+        self.assertEqual(impactor.refine_server("apple_server_unreachable", "", probe=lambda t: "down"), "apple_server_unreachable")   # 别的码不探、不改
         # 远程 Anisette 异常响应在旧版 plumesign 中会表现为 Rust panic；不能把 RUST_BACKTRACE 提示直接上屏。
         panic = ("thread 'main' panicked at 3rdparty/omnisette/src/remote_anisette_v3.rs:448:54:\n"
                  "called `Option::unwrap()` on a `None` value\n"
@@ -551,12 +596,23 @@ class LogCauses(JobCase):
         #   期望手写：归可恢复的 content_invalid；上屏说本体不完整、只有多大、缺主程序；建议重新导出完整本体
         from errors import RECOVERY
         error, d = self.mac_refresh(["【黄】直连缺口：配置推导不支持本款：unsupported graphics API: unknown（没有 NVN / Vulkan / OpenGL 任一接口的证据；"
-                                     "依据：main 导入 0 个、按名查找（nn::ro::LookupSymbol）无、映像里 nvnBootstrapLoader 名字串有、带 nvn 的导入 无、ExeFS 模块 main main.npdm、本体解出共 1.21 MB）",
+                                     "依据：main 导入 0 个、按名查找（nn::ro::LookupSymbol）无、映像里 nvnBootstrapLoader 名字串有、带 nvn 的导入 无、ExeFS 模块 main main.npdm、本体解出共 1.21 MB（不到 16 MB：只剩外壳））",
                                      "【红】0100289584648000 直连单轨停在 直连配置推导：直连缺口：配置推导不支持本款（direct_profile rc=3）"])
         self.assertEqual(error.code, "content_invalid")
         self.assertEqual(d["summary"], "所选本体文件不完整（只有 1.21 MB，缺游戏主程序）：出包读不到游戏程序，不是这款不支持。")
         self.assertEqual(d["suggestion"], "从自己的主机重新导出这款的完整本体（通常有几 GB），确认文件大小正常后重新导入再出包。")
         self.assertNotEqual(d["suggestion"], RECOVERY["graphics_api_unsupported"])
+
+    def test_static_linked_full_base_not_called_incomplete(self):
+        # #3274 现场（Mac 0.8.3）：静态链接的程序 main 一个不导入，本体却解出 6732.01 MB——不是外壳，不能说本体不完整、叫玩家重导。
+        #   期望手写：没有「只剩外壳」→ 照 graphics_api_unsupported（没认出图形接口），建议是那一码的；不出现「本体文件不完整」
+        from errors import RECOVERY
+        error, d = self.mac_refresh(["【黄】直连缺口：配置推导不支持本款：unsupported graphics API: unknown（没有 NVN / Vulkan / OpenGL 任一接口的证据；"
+                                     "依据：main 导入 0 个、按名查找（nn::ro::LookupSymbol）无、映像里 nvnBootstrapLoader 名字串无、带 nvn 的导入 无、ExeFS 模块 main main.npdm、本体解出共 6732.01 MB）",
+                                     "【红】01004D41504C0000 直连单轨停在 直连配置推导：直连缺口：配置推导不支持本款（direct_profile rc=3）"])
+        self.assertEqual(error.code, "graphics_api_unsupported")
+        self.assertEqual(d["suggestion"], RECOVERY["graphics_api_unsupported"])
+        self.assertNotIn("本体文件不完整", d["summary"])
 
     def test_unknown_api_with_imports_unchanged(self):
         # 对照：main 有导入（完整本体）、判不出图形接口 → 照旧 graphics_api_unsupported，不说本体不完整
@@ -631,7 +687,7 @@ class LogCauses(JobCase):
         red = "【红】01007EF00011E000 直连库出库失败（rc=1，[直连库] 🔴 出库失败 rc=1：dsh_batch.py 退出码 1：%s ⏎ at S2A.Dsh.Batch.Build.Run()（/w/build.log））" % sig
         error, d = self.mac_refresh(["[直连库] 第 3/5 步 翻译 + 编库（8 路）", red, self.STOP])
         self.assertEqual(error.code, "package_failed")
-        self.assertEqual(str(error), "出包未完成。")   # 上屏那句照旧（11-07：原文不上屏）
+        self.assertTrue(str(error).startswith("出包未完成。原因：01007EF00011E000 直连库出库失败"), str(error))   # 12-15 起原因原文接在后面上屏（维护者）
         self.assertIn("失败原文：" + red[:60], d["detail"])
         self.assertIn("SIG_CS_FAIL_9d2e", d["detail"].split("失败原文：", 1)[1].splitlines()[0])
         import report

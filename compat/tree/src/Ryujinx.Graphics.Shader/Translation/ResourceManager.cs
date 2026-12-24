@@ -30,6 +30,8 @@ namespace Ryujinx.Graphics.Shader.Translation
 
         private SetBindingPair _s2aOobRecord = new(-1, -1);
         private bool _s2aOobRecordQueried;
+        private SetBindingPair _s2aPoolMark = new(-1, -1);
+        private bool _s2aPoolMarkQueried;
 
         private readonly record struct TextureInfo(int CbufSlot, int Handle, int ArrayLength, bool Separate, SamplerType Type, TextureFormat Format);
 
@@ -261,6 +263,38 @@ namespace Ryujinx.Graphics.Shader.Translation
             return binding >= 0;
         }
 
+        /// <summary>
+        /// S2A：整池贴图已读标记缓冲（<see cref="S2APoolReadMark"/>）的绑定号；第一次调用时向 GPU 访问器申请并声明（可写）。
+        /// 宿主不收、或本阶段不能写存储缓冲时返回 false，调用方不记。
+        /// </summary>
+        public bool TryGetS2APoolMarkBinding(out int binding)
+        {
+            if (!_s2aPoolMarkQueried)
+            {
+                _s2aPoolMarkQueried = true;
+                _s2aPoolMark = _gpuAccessor.CreateS2APoolMarkBinding(_stage);
+
+                if (_s2aPoolMark.Binding >= 0)
+                {
+                    StructureType type = new(new[]
+                    {
+                        new StructureField(AggregateType.Array | AggregateType.U32, "data", 0),
+                    });
+
+                    Properties.AddOrUpdateStorageBuffer(new(
+                        BufferLayout.Std430,
+                        _s2aPoolMark.SetIndex,
+                        _s2aPoolMark.Binding,
+                        $"{_stagePrefix}_s2a_pmark",
+                        type,
+                        BufferUsageFlags.Write | BufferUsageFlags.S2APoolMark));
+                }
+            }
+
+            binding = _s2aPoolMark.Binding;
+            return binding >= 0;
+        }
+
         private bool TryGetSbSlot(byte sbCbSlot, ushort sbCbOffset, out int slot)
         {
             int key = PackSbCbInfo(sbCbSlot, sbCbOffset);
@@ -461,7 +495,13 @@ namespace Ryujinx.Graphics.Shader.Translation
 
             if (!isImage && (type & SamplerType.Mask) == SamplerType.TextureBuffer)
             {
-                sampledType = _gpuAccessor.QueryTextureFormat(handle, cbufSlot).GetComponentType();
+                // 采样缓冲句柄追不到槽（回退为整池数组）时，池里每项各自有自己的缓冲格式；
+                // 声明按浮点类翻译，宿主池快照只把浮点类缓冲项绑成真实视图，其余项给同类型零缓冲。
+                bool poolFallback = cbufSlot == 0 && arrayLength > 1 &&
+                    handle == TextureHandle.PackOffsets(0, 0, TextureHandleType.Direct);
+                sampledType = poolFallback && _gpuAccessor.QueryS2APoolTextureBufferFallback()
+                    ? AggregateType.FP32
+                    : _gpuAccessor.QueryTextureFormat(handle, cbufSlot).GetComponentType();
             }
             else if (!isImage && type != SamplerType.None && arrayLength == 1)
             {
@@ -499,6 +539,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                 //   写和原子照旧具体格式（无格式写的能力还没进 profile）。
                 TextureUsageFlags mergedFlags = dict[info].UsageFlags;
                 if (!mergedFlags.HasFlag(TextureUsageFlags.ImageAtomic) && !mergedFlags.HasFlag(TextureUsageFlags.ImageStore) &&
+                    info.Format != TextureFormat.Bgra8Unorm &&
                     _gpuAccessor.QueryHostSupportsImageLoadFormattedRaw())
                 {
                     declaredFormat = TextureFormat.Unknown;
@@ -715,6 +756,11 @@ namespace Ryujinx.Graphics.Shader.Translation
             {
                 if (meta.Set == setAndBinding.SetIndex && meta.Binding == setAndBinding.Binding)
                 {
+                    // 整池回退的伪句柄不是某一个贴图字：没有单一格式可查（SNORM 规范化等逐槽改写跳过）。
+                    if (info.CbufSlot == 0 && info.Handle == TextureHandle.PackOffsets(0, 0, TextureHandleType.Direct))
+                    {
+                        break;
+                    }
                     cbufSlot = info.CbufSlot;
                     handle = info.Handle;
 

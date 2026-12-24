@@ -33,7 +33,7 @@ void s2a_cpatch_abort_boot_inputs(void) {
 
 // 帧率补丁逐份（11-13 维护者：60 / 120 都带进去，玩家自己切档）：模块、掩码槽（模块装载完补上）、位、数据写入（可空）、目标帧率（表第 10 列，0 = 取不到）、
 //   allow = 这份能开（安卓只认开关列表里的；iOS 屏蔽的画面类不算）。跟随开关时只开选中档的那几份（fps_pick），其余关位、写回原值
-struct cp_fu { module_t *m; _Atomic uint64_t *slot; uint64_t bits; char *spec; int target, allow, def, fl; char id[48], grp[16]; };   // fl：来源是 FPSLocker（表第 5 列，pack/cpatch.py）   // grp：表第 13 列「组」（同一上游补丁的几份文件，pack/cpatch.py fps_group）；def：表「缺省开」（我方验过）
+struct cp_fu { module_t *m; _Atomic uint64_t *slot; uint64_t bits; char *spec; int target, allow, def, fl, cond; char id[48], grp[16]; };   // fl：来源是 FPSLocker（表第 5 列，pack/cpatch.py）   // grp：表第 13 列「组」（同一上游补丁的几份文件，pack/cpatch.py fps_group）；def：表「缺省开」（我方验过）；cond：第 15 列「条件锁」（FPSLocker 带 present_cap，#3117）
 static struct cp_fu g_fu[256]; static int g_nfu, g_nfud;   // g_nfud：其中带数据写入的份数（上限 64，同原帧率跟随表口径；只改代码的不计）   // 有帧率类补丁的各模块：掩码槽、其中帧率类的位（按需增长，无上限；只在装载时追加）
 // 随包表：fpslocker.json
 // FPSLocker 帧率配置的运行时部分（pack/fpslocker.py 出、与 cpatch.tsv 同目录）：服务层 services/S2A.Services/FpsLocker.cs 经 s2a_cpatch_tables_dir 找到它
@@ -91,7 +91,7 @@ static int g_fps_on = -1, g_fps_want;   // 跟随开关的最近状态（-1 = �
 // 金手指（编号 cheat:，pack/cpatch.py scan_cheats；11-12）：缺省全关、不看 S2A_CPATCH_ON，由服务层金手指线程（services/S2A.Services/Cheats.cs）按玩家开关逐条调 s2a_cpatch_cheat。
 //   「位」列是逗号表（共享挂钩按「共用这条改动的条目集合」分位，见 cpatch.py）或「-」（只写填充 / 数据、不占位）。
 //   数据写入是各条的开关字（空洞开关表搬到映像结尾的可写区后）：变体（伤害 x2 / x5…）写同一处，每次开关先把关着的写回原值、再按表序写开着的（同 Atmosphere 每帧「主代码清零 → 各条写」）
-struct cp_cheat { module_t *m; _Atomic uint64_t *slot; char *file, *name, *spec; uint64_t bits; int on; };
+struct cp_cheat { module_t *m; _Atomic uint64_t *slot; char *file, *name, *spec; uint64_t bits; int on, memw; };   // memw：第 12 列「把读内存换成写内存」（pack/cpatch.py cheat_memw）
 static struct cp_cheat *g_ch; static int g_nch, g_cch;
 static pthread_mutex_t g_ch_lock = PTHREAD_MUTEX_INITIALIZER;
 int s2a_cpatch_fps_count(void) { return atomic_load(&g_nfps); }
@@ -109,6 +109,7 @@ void s2a_cpatch_aspect(double A);
 struct cp_ad { module_t *m; _Atomic uint64_t *slot; char *spec; int bit, en, on; char side; };
 static struct cp_ad *g_ad; static int g_nad, g_cad;
 static pthread_mutex_t g_ad_lock = PTHREAD_MUTEX_INITIALIZER;
+static void rel_reset(void);   // 重定位槽缓存（见 s2a_cpatch_data_writes 前）
 static double g_aspect = 16.0 / 9.0; static _Atomic int g_ad_on;   // 当前画幅；有份自适应补丁正开着（上屏层据此按画幅铺满）
 #define CP_R (16.0 / 9.0)
 // 「@x4」= 渲染宽度（整数）：高按手机口径 CP_RES_H（= pack/cpatch.py PHONE_H），宽 = 高 × 当前画幅、取偶（自适应满屏把各份补丁写死的 PC 渲染尺寸统一成这个，11-13）
@@ -140,6 +141,7 @@ void s2a_cpatch_session_reset(void) {
     for (int i = 0; i < g_nfx; i++) free(g_fx[i].spec);
     free(g_fx); g_fx = NULL; g_nfx = g_cfx = 0; g_fx_aspect = 0;
     pthread_mutex_unlock(&g_ad_lock);
+    rel_reset();
     for (int i = 0; i < g_nfu; i++) free(g_fu[i].spec);
     memset(g_fu, 0, sizeof g_fu); g_nfu = g_nfud = 0; atomic_store(&g_nfps, 0); atomic_store(&g_tier_ok, 0); g_fps_target = 0; g_fps_on = -1; g_fps_want = 0;
     memset(g_slotm, 0, sizeof g_slotm); g_nslotm = 0; g_fl30 = 0;
@@ -158,6 +160,64 @@ static int hex_digit(char c) {
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
 }
+// 重定位槽（D-SV9B 12-18）：模块动态表 RELA / JMPREL / RELR 指向的 8 字节槽。原游戏的补丁（pchtxt / IPS）打在 NSO 文件映像上、在 rtld 重定位之前，
+//   落在重定位槽上的字节随即被重定位改写，补丁写了等于没写。我方装载时的写入（统一重定位之前，loader.c）同样被盖掉，
+//   但运行中按画幅开关模板（s2a_cpatch_aspect / fx_select）在重定位之后写，就把重定位好的指针改坏：一款 2D 动作解谜游戏 1.0.1 的宽屏补丁在 main+0x16b10d8 写 NOP（d503201f），
+//   那是一张虚表的第 8 项，窄模板运行中开了约 9 秒后虚调用跳到 基址高位 | d503201f 崩（SIGBUS）；关模板写回的「原值」是文件里的加数，同样改坏。
+//   按原游戏语义：重定位槽里的字节归重定位，不核原值、不写，装载前后一致。
+struct cp_rel { const module_t *m; uint64_t *off; size_t n; struct cp_rel *next; };
+static struct cp_rel *g_rel; static pthread_mutex_t g_rel_lock = PTHREAD_MUTEX_INITIALIZER;
+static void rel_reset(void) {
+    pthread_mutex_lock(&g_rel_lock);
+    while (g_rel) { struct cp_rel *n = g_rel->next; free(g_rel->off); free(g_rel); g_rel = n; }
+    pthread_mutex_unlock(&g_rel_lock);
+}
+static int u64_cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
+// 走一遍动态表的三类重定位：out 为空只数槽数，否则依次填槽偏移（相对 m->base）；表越出模块映像的不认（同 loader.c relocate / relr_apply 的解码）
+static size_t rel_walk(const module_t *m, uint64_t *out) {
+    uint64_t rela = 0, relasz = 0, jmprel = 0, pltsz = 0, relr = 0, relrsz = 0; size_t n = 0;
+    for (const Elf64_Dyn *d = m->dyn; d && d->d_tag; d++) switch (d->d_tag) {
+        case 7: rela = d->d_un.d_ptr; break; case 8: relasz = d->d_un.d_val; break;          // DT_RELA / DT_RELASZ
+        case 23: jmprel = d->d_un.d_ptr; break; case 2: pltsz = d->d_un.d_val; break;        // DT_JMPREL / DT_PLTRELSZ
+        case 36: relr = d->d_un.d_ptr; break; case 35: relrsz = d->d_un.d_val; break;        // DT_RELR / DT_RELRSZ
+    }
+    uint64_t tab[2] = {rela, jmprel}, sz[2] = {relasz, pltsz};
+    for (int t = 0; t < 2; t++) {
+        if (!sz[t] || tab[t] > m->size || sz[t] > m->size - tab[t]) continue;
+        const Elf64_Rela *r = (const Elf64_Rela *)(m->base + tab[t]);
+        for (uint64_t i = 0; i < sz[t] / sizeof *r; i++) {
+            unsigned type = (unsigned)(r[i].r_info & 0xffffffffu);
+            if (!type) continue;   // R_AARCH64_NONE
+            if (out) out[n] = r[i].r_offset; n++;
+        }
+    }
+    if (relrsz && relr <= m->size && relrsz <= m->size - relr) {
+        const uint64_t *e = (const uint64_t *)(m->base + relr); uint64_t where = 0; int have = 0;
+        for (uint64_t i = 0; i < relrsz / 8; i++) {
+            if (!(e[i] & 1)) { where = e[i]; if (out) out[n] = where; n++; where += 8; have = 1; }
+            else if (have) { for (int b = 1; b < 64; b++) if (e[i] >> b & 1) { if (out) out[n] = where + (uint64_t)(b - 1) * 8; n++; } where += 63 * 8; }
+        }
+    }
+    return n;
+}
+static const struct cp_rel *rel_slots(const module_t *m) {
+    pthread_mutex_lock(&g_rel_lock);
+    struct cp_rel *r = g_rel; while (r && r->m != m) r = r->next;
+    if (!r) {
+        r = calloc(1, sizeof *r); if (!r) die("重定位槽表分配失败");
+        r->m = m; r->n = rel_walk(m, NULL);
+        if (r->n) { r->off = malloc(r->n * sizeof *r->off); if (!r->off) die("重定位槽表分配失败（%zu 槽）", r->n); rel_walk(m, r->off); qsort(r->off, r->n, sizeof *r->off, u64_cmp); }
+        r->next = g_rel; g_rel = r;
+    }
+    pthread_mutex_unlock(&g_rel_lock);
+    return r;
+}
+// 字节 off 落在某个重定位槽 [槽, 槽 + 8) 里
+static int rel_hit(const struct cp_rel *r, uint64_t off) {
+    size_t lo = 0, hi = r->n;   // 找最后一个 ≤ off 的槽
+    while (lo < hi) { size_t mid = lo + (hi - lo) / 2; if (r->off[mid] <= off) lo = mid + 1; else hi = mid; }
+    return lo && off - r->off[lo - 1] < 8;
+}
 // 数据写入「偏移:原字节:新字节」逐段：0 只核完整格式 / 范围 / 原值，1 写新值，2 写回原值。
 //   新字节写成「@<式><字节数>」= 按当前画幅算（见上 cp_ad）；偏移写成「k<槽>」（原字节空）= 本模块键页的槽（16–2047），写回原值 = 写 0
 // 先用 mode 0 核完整份，再允许写入或登记 follow；不截断长 spec、不在部分校验后写前半份。
@@ -165,6 +225,7 @@ int s2a_cpatch_data_writes(module_t *m, const char *spec, int mode);
 static int data_writes(module_t *m, const char *spec, int mode) { return s2a_cpatch_data_writes(m, spec, mode); }
 // 补丁包 [data] 段（patch_data.c）复用同一写入：范围 = 代码段末页之后到键页前，先 mode 0 全核再 mode 1 写
 int s2a_cpatch_data_writes(module_t *m, const char *spec, int mode) {
+    const struct cp_rel *rs = rel_slots(m); size_t onrel = 0;   // 落在重定位槽上的字节数（归重定位，见上）
     for (const char *t = spec; *t; ) {
         if (*t == ' ') { t++; continue; }
         const char *a = strchr(t, ':'), *b = a ? strchr(a + 1, ':') : NULL;
@@ -191,6 +252,7 @@ int s2a_cpatch_data_writes(module_t *m, const char *spec, int mode) {
             for (int i = 0; i < n; i++) {
                 int oh = hex_digit(a[1 + 2 * i]), ol = hex_digit(a[2 + 2 * i]); if (oh < 0 || ol < 0) return -1;
                 uint8_t o = (uint8_t)(oh * 16 + ol);
+                if (rel_hit(rs, off + i)) { onrel++; continue; }
                 if (!mode && m->base[off + i] != o) return -1;
                 if (mode) m->base[off + i] = mode == 1 ? nb[i] : o;
             }
@@ -213,11 +275,13 @@ int s2a_cpatch_data_writes(module_t *m, const char *spec, int mode) {
             int vh = hex_digit(b[1 + 2 * i]), vl = hex_digit(b[2 + 2 * i]);
             if (oh < 0 || ol < 0 || vh < 0 || vl < 0) return -1;
             uint8_t o = (uint8_t)(oh * 16 + ol), v = (uint8_t)(vh * 16 + vl);
+            if (rel_hit(rs, off + i)) { onrel++; continue; }
             if (!mode && m->base[off + i] != o) return -1;
             if (mode) m->base[off + i] = mode == 1 ? v : o;
         }
         t = e;
     }
+    if (!mode && onrel) LOG("社区补丁 %s：%zu 字节落在重定位槽上，按原游戏语义归重定位（不核原值、不写）", m->name, onrel);
     return 0;
 }
 // 每条社区补丁这一局的实际结果（11-13 维护者：确保打进去的补丁生效、玩家看得见）：<文档根>/cpatch_status.tsv，每行「编号<TAB>状态<TAB>实测」，
@@ -431,7 +495,7 @@ static void cpatch_load_stream(module_t *m, FILE *f) {
     if (getline(&line, &cap, f) < 0) { free(line); fclose(f); g_boot_file = NULL; return; }   // 表头
     while (getline(&line, &cap, f) >= 0) {
         line[strcspn(line, "\r\n")] = 0;
-        char *c[14] = {0}; char *s = line; for (int i = 0; i < 14 && s; i++) { c[i] = s; s = strchr(s, '\t'); if (s) *s++ = 0; }   // 第 10 列目标帧率、第 11 列画幅、第 13 列组、第 14 列方向（pack/cpatch.py，旧表没有）
+        char *c[15] = {0}; char *s = line; for (int i = 0; i < 15 && s; i++) { c[i] = s; s = strchr(s, '\t'); if (s) *s++ = 0; }   // 第 10 列目标帧率、第 11 列画幅、第 13 列组、第 14 列方向、第 15 列条件锁（pack/cpatch.py，旧表没有）
         if (!c[8] || strcmp(c[1], m->name)) continue;
         char *end; long bit = strtol(c[2], &end, 10);
         // 玩家没选过（没有 S2A_CPATCH_ON）= 默认开（11-13 维护者：S 级优化命中的补丁出包时打入并默认开，用户少做选择）；表里「缺省开」列现在只表示我方验过（界面标签）。
@@ -477,7 +541,7 @@ static void cpatch_load_stream(module_t *m, FILE *f) {
                 g_ch = q; g_cch = nc;
             }
             struct cp_cheat *h = &g_ch[g_nch++];
-            h->m = m; h->slot = NULL; h->bits = bits; h->on = 0;
+            h->m = m; h->slot = NULL; h->bits = bits; h->on = 0; h->memw = c[11] && !strcmp(c[11], "memw");
             h->file = strdup(c[6]); h->name = strdup(c[4]); h->spec = strdup(c[7]);
             if (!h->file || !h->name || !h->spec) die("金手指表项分配失败");
             cheat_mods++;
@@ -507,7 +571,7 @@ static void cpatch_load_stream(module_t *m, FILE *f) {
                 LOG("【红】社区补丁 %s %s：帧率跟随表容量已满，整份不开", m->name, c[0]); st_put(c[0], "表不认"); continue;
             }
             struct cp_fu *u = &g_fu[g_nfu++]; memset(u, 0, sizeof *u);
-            u->m = m; u->bits = 1ull << bit; u->target = c[9] ? atoi(c[9]) : 0; u->allow = !cp_ios_blocked(c[0], c[13]); u->def = c[8] && c[8][0] == '1'; u->fl = c[4] && !strcmp(c[4], "FPSLocker");
+            u->m = m; u->bits = 1ull << bit; u->target = c[9] ? atoi(c[9]) : 0; u->allow = !cp_ios_blocked(c[0], c[13]); u->def = c[8] && c[8][0] == '1'; u->fl = c[4] && !strcmp(c[4], "FPSLocker"); u->cond = c[14] && c[14][0] == '1';
             snprintf(u->id, sizeof u->id, "%s", c[0]); snprintf(u->grp, sizeof u->grp, "%s", c[12] ? c[12] : "");
             if (c[7][0] && !(u->spec = strdup(c[7]))) die("社区帧率补丁数据分配失败");
             if (c[7][0]) g_nfud++;
@@ -753,14 +817,22 @@ int s2a_cpatch_fps_levels(int *out, int n, int *cur) {
 //   银河战士 120 档两个作者的 120FPS 同开；它们是二选一的不同做法，叠开结果说不准）：我方验过（缺省开）的组优先，其余按表里顺序第一组；组内几份（main / sdk）一起开。
 //   旧表没有组列（grp 空）= 照旧全开
 static const char *fps_group_pick(int pick) {
-    const char *first = NULL;
+    const char *first = NULL, *def = NULL, *cond = NULL;
     for (int i = 0; i < g_nfu; i++) {
         struct cp_fu *u = &g_fu[i]; if (!u->slot || !u->allow || tgt(u) != pick) continue;
         if (!u->grp[0]) return NULL;
-        if (u->def) return u->grp;
+        if (u->fl && u->cond && !cond) cond = u->grp;   // #3117：同档 FPSLocker 带条件锁帧（过场回退）优先，不被排前的静态 pchtxt 挡掉
+        if (u->def && !def) def = u->grp;
         if (!first) first = u->grp;
     }
-    return first;
+    return cond ? cond : def ? def : first;
+}
+static int fps_group_cond(int pick, const char *grp) {
+    for (int i = 0; i < g_nfu; i++) {
+        struct cp_fu *u = &g_fu[i];
+        if (u->slot && u->allow && tgt(u) == pick && u->grp[0] && !strcmp(u->grp, grp)) if (u->fl && u->cond) return 1;
+    }
+    return 0;
 }
 static int fps_chosen(const struct cp_fu *u, int on, int pick, const char *grp) {
     return on && u->allow && tgt(u) == pick && (!grp || !strcmp(u->grp, grp));
@@ -791,6 +863,7 @@ void s2a_cpatch_fps_follow(int on) {
     g_fps_target = pick;
     fps_link(on && pick > 60);
     const char *grp = on ? fps_group_pick(pick) : NULL;
+    if (on && pick && grp) LOG("社区补丁：帧率档 %d 选中组 %s（%s）", pick, grp, fps_group_cond(pick, grp) ? "FPSLocker 条件锁帧优先" : "缺省 / 表序");
     for (int i = 0; i < g_nfu; i++) {   // 先关不选的（写回原值、清位），再开选中的：几档改同一处，顺序不能反
         struct cp_fu *u = &g_fu[i];
         if (!u->slot || fps_chosen(u, on, pick, grp)) continue;
@@ -904,14 +977,14 @@ void s2a_cpatch_screen_changed(void) {
     if (fps_pick() != g_fps_target) s2a_cpatch_fps_follow(1);
 }
 // 金手指逐条开关（Cheats.cs 每次重载开关表时对每条调；主代码 = 同文件任一条开着）：
-//   → 1 这条编进了包、已按 on 生效；0 包里没有这条（交运行时 Tamper）
+//   → 1 这条编进了包、已按 on 生效；2 同 1，且这条把读内存换成了写内存（表第 12 列 memw）；0 包里没有这条（交运行时 Tamper）
 int s2a_cpatch_cheat(const char *file, const char *name, int on) {
     int hit = 0;
     pthread_mutex_lock(&g_ch_lock);
     struct cp_cheat *h = NULL;
     for (int i = 0; i < g_nch; i++) if (!strcmp(g_ch[i].file, file) && !strcmp(g_ch[i].name, name)) { h = &g_ch[i]; break; }
     if (h && h->slot) {
-        hit = 1;
+        hit = h->memw ? 2 : 1;   // 2 = 编进包、且这条把读内存换成了写内存：服务层状态写「关（会写游戏内存）」，界面打开时单独提示
         if (h->on != !!on) {
             h->on = !!on;
             uint64_t all = 0, want = 0;   // 本模块全部金手指位 / 开着的位

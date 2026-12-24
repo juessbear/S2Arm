@@ -3,7 +3,7 @@
 # envfile 必须排在其他宿主源码前面；Mac 与 IOS_SRCS 共用这份顺序。
 # 自动发现（10-30 列车线：每加一张随包表 / 一个弱符号就改这里的单行，近 5 天是列车冲突头号文件）：由使用方在自己的源文件里声明，这里只收集
 #   随包表：读表的源文件写一行「// 随包表：<表名或通配>」→ make ios 从产物根拷进 App（存在才拷）
-#   弱链接：引用方写一行「// 弱链接[<场合,…>]：<符号>」，场合 = host（Mac 宿主）/ ios（iOS 主程序）/ nvntest（NVN 单测）/ autoplay（自动玩家库与单测）/ lab（iOS 输入工作台）/ touchtest（触屏快照对拍）→ 对应链接行放行未定义
+#   弱链接：引用方写一行「// 弱链接[<场合,…>]：<符号>」，场合 = host（Mac 宿主）/ ios（iOS 主程序）/ nvntest（NVN 单测）/ autoplay（自动玩家库与单测）/ lab（iOS 输入工作台）/ touchtest（触屏快照对拍）→ 对应链接行放行未定义；安卓 / 回放场合（replay 等，Linux 也链）不登记，放行集由 tools/weak_link_decl.py 按源码弱声明推出
 S2A_DECL_SRCS := $(sort $(wildcard runtime/src/*.c ios/*.m graphics/nvn/gfx/*/*.m graphics/nvn/gfx/*/*.c tests/autoplay/*.c))   # 不含安卓目录（11-05 架构方案 2-1 / H6：iOS 出壳读安卓源码，安卓每加一个 .c 出壳就红）   # 直连层（libnvn）弱引用的宿主符号也在这里声明
 # make 解析期的扫描（随包表 / 弱链接登记）不是哪组的读：S2A_GATE_STEP=0，gate2 实读采集不记；弱链接登记行一改 gate2 整钩子全跑（12-06）
 S2A_APP_TABLES := $(shell S2A_GATE_STEP=0 python3 pack/pkg_srcs.py app-tables)   # 随包表清单唯一实现在 pack/pkg_srcs.py（扫 S2A_DECL_SRCS 同一组源码的「随包表：」声明；出包包键与 Windows 编排共用）
@@ -20,6 +20,10 @@ NATIVE_SRCS := runtime/src/envfile.c $(filter-out runtime/src/envfile.c,$(sort $
 APPLE_PLAT_SRCS := platform/apple/plat_apple.c
 HOST_SRCS   := $(NATIVE_SRCS) $(APPLE_PLAT_SRCS) $(HOST_SRCS)
 NATIVE_INC  := -Iruntime/include
+# Linux 上数学函数（powf / fmod / llround …）在单独的 libm，要写在链接行源文件之后（macOS 在 libSystem 里，不用带）。用到数学函数的单测链接行末尾带它
+S2A_LIBM    := $(if $(filter Darwin,$(S2A_UNAME)),,-lm)
+# Linux 上可执行文件自己的符号默认不进动态符号表，dlsym(RTLD_DEFAULT, …) 取不到单测里的桩（macOS 缺省就能取到）：通用规则链接时导出
+S2A_RDYN    := $(if $(filter Darwin,$(S2A_UNAME)),,-rdynamic)
 # 宿主弱符号放行参数的唯一来源（11-01 合入线：原先 5 个单测 mk、gfxmode 单测替身、Mac 图形 Python 测试各抄一份，加一个弱符号要改 7 处、漏一处就红）。
 #   Mac 宿主、原生单测、单测探针的链接行都用它；（原 Mac 图形 Python 测试已随通用模式切换入口删掉）。
 #   登记一致性由 tools/weak_link_decl.py 核（tests/weak_link_decl_test.sh）：runtime/src 里每个 weak_import 都要有「弱链接[host]」登记
@@ -51,7 +55,7 @@ define NATIVE_TEST_RULE
 .PHONY: native-test-$(1)
 native-test-$(1):
 	@mkdir -p $(BUILD)/tests
-	$(CC) $(CFLAGS) $(NATIVE_INC) -DS2A_UNIT_TEST -o $(BUILD)/tests/t_$(1) runtime/tests/t_$(1).c runtime/src/$(1).c $(S2A_HOST_WEAK)
+	$(CC) $(CFLAGS) $(NATIVE_INC) -DS2A_UNIT_TEST -o $(BUILD)/tests/t_$(1) runtime/tests/t_$(1).c runtime/src/$(1).c $(S2A_HOST_WEAK) $(S2A_LIBM) $(S2A_RDYN)
 	$(BUILD)/tests/t_$(1)
 endef
 

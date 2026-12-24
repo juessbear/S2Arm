@@ -439,10 +439,10 @@ static void frec_dump(const tex_t *t, double period, const int crop[4]) {
     if (e) frec_file(dir, "INCOMPLETE", "1", 1);   // 回放宿主见到这个文件就拒收
 }
 
-// 帧回放按 state.bin 恢复帧开头的回放核状态：池表逐个 nvn_be_pool_add（同前端建池；pool_cb 给宿主另做前端那半：登记写跟踪 nvn_dirty_add_range）、全局开关、
+// 帧回放按 state.bin 恢复帧开头的回放核状态：池表逐个登记（带录时的池对象：游戏之后按对象注销；pool_cb 给宿主另做前端那半：登记写跟踪 nvn_dirty_add_range_obj）、全局开关、
 //   登记表（rp_res_frec_load）、rp_S / rp_R（两份大小与录时不同就拒收：结构变了）。GPU 地址表段由宿主自己读（地址换算在前端）。返回 0 成功；err 写原因
-int rp_frec_load_state(const char *path, void (*pool_cb)(const void *mem, uint64_t size), char *err, size_t errn);
-int rp_frec_load_state(const char *path, void (*pool_cb)(const void *mem, uint64_t size), char *err, size_t errn) {
+int rp_frec_load_state(const char *path, void (*pool_cb)(const void *own, const void *mem, uint64_t size), char *err, size_t errn);
+int rp_frec_load_state(const char *path, void (*pool_cb)(const void *own, const void *mem, uint64_t size), char *err, size_t errn) {
     FILE *f = fopen(path, "rb"); if (!f) { snprintf(err, errn, "打不开 %s", path); return -1; }
     uint32_t mg = 0, tag; uint64_t len; int got = 0, e = 0;
     if (fread(&mg, 4, 1, f) != 1 || mg != FREC_MAGIC) { snprintf(err, errn, "state.bin 魔数不对"); fclose(f); return -1; }
@@ -453,7 +453,7 @@ int rp_frec_load_state(const char *path, void (*pool_cb)(const void *mem, uint64
             if (len % sizeof g_pool[0]) { snprintf(err, errn, "池表段长 %llu 不是池项的整数倍", (unsigned long long)len); e = -1; break; }
             for (uint64_t i = 0; i < len / sizeof g_pool[0]; i++) {
                 __typeof__(g_pool[0]) p; if (fread(&p, sizeof p, 1, f) != 1) { snprintf(err, errn, "池表读不全"); e = -1; break; }
-                nvn_be_pool_add(p.mem, p.size); if (pool_cb) pool_cb(p.mem, p.size);
+                pool_add(p.own, p.mem, p.size, 0, 0); if (pool_cb) pool_cb(p.own, p.mem, p.size);
             }
             got |= 2;
         } else if (tag == FREC_GLOB && len == 40) {
@@ -517,7 +517,7 @@ void nvn_frec_present(const tex_t *t, double period, const int crop[4]) {
       struct frec_gt gt = {0}; gt.f = fopen(gp, "wb"); uint32_t mg = FREC_MAGIC;
       if (!gt.f || frec_w(gt.f, &mg, 4)) frec_fail("只在 GPU 上的贴图 打开 pending-gputex.bin");
       else { void rp_read_texels_lock_held(int held);
-             rp_read_texels_lock_held(1); nvn_be_read_texels_linear_gpu(1);   // 线性、内容只在 GPU 上的也要读得回（诊断读回，游戏路径照旧拒）
+             rp_read_texels_lock_held(1); nvn_be_read_texels_linear_gpu(1);   // 线性、内容只在 GPU 上的也要读得回（与游戏线程读回同一路径，开关保留兼容）
              if (rp_res_gpu_tex_each(frec_gputex_cb, &gt) < 0) gt.e = -1;   // 清单分配不了：同写盘失败（下面读数行带「写盘失败」、【红】）
              nvn_be_read_texels_linear_gpu(0); rp_read_texels_lock_held(0);   // 这里由 nvn_frec_present 调、已持提交锁
              if (fclose(gt.f)) gt.e = -1;
@@ -551,7 +551,7 @@ void nvn_gva_restore(const uint64_t *t, int n) __attribute__((weak));
 int s2a_source_keep(const uint8_t key[8], uint32_t array_index, const void *code, uint32_t code_bytes, const void *control, uint32_t control_bytes) __attribute__((weak));
 #include "nvn_program_pins.h"   // struct s2a_source_pin_ref
 int s2a_source_pin_key(const uint8_t key[8], struct s2a_source_pin_ref *out) __attribute__((weak));
-void nvn_dirty_add_range(const void *mem, size_t size) __attribute__((weak));
+void nvn_dirty_add_range_obj(const void *obj, const void *mem, size_t size) __attribute__((weak));
 int nvn_fmt_bpb(int format, int *bw, int *bh);
 int nvn_frec_play_maybe(void);
 
@@ -802,7 +802,7 @@ static void play_end_cmp(int pass) {
     play_log(m);
     free(r);
 }
-static void play_pool_track(const void *mem, uint64_t size) { if (nvn_dirty_add_range) nvn_dirty_add_range(mem, (size_t)size); }
+static void play_pool_track(const void *own, const void *mem, uint64_t size) { if (nvn_dirty_add_range_obj) nvn_dirty_add_range_obj(own, mem, (size_t)size); }
 // 魔数之后逐段找 GPU 地址表段交 nvn_gva_restore（帧回放 state.bin；即时存档恢复 gfx_rp.bin）。0 = 找到并交了；-1 = 没有这一段（没打红，调用方打）
 static int frec_gva_load(FILE *f) {
     uint32_t tag; uint64_t len; int done = 0;

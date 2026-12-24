@@ -47,6 +47,10 @@ for case in CASES+['snapshot-syntax','weak-ref']:
     if case=='snapshot-syntax' and rc==0 and se:print(se)
     passed=rc==0;results.append(dict(case=case,passed=passed,returncode=rc,stdout=so,stderr=se));print(case,'PASS' if passed else 'FAIL')
     if not passed:print(se)
+# 映射对账与重开（runtime/src/snapregions.h，D-CC27）：与 Mac 同一份单测 runtime/tests/t_snap_regions.c，这里编 Linux 段（一次读完 /proc/self/maps）
+subprocess.run(flags+[str(root/'runtime/tests/t_snap_regions.c'),'-o',str(out/'t_snap_regions')],check=True)
+r=subprocess.run([str(out/'t_snap_regions')],capture_output=True,text=True,timeout=30)
+results.append(dict(case='regions',passed=r.returncode==0,returncode=r.returncode,stdout=r.stdout,stderr=r.stderr));print('regions','PASS' if r.returncode==0 else 'FAIL\n'+r.stdout+r.stderr)
 # 存档端到端（snap_dump_e2e_test.c 真编 snapshot.c 的 dump_mem / load_mem，安卓口径）：引擎外模块大多不链（--unresolved-symbols=ignore-all，
 #   这几条路径不走到）；lseek 包一层模拟背板按块查失败，open 包一层模拟页表打不开，process_vm_readv 包一层数快速比对。e2e 用例按 -I 找 snapshot.c，负对照把变异过的整份 runtime/src 排在前面
 E2E=[a.cc,'-std=gnu11','-D_GNU_SOURCE','-D__ANDROID__','-DS2A_UNIT_TEST','-pthread','-w','-O1']

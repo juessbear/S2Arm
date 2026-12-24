@@ -39,6 +39,7 @@ const prog_t *nvn_prog_snap_get(uint64_t serial, uint8_t keys[6][8], uint8_t *ok
 int rp_depth_zero(void) { return 0; }
 int rp_origin_lower_left(void) { return 0; }
 void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
+int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）
 uint64_t rp_frame(void) { return 1; } // 夹具只绘制一帧。
 uint64_t rp_seg_serial(void) { return 1; }
 uint64_t rp_sub_serial(void) { return 1; }
@@ -71,6 +72,7 @@ nvn_gpu_view rp_view_by_id_decl(int id, uint8_t tt, uint8_t cls, int elem, nvn_g
 nvn_gpu_view rp_view_by_ubo_handle_decl(int i,uint8_t t,uint8_t k,nvn_gpu_cmd c,tex_t *o){return rp_view_by_id_decl(i,t,k,0,c,o);}   // 夹具不另判「没登记」：同 rp_view_by_id_decl 替身
 void rp_decl_probe_begin(void){} int rp_decl_probe_end(void){return 0;}
 nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c,int samp,int base,uint32_t n,uint8_t dtt,uint8_t dcls,const char **why){(void)c;(void)samp;(void)base;(void)n;(void)dtt;(void)dcls;if(why)*why="pool_table_unresolved";return NULL;}   // 本夹具不出整池数组
+nvn_gpu_buf rp_pool_mark_buf(void){return NULL;} void rp_pool_unmarked_note(void){}   // 本夹具不出整池数组：已读标记缓冲没有
 nvn_gpu_samp rp_samp_by_id(int id) { (void)id; return NULL; }
 // 这些隔离夹具只发 TBUF，不提供普通采样器；格式能力仍查真实后端。
 nvn_gpu_samp rp_samp_for_tex(int sid, int tid) { (void)tid; return rp_samp_by_id(sid); }
@@ -107,6 +109,7 @@ int rp_pass_begin(nvn_gpu_cmd c) {
     pass.w = pass.h = 4; pass.layers = 1; nvn_gpu_pass_begin(c, &pass); pass_open = 1; return 1;
 }
 void rp_pass_flush(nvn_gpu_cmd c) { if (pass_open) { nvn_gpu_pass_end(c); pass_open = 0; } }
+void rp_pass_flush_for(nvn_gpu_cmd c,const tex_t*const*texs,int ntex,const uint64_t*spans,int nspan,const rp_pass_read*reads,int nread){(void)texs;(void)ntex;(void)spans;(void)nspan;(void)reads;(void)nread;rp_pass_flush(c);}   // 替身：按资源落地不在这里测，一律整体落地（同旧行为）
 nvn_gpu_cmd rp_xfer_cmd(uint64_t *last) { rp_pass_flush(active_cmd); if (last) *last = 1; return active_cmd; }
 int s2a_direct_provider_compile_context(struct s2a_direct_compile_context *c) {
     memset(c, 0, sizeof *c); c->session = 4; c->generation = 6; c->direct_abi = 1;
@@ -183,7 +186,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 16; i++) { const uint8_t green[4] = {17,34,51,255}; const uint8_t *v = buf_cpu(rb) + 4*i;
         CHECK(!memcmp(v, green, 4), "core pixel %d got %u,%u,%u,%u", i, v[0],v[1],v[2],v[3]); }
     rp_shader_reset(); rp_buf_reset(); nvn_gpu_view_release(target_view); nvn_gpu_tex_release(tex); nvn_gpu_buf_release(rb, NULL, NULL);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "close core session"); s2a_vk_device_destroy(&g_dev, 1);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &e)), "close core session"); s2a_vk_device_destroy(&g_dev, 1);
     free(request_data); free(profile_data);
     printf("core Maxwell TBUF: expected 17,34,51,255 on 16 pixels, failures=%d\n", g_fail); return g_fail ? 1 : 0;
 }

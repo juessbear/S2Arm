@@ -17,7 +17,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
     static class SpirvGenerator
     {
         // Resource pools for Spirv generation. Note: Increase count when more threads are being used.
-        private const int GeneratorPoolCount = 1;
+        // S2Arm: 与后台取库 / 现编线程上限 8 对齐，避免并发生成时反复分配指令池和字面量池。
+        private const int GeneratorPoolCount = 8;
         private static readonly ObjectPool<SpvInstructionPool> _instructionPool;
         private static readonly ObjectPool<SpvLiteralIntegerPool> _integerPool;
         private static readonly Lock _poolLock = new();
@@ -209,7 +210,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             return result;
         }
 
-        private static void EmitVectorHmma(CodeGenContext context, int scratchId)
+        private static void EmitVectorHmma(CodeGenContext context, int scratchId, bool workgroupBarrier)
         {
             SpvInstruction u32 = context.TypeU32();
             SpvInstruction s32 = context.TypeS32();
@@ -239,8 +240,10 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             // All reads keep the same A/B indexing and 16 ordered FP32 FMAs per result.
             void WriteWord(uint offset, int arg) => context.Store(
                 context.AccessChain(wordPointer, scratch, Add(rowOffset, offset), laneInRow), ReadArg(arg));
+            // S2A（#2918）：窄子组上按 32 道模拟时一个 warp 跨两个子组，子组屏障同步不到另一半：换工作组屏障（S2ANarrowWarp 已核过调用处一致）
+            Scope scope = workgroupBarrier ? Scope.Workgroup : Scope.Subgroup;
             void ScratchBarrier() => context.ControlBarrier(
-                Imm((uint)Scope.Subgroup), Imm((uint)Scope.Subgroup),
+                Imm((uint)scope), Imm((uint)scope),
                 Imm((uint)(MemorySemanticsMask.WorkgroupMemory | MemorySemanticsMask.AcquireRelease)));
             SpvInstruction ReadVector(SpvInstruction index, uint offset) =>
                 context.Load(packed4, context.AccessChain(tilePointer, scratch, Add(index, offset)));
@@ -302,7 +305,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
             if (function.HmmaVectorScratch is int scratchId)
             {
-                EmitVectorHmma(context, scratchId);
+                EmitVectorHmma(context, scratchId, function.S2AWorkgroupBarrier);
                 context.FunctionEnd();
                 return;
             }
@@ -411,7 +414,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                         context.AddExecutionMode(spvFunc, ExecutionMode.DepthReplacing);
                     }
 
-                    if (context.Definitions.EarlyZForce)
+                    if (context.Definitions.EarlyZForce || context.Properties.S2APoolMarkEarlyTests)
                     {
                         context.AddExecutionMode(spvFunc, ExecutionMode.EarlyFragmentTests);
                     }
@@ -474,6 +477,35 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     context.SelectionMerge(context.GetNextLabel(mergeBlock), SelectionControlMask.MaskNone);
                     context.BranchConditional(condition, context.GetNextLabel(ifTrueBlock), context.GetNextLabel(ifFalseBlock));
                 }
+                else if (e.Block.Type == AstBlockType.Switch)
+                {
+                    // S2A：每一路跳到自己的首标签，没有 Default 就跳合流点；合流点 = 父块的下一个标签（同 If）。Switch 本身不开基本块
+                    SpvInstruction merge = context.GetNextLabel(mergeBlock);
+                    SpvInstruction fallback = merge;
+                    List<Spv.Generator.IOperand> targets = [];
+
+                    foreach (IAstNode node in e.Block)
+                    {
+                        AstBlock arm = (AstBlock)node;
+
+                        if (arm.Type == AstBlockType.Default)
+                        {
+                            fallback = context.GetFirstLabel(arm);
+                        }
+                        else
+                        {
+                            targets.Add((SpvLiteralInteger)arm.CaseValue);
+                            targets.Add(context.GetFirstLabel(arm));
+                        }
+                    }
+
+                    SpvInstruction selector = context.Get(AggregateType.S32, e.Block.Condition);
+
+                    context.SelectionMerge(merge, SelectionControlMask.MaskNone);
+                    context.Switch(selector, fallback, targets.ToArray());
+
+                    return;
+                }
                 else if (e.Block.Type == AstBlockType.DoWhile)
                 {
                     SpvInstruction continueTarget = context.Label();
@@ -491,6 +523,26 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
             visitor.BlockLeft += (sender, e) =>
             {
+                if (e.Block.Type == AstBlockType.Switch)
+                {
+                    // S2A：各路已各自跳到合流点，这里只回到父块（父块的下一个标签就是合流点）
+                    context.EnterBlock(e.Block.Parent);
+                    return;
+                }
+
+                if (e.Block.Type is AstBlockType.Case or AstBlockType.Default)
+                {
+                    bool armEndsInCf = e.Block.Last is AstOperation armLast &&
+                        (armLast.Inst == Instruction.Discard || armLast.Inst == Instruction.Return);
+
+                    if (!armEndsInCf)
+                    {
+                        context.Branch(context.GetNextLabel(e.Block.Parent.Parent));
+                    }
+
+                    return;
+                }
+
                 if (e.Block.Parent != null)
                 {
                     if (e.Block.Type == AstBlockType.DoWhile)

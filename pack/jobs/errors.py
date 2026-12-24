@@ -148,7 +148,8 @@ RECOVERY = {
     "save_carry_skipped": "旧进度还在原来那个 App 里，一个字节没动：先别删它。",   # install.carry_saves / saves_elsewhere（黄字）
     "save_carry_failed": "手机连稳（数据线插好、解锁）后，对这款再导出到这台手机一次，会重新复制。",   # install.carry_saves / saves_elsewhere（黄字）
     "signing_server_unreachable": "这台电脑连不上 Impactor 签名要用的登录辅助服务器（mac-ani.jkcoxson.com，Impactor 内置、改不了），已自动重试过一次。检查这台电脑的网络：浏览器能打开这个地址就再点一次「推到 iPhone」；打不开就换个 DNS（如 223.5.5.5 或 1.1.1.1）或开 / 关代理后再装。手机、已装的 App 和存档都不受影响。",   # #3fc02b：plumesign 取 anisette（mac-ani.jkcoxson.com，Impactor v2.7.3 omnisette 写死）时 DNS / 连接失败（impactor.explain）
-    "apple_session_expired": "Apple ID 登录已过期，请重新登录后再装：在导出页点「打开 Impactor」→「设置」，选中你的 Apple ID 点「移除账号」，再点「添加账号」用同一个 Apple ID 重新登录（邮箱、密码、手机上的验证码，输入前切到英文输入法），然后回来点这台的「重试」。密码只在 Impactor 里输，S2Arm 不经手。",   # Windows plumesign 恢复保存的会话时 Apple 1100（impactor.explain）；Mac 同类原文归 xcode_account_missing（去 Xcode 重新登录）
+    "signing_server_down": "Impactor 签名要用的第三方登录辅助服务器现在出故障了：S2Arm 刚探过，这台电脑能连上苹果的服务器，那台服务器却回错误或不回应。不是你的网络或设置的问题，换网络、换 DNS、开关代理都没用。等它恢复后再点一次「推到 iPhone」。手机、已装的 App 和存档都没动。",   # D-BA48：签名辅助服务器回 5xx / 不是 JSON / 不回应而苹果可达（impactor.refine_server 探过），不叫玩家查网络
+    "apple_session_expired": "Apple ID 登录已过期：你点的「续签」用的是旧的登录状态，苹果已经不认（会提示 session expired），续签多少次都不会成。请做一次完整的重新登录——点「登录 Apple ID」，已登录的账号那一行写的是「换一个 Apple ID」（导出页、设置 →「签名身份」下面、失败这一行都有），用同一个 Apple ID 重新填邮箱和密码，并完成你苹果设备上弹出的双重认证验证码，再点这台的「重试」。密码只用于这次向 Apple 登录，S2Arm 不保存。",   # Mac 通用壳：随包 plumesign 恢复保存的会话时 Apple 1100（impactor.explain，#3374 D-AY2J）；指向 launchers/macos 自己的登录面板（按钮名与界面逐字一致），不提 Impactor。Windows 的 Impactor 说法在 WINDOWS_RECOVERY
     "apple_team_not_chosen": "你的 Apple ID 在多个团队里，签名时没能定下用哪一个，所以没签。重新登录没有用。先把 S2Arm 更新到最新版再试；最新版仍这样，点「故障报修」发给我们，或者换一个只在一个团队里的 Apple ID。手机、已装的 App 和存档都没动。",   # plumesign 多团队（D-QH77）
     "apple_no_team": "苹果那边没有给这个 Apple ID 建签名团队，签不了。重新登录没有用。在浏览器打开 developer.apple.com/account，用这个 Apple ID 登录一次，同意开发者协议（免费，不用付费加入），再点「重试」；还不行就换一个 Apple ID，或点「故障报修」发给我们。手机、已装的 App 和存档都没动。",   # plumesign 账号没有团队
     "signing_tool_prompted": "签名工具停在一个要人选的问题上，S2Arm 没法替你回答，所以没签。和登录、手机连接没有关系。先把 S2Arm 更新到最新版再试；最新版仍这样，点「故障报修」发给我们。手机、已装的 App 和存档都没动。",   # plumesign 在别处要终端
@@ -159,10 +160,13 @@ RECOVERY = {
     "apple_server_unreachable": "这台电脑连不上苹果的服务器（Impactor 登录和签名都要连），不是 Apple ID 或密码的问题。检查这台电脑的网络：浏览器能打开 appleid.apple.com 就再点一次「推到 iPhone」；打不开就换个 DNS（如 223.5.5.5 或 1.1.1.1）或开 / 关代理后再装。手机、已装的 App 和存档都没动。",   # 连不上 *.apple.com（#edc5f5 拆分：网络问题，不让玩家去重登 Apple ID）
     "crash_restored": "照常玩就行；如果又崩溃，会再自动关掉，也可以在启动设置里自己关。",
     "foreign_files": "照常玩就行，不用处理。这些多是下载网站放进去的快捷方式和说明文件。",
+    "romfs_restore_unavailable": "照常玩就行，不用处理。以后别删或替换游戏库里这款的 .img，下次重新出包会快一些。",
     "aoc_missing": "本体已出好，照常安装即可；没解出的追加内容不在包里，游戏里用不到那部分内容。请导出诊断反馈，解码支持后重新打包即可带上。",
     "kit_oversized": "游戏照常能玩、能装；只是这款的程序件里混进了不该有的大文件，多占电脑空间、装机多推一些。请导出诊断反馈给我们。",   # 程序件（除改写产物）超过 300 MB：资源镜像混进同层（library.loud_if_kit_oversized），出包不拦、当场看见
+    "cleanup_deferred": "不用处理：没清完的中间产物下次空闲时会自动再清；一直清不掉、占着磁盘时，导出诊断反馈给我们。",   # 包已出好、只是收尾清中间产物没清完（#3311：原先记成 job_failed，启动器显示「任务失败」）
     "direct_offline_empty": "游戏照常能玩，但着色器都要在游戏里现编，会明显更费电、更卡（编过的会记住）。请导出诊断反馈给我们，修好后重新出包就能提前编好。",
     "direct_partial": "游戏照常能玩，只是没提前编好的着色器第一次遇到要在游戏里现编，会卡一下、更费电（编过的会记住）。请导出诊断反馈给我们，修好后重新出包就能带全。",   # 两路抽取有一路作废（milestones.ShaderNotes，12-13）
+    "direct_none": "包已经生成、能装上，但这款游戏的着色器没能编出来，装上后画面可能是黑屏（声音照常）。请导出诊断附上反馈给我们，修好后重新出包。",   # 安卓直连链一段失败、包照出不带库（milestones.ShaderNotes，12-23 D-784W）
     "direct_kept_previous": "不用做什么，照常玩；手机上原来那份着色器库没动。想知道这次为什么没更新成，可以导出诊断反馈给我们。",
     "base_pipelines_missing": "游戏照常能玩，只是第一次遇到的画面要手机现编，开头会卡一下、更费电（编过的会记住）。导出时勾上要装的设备，或先把设备连到这台电脑一次，再重新出包就能带上。",   # 随包基础管线一份都没出（ipa.base_pipelines_note，12-02）
     "base_pipelines_partial": "游戏照常能玩，只是没编成的那部分画面第一次遇到要手机现编，开头会卡一下、更费电（编过的会记住）。请导出诊断反馈给我们，修好后重新出包就能带全。",   # 随包基础管线出了但没出全（ipa.base_pipelines_note，12-09）
@@ -193,6 +197,7 @@ RECOVERY = {
     'package_failed': '这一步的失败还没归类：点「故障报修」把诊断发给我们，里面带着失败阶段、退出码和错误原文。',   # 11-07 维护者：失败摘要不再带阶段 / 红行原文（只进复制诊断），原句「看摘要里的阶段」已无从看起
     'device_install_failed': '按安装错误检查设备连接与包的有效性；保持手机解锁后重试，保留原 App 和存档。',
     'resource_transfer_failed': '解锁手机并检查数据线及剩余空间后重试资源传输；保留已有 App、存档和电脑上的资源包。',
+    'xcode_device_image_missing': '在 App Store 把 Xcode 更新到支持这台手机 / 平板系统版本的最新版，打开一次 Xcode 等它装好开发者组件，再对这款点一次「推到 iPhone」，会接着已传的部分继续；App Store 里更新不到支持的系统版本时，先更新 macOS 或换一台 Xcode 够新的 Mac。手机上已装好的 App、存档和电脑上已出好的包都不受影响。',
     'developer_mode_required': '在 iPhone「设置 → 隐私与安全性 → 开发者模式」按系统提示开启开发者模式，再重新安装。',
     'device_pairing_required': '重新用数据线连接并解锁 iPhone，在手机上确认「信任此电脑」，然后重新检查设备并安装。',
     'free_team_capability': '免费个人开发者团队签不了这个 App 申请的某项权限（例如「扩展虚拟寻址」）；更新 S2Arm 后重新安装（新版对免费团队只申请能签的权限），或在 Xcode 改用付费开发者团队。',
@@ -205,6 +210,7 @@ RECOVERY = {
     'job_no_request': '任务缺少请求记录，无法安全接续；返回游戏库重新发起操作，不要手工修改任务记录。',
     'job_not_ours': '此进程不属于当前任务，未发送停止信号；返回任务列表检查目标任务，不要强行结束其他进程。',
     'job_pid_reused': '原任务进程已经结束，当前进程号属于另一进程；刷新任务列表，不要按旧进程号停止任务。',
+    'job_pid_unverified': '这会儿核不上任务进程的身份，没有停止它；任务会按自己的时限收尾，稍后刷新任务列表再看。',
     'job_unknown': '当前私有目录里没有这条任务；刷新任务列表并确认使用原游戏库，必要时重新发起操作。',
     'journal_write_failed': '任务记录写入失败；检查磁盘空间和目录权限，保留产物与日志，恢复可写后重新检查任务。',
     'save_backup': '存档备份未完成，原存档保持不动；检查备份目录权限与空间后重新备份。',
@@ -269,6 +275,7 @@ DEVELOPMENT_RECOVERY = {
 #   Windows 上「拒绝访问」多半是文件 / 文件夹正被别的程序拿着（资源管理器开着、自签工具还拿着上次的 S2Arm.ipa、杀毒软件在扫），
 #   其次是「受控文件夹访问」（Windows 安全中心 → 病毒和威胁防护 → 勒索软件防护）拦了往文档 / 桌面写
 WINDOWS_RECOVERY = {
+    "apple_session_expired": "Apple ID 登录已过期，请重新登录后再装：在导出页点「打开 Impactor」→「设置」，选中你的 Apple ID 点「移除账号」，再点「添加账号」用同一个 Apple ID 重新登录（邮箱、密码、手机上的验证码，输入前切到英文输入法），然后回来点这台的「重试」。密码只在 Impactor 里输，S2Arm 不经手。",   # Windows plumesign 恢复保存的会话时 Apple 1100（impactor.explain）；Windows 走自带 Impactor 界面，Mac 通用壳的 launcher-native 说法在 RECOVERY
     "apple_team_not_chosen": "你的 Apple ID 在多个团队里，签名时没能定下用哪一个，所以没签。重新登录没有用。在导出页点「打开 Impactor」→「设置」，给你的 Apple ID 选一次团队，再点这台的「重试」；还不行就把 S2Arm 更新到最新版，或点「故障报修」发给我们。手机、已装的 App 和存档都没动。",
     "apple_no_team": "苹果那边没有给这个 Apple ID 建签名团队，签不了。重新登录没有用。在浏览器打开 developer.apple.com/account，用这个 Apple ID 登录一次，同意开发者协议（免费，不用付费加入），再点「重试」；还不行就换一个 Apple ID，或点「故障报修」发给我们。手机、已装的 App 和存档都没动。",   # plumesign 账号没有团队
     "signing_tool_prompted": "签名工具停在一个要人选的问题上，S2Arm 没法替你回答，所以没签。和登录、手机连接没有关系。先把 S2Arm 更新到最新版再试；最新版仍这样，点「故障报修」发给我们。手机、已装的 App 和存档都没动。",   # plumesign 在别处要终端
@@ -449,6 +456,7 @@ PLAYER_REASON = {
     "graphics_api_unsupported": "这款游戏暂时出不了包：没认出它用的图形接口（NVN / Vulkan / OpenGL）。请把诊断发给我们，我们会核对是不是没认出来。",
     "game_structure_unsupported": "这款游戏暂不支持：出包工具还没适配这款游戏的程序结构。请把诊断发给我们，我们按它补上。",
     "tool_missing": "缺少工具：这条链上有个工具没装。",
+    "xcode_device_image_missing": "Xcode 比设备系统旧：电脑上的 Xcode 找不到这台手机 / 平板系统版本需要的开发组件。",
     "content_invalid": "文件内容不对：文件结构校验没通过，可能没下完整。",
     "volume_ops_unsupported": "存放位置所在磁盘格式不支持：这块盘不支持出包需要的文件操作（常见于 exFAT / FAT 格式的外接盘）。",
     "signing_failed": "签名没成：用你的 Apple ID 给这台 {0} 签名没成功。",   # 出包链拿不到是哪台：player_reason 填「iPhone / iPad」
@@ -514,14 +522,15 @@ LOG_CAUSES = (
     # 直连配置推导判不出图形接口（graphics/nvn/tools/direct_profile.py；gfx_api.py 只认动态导入的 NVN / Vulkan / EGL）：
     #   同人移植多把 deko3d / Mesa 静态链进程序（#222 程序号 05F4…，不是官方 0100 段），通用 GPU 模拟路径已拆（11-07 只有直连），这类按现行设计不支持
     # 本体不完整（#2877：玩家选了 1.28 MB 的本体，只剩 main 外壳，原先报「没认出图形接口」，玩家自己判断不了）：main 一个导入都没有——
-    #   完整游戏的 main 总要从 sdk 导入（gfx_api.classify 的依据「main 导入 0 个」）。归可恢复的 content_invalid，上屏说本体不完整、多大（player_words）
-    (r"unsupported graphics API: unknown（[^\n]*?依据：main 导入 0 个、", "content_invalid"),  # 非玩家句
+    #   且本体解出不到外壳线（gfx_api.SHELL_MAX_BYTES，依据带「：只剩外壳」）。只看导入 0 个不够：上面那类静态链接的同人移植也一个不导入，
+    #   本体却有几 GB（#3274），那是不支持、不是本体不完整。归可恢复的 content_invalid，上屏说本体不完整、多大（player_words）
+    (r"unsupported graphics API: unknown（[^\n]*?依据：main 导入 0 个、[^\n]*?：只剩外壳）", "content_invalid"),  # 非玩家句
     (r"unsupported graphics API: unknown", "graphics_api_unsupported"),
     # v0.3.1 拿不准不停 ⑪ / ⑧：物理做不下去的照停，但要说人话。直连配置推导不认本款的程序结构（main 不是 NSO / 动态符号表 / RomFS 符号链接等；图形接口那类上一行先认）
     (r"配置推导不支持本款", "game_structure_unsupported"),  # 非玩家句
     # 直连库 Metal 一份都没出（Build.cs Metal.Tally）：这台机器上的 Metal 编译器用不了
     (r"Metal 库一份都没出", "metal_unavailable"),  # 非玩家句
-    (r"这台电脑没装好离线着色器（Darling", "metal_unavailable"),  # 非玩家句：Linux 出 iPhone 包缺离线着色器、玩家没选不带着色器库（oneclick_win.py no_shader_gate）
+    (r"需要先安装 Metal 开发工具|需要先安装离线着色器", "metal_unavailable"),  # 非玩家句：出 iPhone / iPad 包开工前核 Metal 工具没过（oneclick_win.py metal_gate，12-15 #3235）
     # 资源包核对（pack/verify.py）：包里那份读出的 SHA 和 pack.py 记进 index 的不一样——同一个文件（NTFS 硬链接 / 克隆）两次读出不同，
     #   多见于读盘不稳定或有程序在改游戏库里的文件；核对已让这几个文件下次重算（11-13 玩家报错原先落成未归类 package_failed）
     (r"SHA 与 index 不符", "package_verify_mismatch"),  # 非玩家句
@@ -771,8 +780,9 @@ def estimate_low(summary, budget):
 _FULL_NOTE = re.compile(r"【写满】.*?（盘「(?P<vol>[^」]+)」）所在盘剩 (?P<free>[\d.]+) GB，.+? 要 (?P<need>[\d.]+) GB")  # 非玩家句
 
 
-# 本体只剩 main 外壳（#2877）：gfx_api 依据里「main 导入 0 个」，带「本体解出共 X MB」时说出多大
-_SHELL_ONLY = re.compile(r"unsupported graphics API: unknown（[^\n]*?依据：main 导入 0 个、")  # 非玩家句
+# 本体只剩 main 外壳（#2877）：gfx_api 依据里「main 导入 0 个」且本体解出不到外壳线（gfx_api.SHELL_MAX_BYTES，带「：只剩外壳」）才算；
+#   只看导入 0 个会把静态链接、一个不导入的完整本体（#3274，6.7 GB）也说成本体不完整，叫玩家白重导
+_SHELL_ONLY = re.compile(r"unsupported graphics API: unknown（[^\n]*?依据：main 导入 0 个、[^\n]*?：只剩外壳）")  # 非玩家句
 _SHELL_BYTES = re.compile(r"依据：main 导入 0 个、[^\n]*?本体解出共 (?P<mb>[\d.]+) MB")  # 非玩家句
 BASE_SHELL_REASON = "所选本体文件不完整（只有 {0} MB，缺游戏主程序）：出包读不到游戏程序，不是这款不支持。"
 BASE_SHELL_REASON_NOSIZE = "所选本体文件不完整（缺游戏主程序）：出包读不到游戏程序，不是这款不支持。"
@@ -796,7 +806,31 @@ def player_words(code, log=None, texts=()):
             if _SHELL_ONLY.search(text):
                 m = _SHELL_BYTES.search(text)
                 return (BASE_SHELL_REASON.format(m["mb"]) if m else BASE_SHELL_REASON_NOSIZE), BASE_SHELL_ADVICE
-    return player_reason(code), None
+    said = player_reason(code)
+    if code in VAGUE:   # 只说得出「哪一步没成」的码：把这一单自己的失败原因接在后面上屏（12-15 维护者：失败页要显示真实原因，#3235 原先只有「出包未完成。」）
+        why = said_cause(log, texts)
+        if why:
+            said += "原因：" + why
+    return said, None
+
+
+# 话术只说「哪一步没成」、说不出为什么的码：上屏时接上这一单的原因原文（said_cause）
+VAGUE = {"package_failed", "configuration_failed", "shader_extract_failed", "compilation_failed", "rewrite_failed",
+         "resource_preparation_failed", "device_install_failed"}
+SAID_CAUSE_CHARS = 300
+
+
+def said_cause(log=None, texts=()):
+    """上屏用的失败原因原文：调用方给的原因（texts 里第一段不是文件路径的文字）优先，其次日志里这一步自己的红行（cause_line）；
+    去掉红行标记、并成一行、截到 SAID_CAUSE_CHARS 字。都没有 → None"""
+    picks = [t for t in texts if isinstance(t, str) and t.strip() and not os.path.isfile(t.strip())]
+    line = next(iter(picks), None) or cause_line(log)
+    if not line:
+        return None
+    for mark in _RED:
+        line = line.replace(mark, " ")
+    line = " ".join(line.split())
+    return line if len(line) <= SAID_CAUSE_CHARS else line[:SAID_CAUSE_CHARS] + "…"
 
 
 def missing_prebuilt(env=None):

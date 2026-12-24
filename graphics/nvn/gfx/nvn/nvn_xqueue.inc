@@ -1,3 +1,4 @@
+#include "mono_wait.h"   // owed 等待截止按单调钟
 // ---------- Cross-queue event ordering (nvn_be_submit; included by nvn_mtl.m after nvn_be_exec) ----------
 // NVN has several queues that run side by side; a command buffer orders itself after another queue's work with WaitEvent, and the other queue's SignalEvent may be submitted later.
 // Here every queue is replayed into the one Metal queue, in the order the game submits. A wait whose signal was not replayed yet cannot be honoured in place (the GPU would wait
@@ -19,11 +20,12 @@ typedef struct {
     int parked;                       // 1 = waiting for (val, mode, v); 2 = waiting for queue dep to drain (QueueWaitSync on its owed fence); 0 = runnable
     volatile uint32_t *val; uint32_t mode, v; void *dep;
     uint64_t since;                   // g_xq_subs when parked
-    sync_t **owed; int nowed, ocap;   // fences taken on this queue while it had parked work
+    struct { sync_t *s; uint32_t gen; } *owed; int nowed, ocap;   // fences taken on this queue while it had parked work（gen：欠下时的活表代号，nvn_obj.h sync_publish_gen）
     volatile uint32_t *sig[64]; int nsig, sigall;   // events the parked streams signal from the GPU (sigall: more than fit, assume any): the cycle check reads this, not the streams
 } xq_t;
 static xq_t g_xq[XQ_MAX]; static int g_nxq;
 static void *g_xq_cur;   // queue being replayed by nvn_be_submit (NULL: callers that do not park)
+static volatile uint32_t *g_xq_pw_val; static uint32_t g_xq_pw_mode, g_xq_pw_v;   // xq_run force: the GPU wait the next piece begins with (xq_piece)
 static const uint8_t *g_xq_uc[XQ_UNWIND_MAX]; static int g_xq_nuc, g_xq_ucover;   // continuation collected while unwinding, innermost first (g_xq_unwind / g_xq_pval: the wait that parked, with ev_wait)
 static uint64_t g_xq_pieces, g_xq_check_ns, g_xq_piece_ns;   // replayed pieces beyond one per submission; time in the cycle check / in pieces after the first (stats line)
 static uint64_t g_xq_subs, g_xq_parks, g_xq_resumes, g_xq_busy, g_xq_cycles, g_xq_forced, g_xq_owed_n, g_xq_deps;
@@ -147,13 +149,14 @@ static int xq_may_park_(const uint8_t *p, volatile uint32_t *val, uint32_t mode,
 static void xq_unwind_push(const uint8_t *p) { if (g_xq_nuc < XQ_UNWIND_MAX) g_xq_uc[g_xq_nuc++] = p; else g_xq_ucover = 1; }
 static void xq_publish_owed(xq_t *e, uint64_t fence) {
     if (!e->nowed) return;
-    pthread_mutex_lock(&g_xq_mu); for (int i = 0; i < e->nowed; i++) sync_publish(e->owed[i], fence); e->nowed = 0; pthread_cond_broadcast(&g_xq_cv); pthread_mutex_unlock(&g_xq_mu);
+    pthread_mutex_lock(&g_xq_mu); for (int i = 0; i < e->nowed; i++) sync_publish_gen(e->owed[i].s, e->owed[i].gen, fence, NULL, 0, SYNC_SRC_XQ); e->nowed = 0; pthread_cond_broadcast(&g_xq_cv); pthread_mutex_unlock(&g_xq_mu);
 }
 // One piece: replay streams h[0..n) of queue q as a submission; returns 1 if it parked (the rest is in q's entry)
 static int xq_piece(void *q, const uint64_t *h, int n, const void *state) {
     nvn_hle_queue_enter(q);
     g_xq_tgt = xq2_route(q); g_xq2_curq = q; uint64_t xq2_p0 = g_stat_pass; uint32_t xq2_d0 = g_gp_disp;   // XQ2 (nvn_mtl.m)
     nvn_be_sub_begin(); xq2_piece_begin(q); nvn_hle_piece_begun(); xq_state_deactivate(); if (state) xq_state_load(state);
+    if (g_xq_pw_val) { volatile uint32_t *pv = g_xq_pw_val; g_xq_pw_val = NULL; evw_gpu_wait(pv, g_xq_pw_mode, g_xq_pw_v); }   // xq_run force：放行的部分在 GPU 上先等那个 CPU 写的事件
     nvn_be_sub_index(h, n);
     g_xq_cur = q; g_xq_unwind = 0; g_xq_nuc = 0; g_xq_ucover = 0;
     int i = 0;
@@ -185,6 +188,9 @@ static int xq_ready(const xq_t *e) {
 // Replay a queue's parked work (it may park again); force = released without its wait being met
 static void xq_run(xq_t *e, int force) {
     void *q = e->q; uint64_t *c = e->cont; int nc = e->ncont; void *st = e->state;
+    // 强制放行（CPU 要这条队列的工作 / 看门狗）而等的是 CPU 写过的事件：GPU 上照旧等它（同停队列之前的 ev_wait ②，1 秒保险），只是不再挡 CPU 侧回放；
+    //   只由 GPU 侧信号写的事件仍立即放行（写它的信号排在后面，GPU 上等就是互锁）
+    if (force && nc && e->parked == 1 && !xq_ready(e) && evw_cpu_written(e->val)) { g_xq_pw_val = e->val; g_xq_pw_mode = e->mode; g_xq_pw_v = e->v; }
     e->cont = NULL; e->ncont = e->ccap = 0; e->state = NULL; e->parked = 0; e->nsig = e->sigall = 0;
     if (force) { g_xq_forced++; } else g_xq_resumes++;
     if (nc) { uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); g_xq_pieces++; xq_piece(q, c, nc, st); g_xq_piece_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0; }
@@ -217,22 +223,35 @@ void nvn_be_submit(void *q, const uint64_t *h, int n) {
 }
 // QueueFinish / present on q: its parked work goes now
 void nvn_be_xq_flush(void *q, const char *why) { xq_t *e = xq_find(q); if (e && (e->ncont || e->parked)) xq_force(e, why); }
+// nvnEventSignal (hle ev_signal): any thread asks first without the submit lock; a park registered after this read is checked by its own submission's xq_drain_ready,
+//   which reads the event under g_evw_mu after this write
+int nvn_be_xq_any(void) { pthread_mutex_lock(&g_xq_mu); int n = g_nxq; pthread_mutex_unlock(&g_xq_mu); return n; }
+// After the CPU wrote an event (caller holds the submit lock): parked queues it satisfies are replayed now, not at the next submission (ev_wait parks on CPU-written events too)
+void nvn_be_xq_resume_ready(void) { if (g_nxq) xq_drain_ready(); }
 // QueueFenceSync on q: 1 = q has parked work, the fence is owed (published when that work is replayed)
 int nvn_be_xq_fence(void *q, void *sv) {
     sync_t *s = sv; xq_t *e = xq_find(q); if (!e || !(e->ncont || e->parked)) return 0;
     pthread_mutex_lock(&g_xq_mu);
     if (e->nowed == e->ocap) { e->ocap = e->ocap ? e->ocap * 2 : 8; e->owed = realloc(e->owed, sizeof *e->owed * e->ocap); if (!e->owed) MDIE("no memory for owed fences"); }
-    s->fenced = 0; s->ext_ev = NULL; e->owed[e->nowed++] = s; pthread_mutex_unlock(&g_xq_mu); g_xq_owed_n++;
+    s->fenced = 0; s->ext_ev = NULL; e->owed[e->nowed].s = s; e->owed[e->nowed++].gen = sync_gen(s); pthread_mutex_unlock(&g_xq_mu); g_xq_owed_n++;
     return 1;
 }
+// nvnSyncFinalize：从所有欠表撤掉。真写前还有活表核代号（xq_publish_owed）；这里撤是为了等待一侧——同一地址再初始化后，
+//   SyncWait / QueueWaitSync 查欠表（xq_owed_locked）不会把旧欠账当成新对象的、去等一笔永远不来的发布
+void nvn_be_xq_sync_forget(const void *s) {
+    pthread_mutex_lock(&g_xq_mu); int hit = 0;
+    for (int i = 0; i < g_nxq; i++) for (int k = 0; k < g_xq[i].nowed; ) if ((const void *)g_xq[i].owed[k].s == s) { g_xq[i].owed[k] = g_xq[i].owed[--g_xq[i].nowed]; hit = 1; } else k++;
+    if (hit) pthread_cond_broadcast(&g_xq_cv);
+    pthread_mutex_unlock(&g_xq_mu);
+}
 // Is s owed by parked work? (any thread)
-static int xq_owed_locked(const void *s, void **q) { for (int i = 0; i < g_nxq; i++) for (int k = 0; k < g_xq[i].nowed; k++) if ((const void *)g_xq[i].owed[k] == s) { if (q) *q = g_xq[i].q; return 1; } return 0; }
+static int xq_owed_locked(const void *s, void **q) { for (int i = 0; i < g_nxq; i++) for (int k = 0; k < g_xq[i].nowed; k++) if ((const void *)g_xq[i].owed[k].s == s) { if (q) *q = g_xq[i].q; return 1; } return 0; }
 int nvn_be_xq_owed(const void *s, void **q) { pthread_mutex_lock(&g_xq_mu); int r = xq_owed_locked(s, q); pthread_mutex_unlock(&g_xq_mu); return r; }
 // SyncWait on an owed fence: wait up to ns for it to be published; 1 = published
 int nvn_be_xq_owed_wait(const void *s, uint64_t ns) {
-    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); uint64_t t = (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec + ns; ts.tv_sec = (time_t)(t / 1000000000ull); ts.tv_nsec = (long)(t % 1000000000ull);
+    const uint64_t dl = mono_now_ns() + ns;   // 单调钟（mono_wait.h）
     pthread_mutex_lock(&g_xq_mu); int r = 0;
-    while ((r = !xq_owed_locked(s, NULL)) == 0) if (pthread_cond_timedwait(&g_xq_cv, &g_xq_mu, &ts)) { r = !xq_owed_locked(s, NULL); break; }
+    while ((r = !xq_owed_locked(s, NULL)) == 0) if (mono_cond_wait_until(&g_xq_cv, &g_xq_mu, dl)) { r = !xq_owed_locked(s, NULL); break; }
     pthread_mutex_unlock(&g_xq_mu); return r;
 }
 // QueueWaitSync(q, s) with s owed by owner: q's later submissions go behind owner's parked work

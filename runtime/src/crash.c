@@ -5,6 +5,7 @@
 #include "../../platform/plat.h"
 #include <signal.h>
 #include <dlfcn.h>
+#include "s2a_funcstart.h"   // 地址越过最近有名符号时找真正所在的无符号函数（12-21 treg_sweep_gone+0x7b0 之鉴）
 #include <sys/ucontext.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -29,7 +30,9 @@ static void where(uint64_t a, char *b, size_t n) {   // 地址 → 「模块+偏
         snprintf(b, n, "%s%s%#llx%s", m->name, off < 0 ? "-" : "+", (unsigned long long)(off < 0 ? -off : off), patch ? "（补丁区）" : "");
         return;
     }
-    Dl_info di; if (dladdr((void *)a, &di) && di.dli_sname) { snprintf(b, n, "%s+%#llx（宿主）", di.dli_sname, (unsigned long long)(a - (uint64_t)di.dli_saddr)); return; }
+    Dl_info di; uintptr_t fs; int ok = dladdr((void *)a, &di) != 0;
+    if (ok && s2a_func_unnamed(&di, (uintptr_t)a, &fs)) { s2a_func_unnamed_text(&di, (uintptr_t)a, fs, "宿主", b, n); return; }   // 不在 dladdr 给的有名函数里：标真正所在函数
+    if (ok && di.dli_sname) { snprintf(b, n, "%s+%#llx（宿主）", di.dli_sname, (unsigned long long)(a - (uint64_t)di.dli_saddr)); return; }
     snprintf(b, n, "%#llx", (unsigned long long)a);
 }
 void s2a_where(uint64_t a, char *b, size_t n) { where(a, b, n); }
@@ -244,8 +247,9 @@ static void android_sigabrt_scan(const ucontext_t *context) {
         Dl_info di;
         if (!dladdr((void *)(uintptr_t)v, &di) || !di.dli_fname || !di.dli_fbase) continue;
         const char *base = strrchr(di.dli_fname, '/'); base = base ? base + 1 : di.dli_fname;
+        char fn[96]; const char *nm = s2a_func_name(&di, (uintptr_t)v, fn, sizeof fn, NULL);   // 越过最近有名符号时给真正所在的无符号函数
         LOG("[s2a] abort 栈扫描 sp+%#zx: %s+%#llx %s", i * 8, base, (unsigned long long)(v - (uint64_t)(uintptr_t)di.dli_fbase),
-            di.dli_sname ? di.dli_sname : "");
+            nm ? nm : "");
         shown++;
     }
 #else
@@ -262,10 +266,11 @@ static void android_crash_fatal(int sig, siginfo_t *si, const ucontext_t *contex
 }
 static _Atomic uint64_t g_sp_unaligned;   // 替游戏模拟的「栈指针未对齐」读写条数（收局汇总报，s2a_sp_unaligned_count；同苹果段）
 uint64_t s2a_sp_unaligned_count(void) { return atomic_load(&g_sp_unaligned); }
-static void on_crash(int sig, siginfo_t *si, void *context) {
+// 我们自己能认领的信号（brk 兜底点、替游戏模拟的读写、写跟踪 / 直连缺页、切栈桩拷参越界）：1 = 已处理，返回后重执行；0 = 不是我们的
+static int android_claim(int sig, siginfo_t *si, void *context) {
     ucontext_t *u = context;
     // 双补丁岛 brk 兜底点（traps.c）：两岛都够不着的必改点，按原语义模拟后 pc += 4
-    if (sig == SIGTRAP && s2a_trap_brk && s2a_trap_brk(context)) return;
+    if (sig == SIGTRAP && s2a_trap_brk && s2a_trap_brk(context)) return 1;
     // 栈指针未对齐（ESR 类别 0x26）：Switch 不查、安卓内核查，替游戏做这一条读写（emul_sp.c 安卓段）。范围同苹果：
     //   游戏代码（含补丁区）+ 系统调用门进出两头（entry.S [sw_gate, sw_gate_end) 用客体 sp 借 32 字节）
     if (sig == SIGBUS) {
@@ -275,7 +280,7 @@ static void on_crash(int sig, siginfo_t *si, void *context) {
             uint64_t pc0 = (uint64_t)u->uc_mcontext.pc;
             int gate = pc0 >= (uint64_t)(uintptr_t)sw_gate && pc0 < (uint64_t)(uintptr_t)sw_gate_end;
             if ((gate || module_of((void *)(uintptr_t)pc0)) && s2a_emul_sp_unaligned(context)) {
-                atomic_fetch_add_explicit(&g_sp_unaligned, 1, memory_order_relaxed); return;
+                atomic_fetch_add_explicit(&g_sp_unaligned, 1, memory_order_relaxed); return 1;
             }
         }
     }
@@ -284,18 +289,27 @@ static void on_crash(int sig, siginfo_t *si, void *context) {
         if (s2a_android_fault_esr(context, &write)) {
             // Preserve the incoming direct-mode hook; no provider means zero.
             int s2a_direct_fault(void *, int, void *);
-            if (s2a_direct_fault(si->si_addr, write, context)) return;
+            if (s2a_direct_fault(si->si_addr, write, context)) return 1;
         }
     }
     int guest = (sig == SIGBUS || sig == SIGSEGV) && module_of((void *)(uintptr_t)u->uc_mcontext.pc) != NULL;
     int handled = s2a_android_fault_handle(sig, si->si_addr, context, guest);
-    if (handled == 1) return;
+    if (handled == 1) return 1;
     // 切栈桩拷栈参数越过栈顶读到不可读页（D-PNN6，同苹果段）：没人认领时参数已拷完，改 pc 到拷完处照常调用
-    if ((sig == SIGBUS || sig == SIGSEGV) && handled == 0 && sw_xstack_argcopy_cut && sw_xstack_argcopy_cut((uint64_t *)&u->uc_mcontext.pc)) return;
+    if ((sig == SIGBUS || sig == SIGSEGV) && handled == 0 && sw_xstack_argcopy_cut && sw_xstack_argcopy_cut((uint64_t *)&u->uc_mcontext.pc)) return 1;
     // Zero is unclaimed; negative means a required readback could not safely
     // run. Neither may fall back to tracker unprotect and return to guest.
-    android_crash_fatal(sig, si, u);
+    return 0;
 }
+static void on_crash(int sig, siginfo_t *si, void *context) {
+    if (android_claim(sig, si, context)) return;
+    android_crash_fatal(sig, si, (ucontext_t *)context);
+}
+// 平台信号链挂点：有的平台在 sigaction 装的处理函数之前，先跑自己登记的一串处理函数（系统崩溃收集器等）。
+//   它们对每一次缺页都先处理一遍（抓栈、写崩溃记录、写系统日志），而写跟踪 / 读时等 / 缺页自检的缺页都是我们故意制造、随后接住的。
+//   平台层提供 s2a_platform_fault_chain_install 时，把认领函数交给它登记到链的最前面：认领了返回非 0、链到此为止；
+//   认领不了返回 0，链上其余处理函数照常记录真崩溃，再到 on_crash 走致命路径。没有提供就照旧（只有 sigaction 这一层）。
+void s2a_platform_fault_chain_install(int (*claim)(int sig, siginfo_t *si, void *context)) __attribute__((weak));
 static void android_install(void) {
     s2a_fatal_in_module = s2a_rr_in_module;   // 寄存器原始内存一段：排除游戏模块地址、且只在 pc 落在游戏模块时打（crash_android_fatal.inc）
     s2a_fatal_guest_pc = s2a_rr_in_module;
@@ -305,6 +319,7 @@ static void android_install(void) {
         int error = plat_fault_install(s2a_android_fatal_signals[i], on_crash, PLAT_FAULT_ONSTACK);
         if (error) { android_install_error = error; return; }
     }
+    if (s2a_platform_fault_chain_install) s2a_platform_fault_chain_install(android_claim);   // 只认领 SIGSEGV / SIGBUS / SIGTRAP（android_claim）
     atomic_store_explicit(&android_installed, 1, memory_order_release);
 }
 int s2a_android_fault_dispatch_installed(void) {
@@ -444,6 +459,7 @@ static void null_jump_note(ucontext_t *uc) {
 int s2a_va_short_last(uint64_t fa, int *num, uint64_t *a, uint64_t *n, uint64_t *count) __attribute__((weak));
 uint64_t s2a_guest_x18_now(void) __attribute__((weak));   // thread.c
 int s2a_phys_unmap_hit(uint64_t fa, uint64_t *a, uint64_t *n, uint64_t *back, uint64_t *ago_ms, uint64_t *total) __attribute__((weak));   // svc_mem.c
+int s2a_snap_region_at(uint64_t a, uint64_t *lo, uint64_t *hi, uint32_t *prot) __attribute__((weak));   // snapshot.c（苹果平台；D-CC27 映射对账）
 static void fault_region_note(int sig, siginfo_t *si, ucontext_t *uc) {
     if (sig != SIGBUS && sig != SIGSEGV) return;
     uint64_t fa = (uint64_t)(uintptr_t)si->si_addr, esr = uc->uc_mcontext->__es.__esr; const char *rw = (esr >> 6 & 1) ? "写" : "读";
@@ -458,6 +474,11 @@ static void fault_region_note(int sig, siginfo_t *si, ucontext_t *uc) {
             LOG("出事地址 %#llx 在游戏自己解除的物理映射段里：倒数第 %llu 次 UnmapPhysicalMemory %#llx +%#llx（%llu ms 前；本局共解除 %llu 次）——游戏拿着已释放内存的指针",
                 (unsigned long long)fa, (unsigned long long)back, (unsigned long long)a, (unsigned long long)n, (unsigned long long)ago, (unsigned long long)total);
         else if (s2a_phys_unmap_hit) LOG("出事地址 %#llx 不在最近 %llu 次 UnmapPhysicalMemory 的段里（本局共解除 %llu 次）", (unsigned long long)fa, (unsigned long long)(total < 32 ? total : 32), (unsigned long long)total); }
+    {   // 恢复局：出事地址在快照那一刻是什么（D-CC27：恢复后 128 MB 块从没打开、游戏读它 SIGBUS，定不了是恢复漏开还是指针本身不对）
+        uint64_t lo = 0, hi = 0; uint32_t p = 0; int k = s2a_snap_region_at ? s2a_snap_region_at(fa, &lo, &hi, &p) : -1;
+        if (k == 1) LOG("【红】出事地址 %#llx 快照时能访问：落在快照时的块 [%#llx, %#llx) 权限 %c%c%c——恢复没把它照原样打开", (unsigned long long)fa, (unsigned long long)lo,
+                        (unsigned long long)hi, p & VM_PROT_READ ? 'r' : '-', p & VM_PROT_WRITE ? 'w' : '-', p & VM_PROT_EXECUTE ? 'x' : '-');
+        else if (k == 0) LOG("出事地址 %#llx 快照时也不能访问（不在快照时的可访问块里）：不是恢复漏开，指针本身指错了地方", (unsigned long long)fa); }
     // 游戏的 x18 在线程槽里（iOS 不许用 x18，补丁区转接代码从槽里取、用完写回）：补丁区里崩时出事指针常是它（诊断#ff9a04）
     if (s2a_guest_x18_now) LOG("游戏 x18（线程槽）= %#llx", (unsigned long long)s2a_guest_x18_now());
     vm_address_t r = (vm_address_t)fa; vm_size_t sz = 0; natural_t depth = 0; vm_region_submap_info_data_64_t info; mach_msg_type_number_t cnt;

@@ -296,8 +296,8 @@ class TwoPieceTests(unittest.TestCase):
         runs = []
         events = {}
 
-        def run(cmd, log, env=None, cwd=None, on_line=None):
-            runs.append(dict(cmd=[str(x) for x in cmd], env=dict(env or {}), on_line=on_line))
+        def run(cmd, log, env=None, cwd=None, on_line=None, ok_codes=(0,)):
+            runs.append(dict(cmd=[str(x) for x in cmd], env=dict(env or {}), on_line=on_line, ok_codes=tuple(ok_codes)))
             out = Path(str(cmd[cmd.index("--out") + 1]))
             delivery = out / self.package.DELIVERY
             made = self.base / "made"
@@ -316,10 +316,10 @@ class TwoPieceTests(unittest.TestCase):
                                   fonts_dir=lambda: self.base, env=lambda: {"PATH": os.defpath}, run=run, runs=runs, events=events)
         return c
 
-    def build(self, c, module=None, **kw):
+    def build(self, c, module=None, packages=(), **kw):
         import library
         import core
-        with mock.patch.object(library, "require_game"), mock.patch.object(library, "selected_packages", return_value=[]), \
+        with mock.patch.object(library, "require_game"), mock.patch.object(library, "selected_packages", return_value=list(packages)), \
                 self.shared_extract(), \
                 mock.patch("host_update.engine_compat", return_value=dict(hostAbi=3, dmshChain="c1")), \
                 mock.patch.object(core, "packed_by", return_value={"packed_by_version": "v0.7.0", "packed_by_build": "abcdef012"}), \
@@ -353,6 +353,12 @@ class TwoPieceTests(unittest.TestCase):
         self.build(c, on_line=sink)
         self.assertIs(c.runs[-1]["on_line"], sink)
 
+    def test_tool_error_exit_counts_as_built(self):
+        """12-21：一键出包退 5 = 包已出好、直连库工具出错（内部按失败计）；作业层当出成，调一键出包放行 5（本机这一支；另一支同一行写法）"""
+        c = self.context()
+        self.build(c, self.adapter)
+        self.assertEqual(c.runs[-1]["ok_codes"], (0, 5))
+
     def test_negative_control_on_line_dropped_is_caught(self):
         print('【负对照开始】', flush=True)   # 按设计红的反证输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
         self.addCleanup(print, '【负对照结束】', flush=True)
@@ -369,7 +375,7 @@ class TwoPieceTests(unittest.TestCase):
         """一键出包非 0 退出：替身照 core.run 的样子把输出写进日志、抛 tool_exit（原因原文 = 红行）"""
         c = self.context()
 
-        def run(cmd, log, env=None, cwd=None, on_line=None):
+        def run(cmd, log, env=None, cwd=None, on_line=None, ok_codes=(0,)):
             Path(log).write_text("[13:55:02] 开始：安卓出包\n" + tail + "\n", encoding="utf-8")
             import core
             raise core.Failure("打安卓包失败（退出码 1）：" + tail.splitlines()[-1], code="tool_exit")
@@ -405,7 +411,7 @@ class TwoPieceTests(unittest.TestCase):
         self.red = "【红】编排中止：[WinError 1] Invalid function."
         self.stack = '  File "pack/orch/roots.py", line 120, in _junction\n'
 
-        def run(cmd, log, env=None, cwd=None, on_line=None):
+        def run(cmd, log, env=None, cwd=None, on_line=None, ok_codes=(0,)):
             out = Path(str(cmd[cmd.index("--out") + 1]))
             (out / "roots" / ".failed").mkdir(parents=True)
             (out / "light.log").write_text(self.stack + self.red + "\n", encoding="utf-8")
@@ -483,6 +489,64 @@ class TwoPieceTests(unittest.TestCase):
         # 负对照 3：交付目录没清 / 文件夹里多出别的东西 → 「只两个文件」红
         (self.library / "Android" / GID / "game.apk").write_bytes(b"old")
         self.assertTrue(two_piece_problems(self.library / "Android" / GID))
+
+    def test_multi_program_sources_reach_oneclick(self):
+        """多程序合集（#3254）：共用解包目录只有序号 0，其余序号要一键出包从原件解——原件同 iPhone 出包（ipa.py）一并交下去：
+        Windows / Linux 跟在 oneclick_win 参数后、带 --title-id；Mac 软链进临时目录经 S2A_SUBPROGRAM_SOURCES，出包结束删掉。
+        期望手写：两份选中原件 a.xci / b.nsp；12-15 真机出包前这两条都没给，多程序款报「原件没一起给」"""
+        import library
+        src = self.base / "src"
+        src.mkdir()
+        files = {"aa": src / "a.xci", "bb": src / "b.nsp"}
+        for f in files.values():
+            f.write_bytes(b"x")
+        packages = [dict(sha256=k, path=str(v)) for k, v in files.items()]
+        def attempt(module, platform_name):
+            c = self.context()
+            seen = {}
+            inner = c.run
+            def run(cmd, log, env=None, cwd=None, on_line=None, ok_codes=(0,)):
+                stage = (env or {}).get("S2A_SUBPROGRAM_SOURCES")
+                if stage:
+                    seen["stage"] = stage
+                    seen["entries"] = sorted(os.readlink(Path(stage) / n) for n in os.listdir(stage))
+                inner(cmd, log, env=env, cwd=cwd, on_line=on_line, ok_codes=ok_codes)
+            c.run = run
+            with mock.patch.object(library, "source_path", side_effect=lambda _c, p: Path(p["path"])), \
+                    mock.patch.object(module.sys, "platform", platform_name), \
+                    mock.patch.object(module, "deliver", return_value=(Path(os.devnull), Path(os.devnull))):
+                self.build(c, module, packages=packages)
+            return c, seen
+        if os.name != "nt":   # Mac 分支（os.name 为 nt 时一律走 Windows 分支）
+            c, seen = attempt(self.adapter, "darwin")
+            self.assertEqual(seen.get("entries"), sorted(str(f) for f in files.values()))
+            self.assertFalse(Path(seen["stage"]).exists(), "原件临时目录出包结束即清")
+            self.assertNotIn(str(src / "a.xci"), c.runs[0]["cmd"])
+            shutil.rmtree(self.library / "Android" / GID, ignore_errors=True)
+        c, seen = attempt(self.adapter, "linux")
+        cmd = c.runs[0]["cmd"]
+        self.assertEqual(cmd[-2:], [str(files["aa"]), str(files["bb"])])
+        self.assertEqual(cmd[cmd.index("--title-id") + 1], GID)
+        self.assertNotIn("stage", seen)
+        # 负对照：恢复成改前（两条都不给）→ 原件到不了一键出包
+        print('【负对照开始】', flush=True)   # 按设计红的反证输出不进门禁红步摘要（tools/test_wired_lint.py 负对照标记）
+        self.addCleanup(print, '【负对照结束】', flush=True)
+        text = Path(self.adapter.__file__).read_text(encoding="utf-8")
+        for old_line in ("                    env['S2A_SUBPROGRAM_SOURCES'] = str(source_stage)\n",
+                         "                           '--events', events, *(['--title-id', gid] if gid else []), *sources], log, env=env, cwd=c.engine, ok_codes=ONECLICK_OK, on_line=on_line)\n"):
+            self.assertEqual(text.count(old_line), 1)
+        text = text.replace("                    env['S2A_SUBPROGRAM_SOURCES'] = str(source_stage)\n", "")
+        text = text.replace("'--events', events, *(['--title-id', gid] if gid else []), *sources], log", "'--events', events], log")
+        old = types.ModuleType("adapter_without_sources")
+        old.__file__ = self.adapter.__file__
+        exec(compile(text, self.adapter.__file__, "exec"), old.__dict__)
+        shutil.rmtree(self.library / "Android" / GID, ignore_errors=True)
+        c, seen = attempt(old, "linux")
+        self.assertNotIn(str(files["aa"]), c.runs[0]["cmd"])
+        if os.name != "nt":
+            shutil.rmtree(self.library / "Android" / GID, ignore_errors=True)
+            c, seen = attempt(old, "darwin")
+            self.assertNotIn("entries", seen)
 
     def test_packaged_build_needs_no_dotnet_sdk(self):
         """随包模式（请求带 engineBundle）、本机没有 .NET SDK：不报 dotnet_sdk_missing，子进程环境也不塞 DOTNET / DOTNET_ROOT"""
@@ -648,9 +712,24 @@ class ResumablePushTests(unittest.TestCase):
         self.calls = []
         self.dead = None         # exec-in 累计收满这么多字节后再也写不进去、也不报错（#3175 玩家的样子）
         self.sync_ok = True      # adb push 这条路通不通（接到 .part 上的字节也计进 sent）
+        self.direct_corrupt = False   # 整文件直接 push 到 .part 时写坏首字节（验证失败要回落分块修复）
         self.append_error = ""   # 手机上往 .part 接的那条 cat 报的错
         self.chunk = mock.patch.object(android_export, "PUSH_CHUNK", 1 << 20)
         self.chunk.start(); self.addCleanup(self.chunk.stop)
+        self.channel_patch = mock.patch.object(android_export, "choose_push_channel", return_value=("SER1", "exec-in"))
+        self.channel = self.channel_patch.start(); self.addCleanup(self.channel_patch.stop)
+        # 旧的分块 / 续传 / 坏块用例默认走 push_resumable（direct 返回回落）；直接流式用例自己把 direct_enabled 置真
+        self.direct_enabled = False
+        self._real_push_direct = android_export.push_direct
+        self.direct_mode = "push"
+        def direct_route(*a, **kw):
+            if not self.direct_enabled:
+                return android_export._FALLBACK
+            if self.direct_mode == "exec-in":
+                kw["method"] = "exec-in"
+            return self._real_push_direct(*a, **kw)
+        self.direct_patch = mock.patch.object(android_export, "push_direct", side_effect=direct_route)
+        self.direct_patch.start(); self.addCleanup(self.direct_patch.stop)
         self.clock = 1000.0      # 假钟：只有 sleep 让它走，等多久不用真等
         for name, fake in (("sleep", self.fake_sleep), ("monotonic", lambda: self.clock)):
             p = mock.patch.object(android_export.time, name, side_effect=fake)
@@ -685,7 +764,10 @@ class ResumablePushTests(unittest.TestCase):
         if verb == "push":
             if not self.sync_ok:
                 return mock.Mock(returncode=1, stdout="", stderr=self.cut_text)
-            self.fs[cmd[5]] = bytearray(Path(cmd[4]).read_bytes())
+            data = bytearray(Path(cmd[4]).read_bytes())
+            if self.direct_corrupt and cmd[5].endswith(".part") and data:
+                data[0] ^= 0xff
+            self.fs[cmd[5]] = data
             return mock.Mock(returncode=0, stdout="1 file pushed\n", stderr="")
         assert verb == "shell", cmd
         line = " ".join(cmd[4:])
@@ -728,6 +810,9 @@ class ResumablePushTests(unittest.TestCase):
             assert opt["bs"] == "1048576" and argv[4:7] == ["|", "head", "-c"] and argv[8:] == ["|", "sha256sum"], line
             off, n = int(opt["skip"]) << 20, int(argv[7])
             out = self.hashlib.sha256(bytes(self.fs.get(opt["if"], b"")[off:off + n])).hexdigest() + "  -\n"
+        elif argv[0] == "sha256sum":   # 整文件校验（直接推送路径）
+            data = bytes(self.fs.get(argv[1], b""))
+            out = self.hashlib.sha256(data).hexdigest() + "  " + argv[-1] + "\n"
         elif argv[0] == "truncate":   # truncate -s N 路径
             assert argv[1] == "-s", line
             del self.fs[argv[3]][int(argv[2]):]
@@ -745,10 +830,12 @@ class ResumablePushTests(unittest.TestCase):
     def fake_popen(self, cmd, **kw):
         import shlex
         cmd = [str(x) for x in cmd]
-        if cmd[3] == "push":   # adb_watch 起的：输出写进给它的文件
-            r = self.fake_run(cmd)
-            kw["stdout"].write((r.stdout + r.stderr).encode())
-            return mock.Mock(returncode=r.returncode, wait=lambda timeout=None: r.returncode, poll=lambda: r.returncode)
+        if cmd[3] == "push":   # adb_watch 起的 / 直接推送：输出写进给它的文件
+            if kw.get("stdout") is not None and hasattr(kw["stdout"], "write"):
+                r = self.fake_run(cmd)
+                kw["stdout"].write((r.stdout + r.stderr).encode())
+                return mock.Mock(returncode=r.returncode, wait=lambda timeout=None: r.returncode, poll=lambda: r.returncode)
+            return mock.Mock(returncode=1, wait=lambda timeout=None: 1, poll=lambda: 1, kill=lambda: None)
         assert cmd[3] == "exec-in", cmd
         # 照手机 sh 认原串：重定向符必须是没加引号的 >>（'>>' 在 sh 里是文件名，cat 会去读它、什么也不写）；exec-in 不回传远端退出码
         raw = cmd[4]
@@ -848,6 +935,80 @@ class ResumablePushTests(unittest.TestCase):
         self.assert_landed()
         self.assertEqual(self.sent, 3_700_000)
         self.assertEqual(self.calls[-1], "shell:monkey")
+
+    def test_auto_selected_push_method_is_used(self):
+        # 自动测速选了 adb push：正常路径整文件直接推 .part + 推送后哈希校验，不再分块走 exec-in，落地后拉起 App
+        self.channel.return_value = ("SER1", "push")
+        self.direct_enabled = True
+        self.push()
+        self.assert_landed()
+        self.assertEqual(self.calls.count("exec-in"), 0)
+        self.assertEqual(self.calls.count("shell:sha256sum"), 2)
+        self.assertEqual(self.calls.count("push"), 2)
+
+    def test_auto_selected_exec_in_streams_in_bounded_segments(self):
+        # 自动测速选了 exec-in：直推分段，每段一条 exec-in、最多一个块大小（#3236 真机：一条流整份写 20.8 GB 手机报 I/O error）；
+        # 段间不核 sha（不用 dd），整份推完两端各核一次。段数按文件大小直接算：3 000 000 → 3 段、700 000 → 1 段（块 1 MiB）
+        self.channel.return_value = ("SER1", "exec-in")
+        self.direct_enabled = True
+        self.direct_mode = "exec-in"
+        self.push()
+        self.assert_landed()
+        self.assertEqual(self.calls.count("exec-in"), 4)
+        self.assertEqual(self.sent, 3_700_000)
+        self.assertEqual(self.calls.count("shell:sha256sum"), 2)
+        self.assertEqual(self.calls.count("shell:dd"), 0)
+
+    def test_direct_exec_in_segment_cut_falls_back_to_chunk_resume(self):
+        # 第一段写到 100 000 字节就断、手机上不再变大：直推放弃，分块续传从手机上已有的大小接着推，不重送
+        self.channel.return_value = ("SER1", "exec-in")
+        self.direct_enabled = True
+        self.direct_mode = "exec-in"
+        self.drops = [100_000]
+        self.push()
+        self.assert_landed()
+        self.assertEqual(self.sent, 3_700_000)
+
+    def test_direct_exec_in_hash_mismatch_falls_back_to_chunk_repair(self):
+        # 段里有一个字节写坏、大小照对：收尾整文件 sha 对不上 → 分块续传逐块核出坏块重推
+        self.channel.return_value = ("SER1", "exec-in")
+        self.direct_enabled = True
+        self.direct_mode = "exec-in"
+        self.flips = [5]
+        self.push()
+        self.assert_landed()
+        self.assertGreater(self.calls.count("shell:dd"), 0)
+
+    def test_leftover_part_with_space_in_name_is_recognised(self):
+        # 包名带空格（玩家的包名常这样）、手机上留着上一次推满的 .part：直推要认出残留、一个字节不追加，交分块续传处理。
+        # #3236 真机：文件夹列表按空白切词，名字被切成两半认不出，在整份残留后面又追加了一整份
+        img = self.tmp / "名 字.img"
+        img.write_bytes(self.img.read_bytes())
+        part = self.part_name(img)
+        self.fs[part] = bytearray(img.read_bytes())
+        with mock.patch.object(android_export.subprocess, "run", side_effect=self.fake_run), \
+                mock.patch.object(android_export.subprocess, "Popen", side_effect=self.fake_popen):
+            got = self._real_push_direct("adb", "SER1", img, f"{self.INBOX}/{img.name}", method="exec-in")
+        self.assertIs(got, android_export._FALLBACK)
+        self.assertEqual(self.calls.count("exec-in"), 0)
+        self.assertEqual(bytes(self.fs[part]), img.read_bytes())
+
+    def test_direct_push_with_existing_part_falls_back_to_resume(self):
+        have = self.img.read_bytes()[:500_000]
+        self.fs[self.part_name(self.img)] = bytearray(have)
+        self.channel.return_value = ("SER1", "push")
+        self.direct_enabled = True
+        self.push()
+        self.assert_landed()
+        self.assertEqual(self.sent, 3_000_000 - 500_000)   # 只有 .img 走分块续传；.s2arm 仍走直接推送
+
+    def test_direct_push_hash_mismatch_falls_back_to_chunk_repair(self):
+        self.direct_corrupt = True
+        self.channel.return_value = ("SER1", "push")
+        self.direct_enabled = True
+        self.push()
+        self.assert_landed()
+        self.assertGreater(self.sent, 0)
 
     def test_drop_mid_chunk_resumes_without_resending(self):
         # 第 1 块收 300 000 字节就断（有进展：直接接着送）；第 3 次一个字节没进（等设备重连再试）；第 4 次断在 10 字节
@@ -1109,6 +1270,66 @@ class ResumablePushTests(unittest.TestCase):
         self.assertTrue(any("重新传" in x for x in self.said), self.said)   # 进度会退回去，界面要说清
 
 
+class PushChannelTests(unittest.TestCase):
+    """自动选最快推送通道：同一台手机的 USB / 无线两条 adb 传输都测，每条传输上 exec-in 与 adb push 两种推法都测，
+    用实测耗时选最快的；读不到硬件号、探测失败、小文件都回退原序列号 + exec-in，不拦截推送。"""
+    def setUp(self):
+        import tempfile
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup)
+        self.src = Path(t.name) / "game.img"
+        self.src.write_bytes(b"x" * 64)
+
+    def test_dual_transport_and_method_pick_measured_fastest(self):
+        times = {("USB", False): 0.30, ("USB", True): 0.50, ("WIFI", False): 0.80, ("WIFI", True): 0.20}
+        with mock.patch.object(android_export, "PUSH_PROBE", 64), mock.patch.object(android_export, "PUSH_PROBE_MIN", 1), \
+                mock.patch.object(android_export, "_candidate_transports", return_value=["USB", "WIFI"]), \
+                mock.patch.object(android_export, "_probe_upload", side_effect=lambda a, s, l, p, sync: times[(s, sync)]), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(android_export.choose_push_channel("adb", "USB", self.src), ("WIFI", "push"))
+        times = {("USB", False): 0.20, ("USB", True): 0.90, ("WIFI", False): 0.80, ("WIFI", True): 0.70}
+        with mock.patch.object(android_export, "PUSH_PROBE", 64), mock.patch.object(android_export, "PUSH_PROBE_MIN", 1), \
+                mock.patch.object(android_export, "_candidate_transports", return_value=["USB", "WIFI"]), \
+                mock.patch.object(android_export, "_probe_upload", side_effect=lambda a, s, l, p, sync: times[(s, sync)]), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(android_export.choose_push_channel("adb", "USB", self.src), ("USB", "exec-in"))
+
+    def test_probe_failure_falls_back_to_original_exec_in(self):
+        with mock.patch.object(android_export, "PUSH_PROBE", 64), mock.patch.object(android_export, "PUSH_PROBE_MIN", 1), \
+                mock.patch.object(android_export, "_candidate_transports", return_value=["SER1"]), \
+                mock.patch.object(android_export, "_probe_upload", return_value=None):
+            self.assertEqual(android_export.choose_push_channel("adb", "SER1", self.src), ("SER1", "exec-in"))
+        with mock.patch.object(android_export, "PUSH_PROBE", 4096), mock.patch.object(android_export, "PUSH_PROBE_MIN", 1 << 20):
+            self.assertEqual(android_export.choose_push_channel("adb", "SER1", self.src), ("SER1", "exec-in"))
+
+    def test_candidate_transports_keeps_only_same_hardware_id(self):
+        devices = [dict(serial="USB", state="device"), dict(serial="WIFI", state="device"), dict(serial="OTHER", state="device")]
+        ids = {"USB": "PHONE1", "WIFI": "PHONE1", "OTHER": "PHONE2"}
+        with mock.patch.object(android_export, "list_devices", return_value=devices), \
+                mock.patch.object(android_export, "_hardware_id", side_effect=lambda a, s: ids.get(s)):
+            self.assertEqual(android_export._candidate_transports("adb", "USB"), ["USB", "WIFI"])
+            self.assertEqual(android_export._candidate_transports("adb", "MISSING"), ["MISSING"])
+            ids["WIFI"] = "PHONE2"
+            self.assertEqual(android_export._candidate_transports("adb", "USB"), ["USB"])
+
+    def test_hardware_id_uses_standard_getprop_and_skips_placeholders(self):
+        answers = iter([(0, "unknown\n"), (0, "ABC123\n")])
+        with mock.patch.object(android_export, "_adb", side_effect=lambda *a, **k: next(answers)):
+            self.assertEqual(android_export._hardware_id("adb", "S"), "ABC123")
+        with mock.patch.object(android_export, "_adb", return_value=(0, "0123456789abcdef\n")):
+            self.assertIsNone(android_export._hardware_id("adb", "S"))
+
+    def test_probe_file_is_incompressible(self):
+        # adb push 可能压缩传输：试探文件若是重复字节会把 push 测得虚快（8 MiB 重复 0.25 s / 随机 1.15 s），必须用不可压缩数据
+        import zlib
+        path = android_export._write_probe_file(64 << 10)
+        try:
+            data = path.read_bytes()
+        finally:
+            path.unlink()
+        self.assertEqual(len(data), 64 << 10)
+        self.assertGreater(len(zlib.compress(data)), (64 << 10) * 0.9)
+
+
 @unittest.skipIf(os.name == "nt", "替身用 sh 执行手机上那条命令")
 class PushOverRealPipeTests(unittest.TestCase):
     """推送真起子进程：替身 adb 把手机上那条写入原样交给真 sh（路径换到临时目录），别的几条自己答"""
@@ -1123,6 +1344,7 @@ if verb == "exec-in":
     if os.environ.get("STUCK") and not os.path.exists(mark):
         open(mark, "w").close()
         time.sleep(120)      # 一个字节都不收
+        open(root + "/woke", "w").close(); sys.exit(1)   # 没被停掉、自己醒了：留记号给判据，这条不写
     sys.exit(subprocess.call(["sh", "-c", here(cmd)], stdout=subprocess.DEVNULL))
 if verb == "push": sys.exit(subprocess.call(["cp", sys.argv[4], here(sys.argv[5])]))
 if cmd.startswith("cat ") and " >> " in cmd: sys.exit(subprocess.call(["sh", "-c", here(cmd)]))
@@ -1143,20 +1365,23 @@ else: sys.exit(subprocess.call(["sh", "-c", here(cmd)]))
         self.adb = self.d / "adb"; self.adb.write_text(self.STUB % sys.executable); self.adb.chmod(0o755)
         self.src = self.d / "game.img"; self.src.write_bytes(bytes(i * 7 % 251 for i in range(2_500_000)))
 
-    def go(self, **env):
+    def go(self, quiet=6, **env):
         import time
         with mock.patch.dict(os.environ, dict(PHONE=str(self.d / "phone"), **env)), mock.patch.object(android_export, "PUSH_CHUNK", 1 << 20), \
                 mock.patch.object(android_export, "FEED_QUIET", 1.5), mock.patch.object(android_export, "PUSH_RETRY", 0.1), \
-                mock.patch.object(android_export, "QUIET", 6):
+                mock.patch.object(android_export, "QUIET", quiet):
             t0 = time.monotonic()
             return android_export.push_resumable(self.adb, "S", self.src, "/sdcard/in/game.img"), time.monotonic() - t0
 
     def test_adb_that_stops_taking_data_is_cut_and_resumed(self):
         # 第一条 adb 一个字节都不收：写管道会卡住。期望：到时停掉它、重起一条推完，不等它自己醒（120 秒）
-        text, took = self.go(STUCK="1")
+        # 判据不用墙钟：「被停掉」看它醒没醒（醒了留 woke 记号）。放弃时限 QUIET 放宽到 600 秒：每步都起一个替身进程，
+        # 机器负载高时 6 秒内凑不齐「停掉 → 换路 → 推完」，按 6 秒算会把负载误判成推不动（12-18 gate2 7e52eed577e94b65）
+        text, _ = self.go(quiet=600, STUCK="1")
         self.assertIsNone(text)
+        self.assertTrue((self.d / "phone/stuck").exists())   # 卡住那条真起过
+        self.assertFalse((self.d / "phone/woke").exists())   # 它是被停掉的，不是自己醒过来的
         self.assertEqual((self.inbox / "game.img").read_bytes(), self.src.read_bytes())
-        self.assertLess(took, 60)
 
     def test_error_and_exit_code_come_back_from_the_phone(self):
         # .part 的位置是个文件夹：手机上的写入必定失败。期望：原文里有 sh 的报错和非 0 的退出码
@@ -1237,7 +1462,8 @@ class AdbMissingTests(unittest.TestCase):
 
 class ReuseTests(unittest.TestCase):
     """「推到手机」重推（12-04）：上次出的两件套在、输入与游戏库这一款对得上 → 只推送（adapter.build 不跑）；
-    任一项变了（选中的原件版本、S 级优化开关、出包版本、.img 被动过、记录没了）或这次不推（纯导出）→ 照常整单出。期望按约定手写"""
+    任一项变了（选中的原件版本、S 级优化开关、两件套格式版本、.img 被动过、记录没了）或这次不推（纯导出）→ 照常整单出；
+    只换了启动器版本（出包版本）不算变（#3458：原先每发一版推送都整单重出）。期望按约定手写"""
     GID = "0100000000ABCDEF"
 
     def setUp(self):
@@ -1259,7 +1485,7 @@ class ReuseTests(unittest.TestCase):
         (out / "N.img").write_bytes(b"img %d" % self.builds)
         return dict(target="android", s2arm=str(out / "N.s2arm"), img=str(out / "N.img"), folder=str(out), outputBytes=1)
 
-    def job(self, serial="SER1", sgrade=None, packed=("1.0", "abc")):
+    def job(self, serial="SER1", sgrade=None, packed=("1.0", "abc"), fmt=None):
         from pack.targets.android import adapter
         r = dict(gameId=self.GID)
         if serial:
@@ -1272,6 +1498,7 @@ class ReuseTests(unittest.TestCase):
                 mock.patch.object(android_export, "fetch_adb", return_value="adb"), \
                 mock.patch.object(android_export, "push_to_phone") as push, \
                 mock.patch.object(android_export, "engine_dir", return_value=None), \
+                mock.patch.object(android_export, "PACK_FORMAT", fmt or android_export.PACK_FORMAT), \
                 mock.patch("core.packed_by", return_value=dict(packed_by_version=packed[0], packed_by_build=packed[1])), \
                 mock.patch("library.banner_for_export", lambda c, gid: None), \
                 mock.patch.object(android_export.layout, "path", return_value=Path("/nonexistent/banner.jpg")):
@@ -1299,16 +1526,24 @@ class ReuseTests(unittest.TestCase):
             cases.append((name, self.builds == n + 1 and not r.get("reused")))
         changed("更新版本变了", lambda: self.game["packages"][1].update(version=131072))
         changed("S 级优化取消", sgrade=False)
-        changed("出包版本变了", packed=("1.1", "def"))
         changed(".img 被动过（修改时间变）", lambda: os.utime(self.lib / "Android" / self.GID / "N.img", ns=(1, 1)))
         changed("记录被删", lambda: (self.lib / "Android" / self.GID / android_export.RECEIPT).unlink())
         changed(".s2arm 被删", lambda: (self.lib / "Android" / self.GID / "N.s2arm").unlink())
+        changed("两件套格式版本升了", fmt=android_export.PACK_FORMAT + 1)   # 放最后：之后这条记录的格式号和缺省不同，后面的用例会被它带着重出
         n = self.builds
         self.job(serial=None)
         cases.append(("纯导出（不推）照常出", self.builds == n + 1))
         r, _ = self.job()
         cases.append(("各项回到一致后：又只推送", r.get("reused") is True))
         self.assertEqual([name for name, ok in cases if not ok], [])
+
+    def test_launcher_version_only_reuses(self):
+        """#3458：只换了启动器版本（出包版本字 + 提交号），格式与引擎没变 → 只推送、不重出；记录里出包版本仍是上次出包那一版"""
+        self.job()
+        r, push = self.job(packed=("1.1", "def"))
+        self.assertEqual((self.builds, r.get("reused")), (1, True))
+        rec = json.loads((self.lib / "Android" / self.GID / android_export.RECEIPT).read_text(encoding="utf-8"))
+        self.assertEqual(rec["inputs"]["packedBy"], dict(packed_by_version="1.0", packed_by_build="abc"))
 
     def test_inputs_unavailable_never_reuse(self):
         """取不到输入（游戏库里没这款）→ 不复用、不记"""
@@ -1323,7 +1558,7 @@ class ReuseTests(unittest.TestCase):
 class CatalogStatusTests(unittest.TestCase):
     """游戏库目录的安卓状态（catalog_status，12-05）：没出过 → None；出过 → 两件套路径 + 出包版本 + update 原因码。
     期望按约定手写：原因码只有 game / launcher / engine 三种；两件套被动过 / 删掉 / 记录没了 → None（当没出过）"""
-    SHARED = dict(packedBy=dict(packed_by_version="1.0", packed_by_build="abc"), engine="")
+    SHARED = dict(packedBy=dict(packed_by_version="1.0", packed_by_build="abc"), engine="", packFormat=1, engineFile="")
     GID = ReuseTests.GID
     setUp, tearDown, fake_build, job = ReuseTests.setUp, ReuseTests.tearDown, ReuseTests.fake_build, ReuseTests.job   # 借出包替身，不重跑 ReuseTests 的用例
 
@@ -1348,12 +1583,13 @@ class CatalogStatusTests(unittest.TestCase):
         self.job(serial=None)
         out = self.lib / "Android" / self.GID
         cases = [("不变", self.status(), [])]
-        cases.append(("出包版本变了", self.status(dict(self.SHARED, packedBy=dict(packed_by_version="1.1", packed_by_build="def"))), ["launcher"]))
-        cases.append(("预编引擎变了", self.status(dict(self.SHARED, engine="e" * 64)), ["engine"]))
+        cases.append(("只换启动器版本（#3458）", self.status(dict(self.SHARED, packedBy=dict(packed_by_version="1.1", packed_by_build="def"))), []))
+        cases.append(("两件套格式版本升了", self.status(dict(self.SHARED, packFormat=2)), ["launcher"]))
+        cases.append(("预编引擎身份变了", self.status(dict(self.SHARED, engine=dict(closure="s2a-dc1-" + "e" * 64, vkfp="1"))), ["engine"]))
         cases.append(("共用身份取不到：不判 launcher / engine", self.status(None), []))
         self.game["packages"][1]["version"] = 131072
         cases.append(("更新版本变了", self.status(), ["game"]))
-        cases.append(("三项都变", self.status(dict(packedBy={}, engine="e")), ["game", "launcher", "engine"]))
+        cases.append(("三项都变", self.status(dict(packedBy={}, engine="e", packFormat=2, engineFile="")), ["game", "launcher", "engine"]))
         self.game["packages"][1]["version"] = 65536
         cases.append(("改回来", self.status(), []))
         self.assertEqual([(n, got["update"]) for n, got, want in cases if got is None or got["update"] != want], [])
@@ -1370,6 +1606,103 @@ class CatalogStatusTests(unittest.TestCase):
             act()
             cases.append((name, ok_before and self.status() is None))
         self.assertEqual([n for n, ok in cases if not ok], [])
+
+
+class EngineIdentityTests(unittest.TestCase):
+    """#3458（12-23）：引擎身份按设备端认的两项比——翻译闭包 translatorClosure + 离线 Vulkan 库指纹 vkfp，不按 identity.json 整份哈希；
+    修复前写的旧记录（engine = 整份 sha256）查发布物对照表换算，升级当天旧包不会全被标要更新。
+    期望手写：整份 sha256、闭包、vkfp 都是从发布物（S2Arm-windows-x64.zip / mac/S2Arm.zip）里读出来的值，不调被测表推导"""
+    E84 = dict(closure="s2a-dc1-868eaadda3464e91602f94df70de1b421277947f2a4d4650411c1db1a8724ce0", vkfp="61282dd3af405fa0")
+    SHA = {"v0.8.3": "eca69eb5a5051cd1e70a5cf6afe95fdb86af9b49187f05734ecb24d96b0e1ae5",
+           "v0.8.4": "b14f7c22c7af91101afe7ac586433afba07a8a5a3e5f7a57426341cd0438b92a",
+           "v0.8.5": "951a738be59c23fc381d7423fe7ba69d03b171693d3f4497245e0848c87fa12b",
+           "v0.8.5 Linux": "97f67c1eacec02de4180f18e73b764ec81f7fc58b4d9892186933004eb949819"}
+    GID = ReuseTests.GID
+    setUp, tearDown, fake_build, job = ReuseTests.setUp, ReuseTests.tearDown, ReuseTests.fake_build, ReuseTests.job
+
+    def engine_root(self, mvid, vkfp="61282dd3af405fa0"):
+        """一份引擎：<根>/Binaries/Android/engine/identity.json（只差 moduleVersionId 时闭包相同）+ <根>/Binaries/Prepare/dsh_vklib/.vkfpv"""
+        root = Path(self.tmp.name) / f"eng_{mvid}_{vkfp}"
+        (root / "Binaries" / "Android" / "engine").mkdir(parents=True)
+        (root / "Binaries" / "Prepare" / "dsh_vklib").mkdir(parents=True)
+        (root / "Binaries" / "Android" / "engine" / "identity.json").write_text(
+            json.dumps(dict(schema="s2a-direct-identity-v1", translatorClosure=self.E84["closure"], moduleVersionId=mvid)), encoding="utf-8")
+        (root / "Binaries" / "Prepare" / "dsh_vklib" / ".vkfpv").write_text(vkfp + "\n", encoding="utf-8")
+        return root
+
+    def shared(self, root):
+        c = types.SimpleNamespace(engine=root or ROOT)
+        with mock.patch.object(android_export, "engine_dir", return_value=root / "Binaries" / "Android" / "engine" if root else None), \
+                mock.patch("core.packed_by", return_value=dict(packed_by_version="v0.8.6", packed_by_build="abc")):
+            return android_export.shared_inputs(c)
+
+    def test_build_id_only_is_same_engine(self):
+        """红灯 1：两份引擎只差 moduleVersionId（0.8.4 → 0.8.5 发布物就是这样）→ 引擎身份相同、整份哈希不同；vkfp 变了 → 引擎身份不同"""
+        a, b = self.shared(self.engine_root("825bfcde")), self.shared(self.engine_root("83072ef3"))
+        self.assertEqual((a["engine"], b["engine"]), (self.E84, self.E84))
+        self.assertNotEqual(a["engineFile"], b["engineFile"])
+        self.assertEqual(self.shared(self.engine_root("825bfcde", vkfp="0000000000000001"))["engine"],
+                         dict(self.E84, vkfp="0000000000000001"))
+        self.assertEqual(self.shared(None)["engine"], "", "没带引擎 → 空串（同原先）")
+
+    def legacy(self, engine):
+        """把记录改成修复前的样子：没有 packFormat，engine 是 identity.json 整份 sha256"""
+        self.job(serial=None)
+        f = self.lib / "Android" / self.GID / android_export.RECEIPT
+        rec = json.loads(f.read_text(encoding="utf-8"))
+        rec["inputs"].pop("packFormat")
+        rec["inputs"].update(engine=engine, packedBy=dict(packed_by_version="v0.8.x", packed_by_build="xyz"))
+        f.write_text(json.dumps(rec), encoding="utf-8")
+
+    def test_legacy_receipts(self):
+        """红灯 2：修复前的记录在 0.8.5 引擎（闭包 868e…、vkfp 6128…）下：0.8.4 / 0.8.5 发布物出的不标；0.8.3 出的标 engine；
+        整份哈希等于本机那份（开发构建同一份引擎）不标；表外的哈希标 engine；旧记录都按格式版本 1 算，不标 launcher"""
+        shared = dict(packedBy=dict(packed_by_version="v0.8.6"), engine=self.E84, packFormat=1, engineFile="f" * 64)
+        c = types.SimpleNamespace(library=self.lib)
+        cases = []
+        for name, engine, want in (("0.8.4 发布物", self.SHA["v0.8.4"], []), ("0.8.5 发布物", self.SHA["v0.8.5"], []), ("0.8.5 Linux 发布物", self.SHA["v0.8.5 Linux"], []),
+                                   ("0.8.3 发布物", self.SHA["v0.8.3"], ["engine"]), ("本机同一份引擎", "f" * 64, []),
+                                   ("表外的哈希", "e" * 64, ["engine"])):
+            self.legacy(engine)
+            got = android_export.catalog_status(c, self.game, shared)
+            cases.append((name, got and got["update"], want))
+        self.assertEqual([x for x in cases if x[1] != x[2]], [])
+
+    def test_legacy_receipt_reused_for_push(self):
+        """修复前 0.8.4 出的包、现在 0.8.5 引擎：推到手机直接推，不重出（发布说明「安卓已出好的包不用重出」）；0.8.3 出的照常重出"""
+        now = dict(packedBy=dict(packed_by_version="1.0", packed_by_build="abc"), engine=self.E84, packFormat=1, engineFile="f" * 64)
+        got = []
+        for version in ("v0.8.4", "v0.8.3"):
+            self.legacy(self.SHA[version])
+            n = self.builds
+            with mock.patch.object(android_export, "shared_inputs", return_value=now):
+                r, _ = self.job()
+            got.append((version, self.builds - n, r.get("reused")))
+        self.assertEqual(got, [("v0.8.4", 0, True), ("v0.8.3", 1, None)])
+
+
+class PackFormatGuardTests(unittest.TestCase):
+    """红灯 3·PACK_FORMAT 守门（#3458）：两件套的各个格式号（.img 头格式号、.s2arm 的 format / schema、手机认的 host_abi、宿主读离线库的 dmsh_chain ABI）
+    任一项变了，PACK_FORMAT 必须跟着升，并在这里登记新的一组。期望手写：格式号 1 那一组是 12-23 时各处的值"""
+    FORMATS = {1: dict(img=1, s2arm="s2arm", schema=1, host_abi="android-arm64", chain_abi=1)}
+
+    @staticmethod
+    def current():
+        import inspect
+        import re
+        from pack import img
+        import install
+        from pack.targets.android import adapter
+        sys.path.insert(0, str(ROOT / "translator"))
+        import dmsh_chain
+        schema = re.search(r"\bschema=(\d+)", inspect.getsource(install.write_s2arm))
+        return dict(img=img.FORMAT, s2arm=install.S2ARM_FORMAT, schema=int(schema.group(1)) if schema else None,
+                    host_abi=adapter.HOST_ABI, chain_abi=dmsh_chain.ABI)
+
+    def test_format_numbers_match_pack_format(self):
+        want = self.FORMATS.get(android_export.PACK_FORMAT)
+        self.assertIsNotNone(want, f"PACK_FORMAT={android_export.PACK_FORMAT} 没在 FORMATS 登记")
+        self.assertEqual(self.current(), want, "两件套格式号变了：升 android_export.PACK_FORMAT 并在 FORMATS 登记新的一组（旧包会在游戏库标「要更新」）")
 
 
 class PhoneGamesTests(unittest.TestCase):

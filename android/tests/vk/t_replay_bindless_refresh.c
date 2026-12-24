@@ -30,14 +30,14 @@ static pool_t pool = {.mem = guest, .size = sizeof guest, .flags = NVN_MEMORY_PO
 int rp_tm_on;
 int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_bindless_inc_sync")) return incremental;
+    if (!strcmp(name, "nvk_pool_read_build")) return 0;   // 本夹具的着色器不写已读标记：产品里这种程序（rp_pool_unmarked_note）退回全建，这里直接关
     if (upload_recovery && !strcmp(name, "nvk_tex_byte_equal")) return 1;
     return backend_fixture_flag(name, dflt);
 }
-void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
 uint64_t rp_frame(void) { return segment; }
 uint64_t rp_seg_serial(void) { return segment; }
+int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）
 uint64_t rp_sub_serial(void) { return segment; }
-int rp_buf_gpu_pending(uint64_t addr, uint64_t size) { (void)addr; (void)size; return 0; }
 nvn_gpu_cmd rp_xfer_cmd(uint64_t *sub) { *sub = segment; return active; }
 
 nvn_gpu_rc __real_nvn_gpu_pool_create(const nvn_gpu_pool_desc *, nvn_gpu_pool_table *, nvn_gpu_err *);
@@ -239,7 +239,7 @@ int main(int argc, char **argv) {
         rp_res_reset();
     }
     nvn_gpu_shader_release(shader);
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "backend close %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "backend close %s", err.why);
     CHECK(!s2a_vk_device_destroy(&g_dev, 1), "destroy device");
     printf("bindless-refresh Vulkan enabled=%d failures=%d\n", incremental, g_fail);
     return g_fail ? 1 : 0;

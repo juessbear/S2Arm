@@ -209,6 +209,9 @@ BUILD_ENV_ALLOWED = frozenset({
     'S2A_VULKAN_PROFILE', 'S2A_VULKAN_REFS',
     # 启动器交来的游戏库商店横图（pack/jobs/android_export.py → make_pack 收进包里的 banner.jpg）
     'S2A_ANDROID_BANNER',
+    # 设备端出包（手机 App）没有游戏库取横图这一步（#3151 第 3 项）：package.py 按 S2A_ANDROID_FETCH_BANNER=1 补抓一张写进
+    #   S2A_ANDROID_BANNER，再交给 make_pack 进包；桌面不给这个键（启动器的 library.banner_for_export 自己会取）
+    'S2A_ANDROID_FETCH_BANNER',
     # 社区补丁 / 金手指（出包作业 pack/jobs/patches.prepare 按「S 级优化」勾选给；make_pack.community_patches → pack/orch/stages.community_selection 读，
     #   同苹果改写阶段 pack/stage_rewrite.sh）。原先不在这张表里，作业层查到的补丁到不了安卓改写，包里一份都没有
     'S2A_CPATCH_DIRS', 'S2A_CPATCH', 'S2A_CHEATS_DIRS', 'S2A_COMMUNITY_SELECT',
@@ -466,7 +469,11 @@ def image_pack(img, root, pack, modules, out=None, consume=False, work=None):
     keep = img.KEEP + DERIVED
     rows = [tuple(line.rstrip('\n').split('\t')) for _, line in img.pack_rows(str(pack))]
     out = Path(out) if out else pack / IMAGE
-    img.write(str(root), str(pack), str(out), progress=print, keep=keep, consume=consume, work=str(work) if work else None)
+    # 桌面出包（pack/targets/android/adapter.py）给共用解包目录：RomFS 镜像就是那份 → 写 IMG 时接走（pack/img.py take_romfs，边写边腾），不留第二份；
+    #   手机上一键出包走 --consume，不给这个
+    take = os.environ.get('S2A_IMG_TAKE_ROMFS') or None
+    img.write(str(root), str(pack), str(out), progress=print, keep=keep, consume=consume, work=str(work) if work else None,
+              take=None if consume else take)
     head = img.header(str(out))
     romfs_rows = [r for r in rows if r[0].startswith(('romfs/', 'romfs.')) and not r[0].startswith(img.KEEP)]
     final = list(modules) + [r for r in rows if r not in romfs_rows]
@@ -536,6 +543,49 @@ def temporary_pack(root, out, stage, env):
     return stage / 'pack'
 
 
+def fetch_store_banner(root, env, dest_dir, fetch=None, say=None):
+    """手机出包补取商店横图（#3151 第 3 项）：产物根与启动器都没交横图、且 S2A_ANDROID_FETCH_BANNER=1 时，
+    按 ctl/control.nacp 的应用号取一张商店横图（pack/banner_fetch.py，与游戏库同一套规则 / 门槛）到 dest_dir/banner.jpg，
+    写进 env['S2A_ANDROID_BANNER'] 交给 make_pack 进包（GameLibrary 的封面优先读到它，不再只退回方图标）。
+    横图是锦上添花：取不到打一行黄字、包照常出，不留半成品。→ 落盘 Path / None"""
+    if env.get('S2A_ANDROID_FETCH_BANNER') != '1':
+        return None
+    root = Path(root)
+    given = env.get('S2A_ANDROID_BANNER')
+    if given and Path(given).is_file():
+        return None
+    if (root / 'banner.jpg').is_file():
+        return None
+    say = print if say is None else say
+    try:
+        nacp = (root / 'ctl/control.nacp').read_bytes()
+        title = struct.unpack_from('<Q', nacp, 0x3038)[0] if len(nacp) >= 0x3040 else 0
+    except OSError as error:
+        say(f'🟡 商店横图没取到：读不出 ctl/control.nacp 的应用号（{error}）：包照常出，游戏库只有图标')
+        return None
+    if not title:
+        say('🟡 商店横图没取到：ctl/control.nacp 没有应用号：包照常出，游戏库只有图标')
+        return None
+    dest = Path(dest_dir) / 'banner.jpg'
+    if fetch is None:
+        from pack import banner_fetch
+        fetch = banner_fetch.fetch_banner
+    try:
+        ok, why = fetch(f'{title:016X}', dest)
+    except Exception as error:   # noqa: BLE001 —— 横图是锦上添花，任何失败不挡出包
+        ok, why = False, f'{type(error).__name__}: {error}'
+    if not ok or not dest.is_file():
+        say(f'🟡 商店横图没取到（{why}）：包照常出，游戏库只有图标')
+        try:
+            dest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+    say(f'商店横图：{title:016X} → {dest}（{dest.stat().st_size} 字节）')
+    env['S2A_ANDROID_BANNER'] = str(dest)
+    return dest
+
+
 def package(root, out, engine=None, img_dir=None, consume=False):
     """engine：预编引擎目录（android/tools/engine_template.py 产出，随启动器发版提供），只取里面的 identity.json（通用 App 里直连编译器的构建身份，
     直连描述符绑它）；没给就导出已提交源码现算（开发树）。产出 <out>/android-delivery/：program/（改写模块，手机上落到版本目录 modules/）+
@@ -566,6 +616,7 @@ def package(root, out, engine=None, img_dir=None, consume=False):
                 export_sources(build_source, env)
                 tool = build_source / 'android/tools'
             stage = Path(output_tmp)
+            fetch_store_banner(root, env, Path(build_tmp) / 'banner', say=print)
             make_env = dict(env, PYTHONUNBUFFERED='1')
             pack = stage / 'pack' if consume else temporary_pack(root, out, stage, make_env)
             steps = announce(root)
@@ -579,13 +630,11 @@ def package(root, out, engine=None, img_dir=None, consume=False):
                             if stamp.get(key) for arg in (flag, stamp[key])]
             if vulkan:
                 print('Vulkan 类游戏：包里带 direct-vulkan.txt（AUTO 据此判直连）。')
-            elif why_not and not why_not.startswith('ValueError: direct Vulkan requires Vulkan main imports'):
+            elif why_not and not why_not.startswith('ValueError: direct Vulkan requires a Vulkan guest'):
                 print('🟡 不带 direct-vulkan.txt（' + why_not + '）：本包照旧走通用路径。')
             # make_pack 输出不缓冲（同 python -u）：android.log 逐行实时到达，看得出改写各轮、拷贝、摘要的先后与时刻（原先块缓冲，改写到出包十几行在结束时一起到）。
             #   用环境变量不加 -u：参数表不变（调用方与单测按参数位置认 make_pack 与包目录）
-            subprocess.run([py, str(tool / 'make_pack.py'), str(pack), '--root', str(root), *vulkan_flag, *packed_flags],
-                           env=make_env, check=True)
-            steps.step()
+            # 描述符的翻译闭包身份：根与多程序合集各支共用（同一个编译器），先取到
             if engine:
                 identity = engine / 'identity.json'   # 与通用 App 里的编译器同源（engine_template.py 同一次构建写出）
             else:
@@ -594,14 +643,22 @@ def package(root, out, engine=None, img_dir=None, consume=False):
                 # 描述符的翻译闭包取本源码树编译器的构建身份（与同一提交构建的通用 App 同源同配置）。
                 subprocess.run(['bash', str(builder), '--direct-identity'], env=env, check=True)
                 identity = build_source / 'build/android-direct/identity.json'
+            # 多程序合集（#1545 / #3254）：序号 1.. 各支先按根同一套出成完整子包（make_pack → describe → 挂描述符），再整份嵌进根包 programs/<n>/
+            children = [f'{n}={child}' for n, child in
+                        ((n, build_child_pack(py, tool, child_root, stage / 'programs' / str(n), identity, make_env, packed_flags))
+                         for n, child_root in program_roots(root))]
+            subprocess.run([py, str(tool / 'make_pack.py'), str(pack), '--root', str(root), *vulkan_flag, *packed_flags,
+                            *(arg for c in children for arg in ('--program', c))],
+                           env=make_env, check=True)
+            shutil.rmtree(stage / 'programs', ignore_errors=True)   # 子包已拷进根包（根包里那份才进 game.img）
             steps.step()
-            descriptor = stage / 'graphics.v1.json'
-            subprocess.run([py, str(tool / 'direct_library.py'), 'describe', '--pack', str(pack), '--no-byte-check',
-                            '--identity', str(identity), '--descriptor', str(descriptor)], env=env, check=True)
             steps.step()
-            subprocess.run([py, str(tool / 'make_pack.py'), str(pack), '--attach-graphics', str(descriptor), *packed_flags],
-                           env=dict(env, PYTHONUNBUFFERED='1'), check=True)
-            descriptor.unlink()
+            # NVN 直连描述符只给非 Vulkan 款（#3283）：Vulkan 款挂上它，运行时会冻结 NVN 直连、vk-direct 走不到，游戏全黑
+            if not vulkan:
+                attach_nvn_descriptor(py, tool, pack, identity, stage / 'graphics.v1.json', env, packed_flags)
+            else:
+                print('Vulkan 类游戏：不挂 NVN 直连描述符（走 Vulkan 直连）。')
+            steps.step()
             steps.step()
             modules = split_program(pack, stage / 'program')
             warm_seed(pack, root, tool)
@@ -648,6 +705,38 @@ def package(root, out, engine=None, img_dir=None, consume=False):
             rename_dir(stage, delivery)   # 本轮刚写完 game.img 等整棵交付目录：同上，Windows 上被扫着的文件会让目录改名报 WinError 5
             shutil.rmtree(old, ignore_errors=True)
     return dict(program=str(delivery / 'program'), pack=str(delivery / 'pack'), img=str(image or delivery / 'pack' / IMAGE))
+
+
+def program_roots(root):
+    """多程序合集：产物根下 programs/<n>/（pack/multi_program.py 挂上的各支子产物根，与根同结构）→ [(n, 目录)]，序号从 1 连续"""
+    rows = []
+    for n in range(1, 16):
+        child = Path(root) / 'programs' / str(n)
+        if not (child / 'exefs' / 'main.npdm').is_file():
+            break
+        rows.append((n, child))
+    return rows
+
+
+def attach_nvn_descriptor(py, tool, pack, identity, descriptor, env, packed_flags):
+    """describe 算 NVN 直连描述符 → make_pack --attach-graphics 挂上 → 删临时描述符（根包与多程序合集各支同一套）"""
+    subprocess.run([py, str(tool / 'direct_library.py'), 'describe', '--pack', str(pack), '--no-byte-check',
+                    '--identity', str(identity), '--descriptor', str(descriptor)], env=env, check=True)
+    subprocess.run([py, str(tool / 'make_pack.py'), str(pack), '--attach-graphics', str(descriptor), *packed_flags],
+                   env=dict(env, PYTHONUNBUFFERED='1'), check=True)
+    descriptor.unlink()
+
+
+def build_child_pack(py, tool, child_root, pack, identity, env, packed_flags):
+    """序号 n 那一支按根同一套出成完整安卓包：make_pack（改写、原始资源、索引）→ describe → 挂直连描述符；不拆程序、不写 game.img（随根包进 IMG）"""
+    vulkan, _ = direct_vulkan_candidate(child_root, tool)
+    pack.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([py, str(tool / 'make_pack.py'), str(pack), '--root', str(child_root),
+                    *(['--direct-vulkan'] if vulkan else []), *packed_flags], env=env, check=True)
+    if not vulkan:   # 同根包：Vulkan 款不挂 NVN 直连描述符（#3283）
+        attach_nvn_descriptor(py, tool, pack, identity, pack.parent / f'graphics.{pack.name}.json', env, packed_flags)
+    print(f'🟢 多程序合集序号 {pack.name}：子包已出（{child_root}）', flush=True)
+    return pack
 
 
 TARGET_JSON = Path(__file__).resolve().parent / 'target.json'

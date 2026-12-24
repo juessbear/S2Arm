@@ -207,6 +207,21 @@ namespace Ryujinx.Graphics.Shader.Translation
         // S2A：顶点输入按原始位读（缺省开；NXGAL_VPULL=0 关，与渲染器顶点自取同一开关——烘焙与运行时必须同一取值）。只在宿主报顶点自取时生效，顶点转计算不用
         public static bool S2AVertexRawEnv = Environment.GetEnvironmentVariable("NXGAL_VPULL") != "0";
 
+        // S2A（#2918）：warp（32 道）指令按多宽的宿主子组出码。S2A_WARP32_EMULATE=1（诊断，缺省关）让计算着色器按 16 道宿主出码、走 S2ANarrowWarp 的
+        //   32 道模拟，真实宽度不变：在 32 / 64 道机器上验模拟路径本身（模拟只用工作组序号与共享内存，和真实子组宽度无关）。出包与运行时同一取值
+        public static bool S2AWarp32Emulate = Environment.GetEnvironmentVariable("S2A_WARP32_EMULATE") == "1";
+
+        public static int S2AWarpLanes(IGpuAccessor gpuAccessor, ShaderStage stage)
+        {
+            int lanes = gpuAccessor.QueryHostSubgroupSize();
+
+            return S2AWarp32Emulate && stage == ShaderStage.Compute ? Math.Min(lanes, 16) : lanes;
+        }
+
+        // S2A（#2918）：Ampere warp 协作指令（InstEmitAmpereTensor）在窄子组计算着色器里按 32 道形态出码、交给 S2ANarrowWarp 模拟时记下宿主宽度；
+        //   模拟做不了（交换落在发散控制流里）就具名拒绝，不出只看得到半个 warp 的错值
+        internal int S2AAmpereNarrowWarp;
+
         private bool S2AVertexRawFor(bool asCompute) => S2AVertexRawEnv && !asCompute && GpuAccessor.QueryHostS2AVertexPull();
 
         /// <summary>S2A：单独翻译顶点阶段（离线批量翻译里没配上片元的顶点）：按「下一阶段是片元、读全部通用输入」处理，结果与配任何片元时相同</summary>
@@ -819,7 +834,15 @@ namespace Ryujinx.Graphics.Shader.Translation
             }
 
             // S2A（#2918）：宿主子组窄于 32 道时计算着色器按 32 道 warp 模拟；放在所有函数（含 hfm 生成的辅助函数）都建好之后
-            S2ANarrowWarp.Run(funcs, Definitions, resourceManager, GpuAccessor);
+            //   宽度只在计算阶段问（同改前）：直连编译器把每次问到的都记进结果依赖，设备端按有没有这条判程序用没用 warp 指令（nvn_vk_warp_lanes.h）
+            bool emulated = Definitions.Stage == ShaderStage.Compute &&
+                S2ANarrowWarp.Run(funcs, Definitions, resourceManager, S2AWarpLanes(GpuAccessor, Definitions.Stage));
+
+            if (S2AAmpereNarrowWarp != 0 && !emulated)
+            {
+                throw new NotSupportedException($"warp-cooperative instruction on a host subgroup of {S2AAmpereNarrowWarp} lanes: a warp exchange is in divergent control flow " +
+                    "(the 32-lane emulation needs every exchange reached exactly once by every thread of the workgroup)");
+            }
 
             S2AReportStorageOffsetFindings(storageRange);
             S2AReportUnrecordedStorageAccesses(storageRange);
@@ -1107,6 +1130,67 @@ namespace Ryujinx.Graphics.Shader.Translation
             }
         }
 
+        // S2A：整池已读标记（S2APoolReadMark）是写存储缓冲；片元有了写，Vulkan 就按「片元测试在着色器之后」跑，提前深度 / 模板测试没了（性能），
+        //   被深度挡掉的片元也会跑。标记写只为记账，所以片元着色器除了标记写没有别的副作用时（不丢弃、不写深度 / 采样掩码、不写别的存储缓冲 / 图像 / 全局内存、
+        //   没有原子）按提前做片元测试出——与没有标记写时硬件的时机一样（同 iOS Dsh.cs s_poolOwnSide：着色器自己的写有就保持游戏原来的测试时机）。
+        private static void S2ANotePoolMarkEarlyTests(IReadOnlyList<Function> funcs, ShaderDefinitions definitions, ResourceManager resourceManager)
+        {
+            ShaderProperties props = resourceManager.Properties;
+            props.S2APoolMarkEarlyTests = false;
+
+            if (definitions.Stage != ShaderStage.Fragment || definitions.OmapSampleMask)
+            {
+                return;
+            }
+
+            int markBinding = -1;
+
+            foreach (BufferDefinition sb in props.StorageBuffers.Values)
+            {
+                if (sb.Flags.HasFlag(BufferUsageFlags.S2APoolMark))
+                {
+                    markBinding = sb.Binding;
+                }
+            }
+
+            if (markBinding < 0 || props.UsesPhysicalPointers)
+            {
+                return;
+            }
+
+            foreach (Function func in funcs)
+            {
+                foreach (BasicBlock block in func.Blocks)
+                {
+                    for (LinkedListNode<INode> node = block.Operations.First; node != null; node = node.Next)
+                    {
+                        if (node.Value is not Operation op)
+                        {
+                            continue;
+                        }
+
+                        if (op.Inst.IsAtomic() || op.Inst is Instruction.Discard or Instruction.ImageStore or Instruction.ImageAtomic)
+                        {
+                            return;
+                        }
+
+                        if (op.Inst == Instruction.Store)
+                        {
+                            bool mark = op.StorageKind == StorageKind.StorageBuffer && op.GetSource(0).Type == OperandType.Constant && op.GetSource(0).Value == markBinding;
+                            bool depth = op.StorageKind == StorageKind.Output && op.GetSource(0).Type == OperandType.Constant && (IoVariable)op.GetSource(0).Value == IoVariable.FragmentOutputDepth;
+
+                            if (depth || (!mark && op.StorageKind is StorageKind.StorageBuffer or StorageKind.GlobalMemory))
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+
+            props.S2APoolMarkEarlyTests = true;
+        }
+
         private ShaderProgram Generate(
             IReadOnlyList<Function> funcs,
             AttributeUsage attributeUsage,
@@ -1116,6 +1200,8 @@ namespace Ryujinx.Graphics.Shader.Translation
             FeatureFlags usedFeatures,
             byte clipDistancesWritten)
         {
+            S2ANotePoolMarkEarlyTests(funcs, definitions, resourceManager);
+
             StructuredProgramInfo sInfo = StructuredProgram.MakeStructuredProgram(
                 funcs,
                 attributeUsage,

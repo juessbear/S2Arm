@@ -16,6 +16,8 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 
+#include "include/nvn.h"
+#include "nvn_vk_format.h"
 #include "nvn_vk_pipe_warm.h"
 #include "rp_shader.h"
 
@@ -76,7 +78,8 @@ int nvk_prog_warm_seed_dir(char *out, size_t n) { if (out && n) out[0] = 0; retu
 int nvk_prog_warm_contains(const uint8_t identity[32]) { (void)identity; return 0; }
 // 程序身份不改算（同一翻译器）：照原样返回（换闭包改算的用例在 nvn_vk_warm_reident_test.c）
 int nvk_prog_warm_remap(const uint8_t old_id[32], uint8_t new_id[32]) { memmove(new_id, old_id, 32); return 0; }
-void nvn_gpu_pipe_warm_scope(int on) { (void)on; }
+static int g_scope;
+void nvn_gpu_pipe_warm_scope(int on) { g_scope = on; }
 uint64_t nvn_gpu_pipe_warm_hits(void) { return g_fake_hits; }
 uint64_t nvn_gpu_pipe_warm_created(void) { return 0; }
 // 假后端的管线标签（真后端把标签存在管线对象上，对象销毁时一起没；这里按指针查一张小表）
@@ -133,12 +136,18 @@ nvn_gpu_rc nvn_gpu_pipe_get(const nvn_gpu_pipe_desc *d, int mode, nvn_gpu_pipe *
     return (nvn_gpu_rc){NVN_GPU_OK};
 }
 
+static int g_dirty_calls, g_dirty_invalid;
+void nvn_gpu_cpipe_prepare_dirty(nvn_gpu_pipe p) {
+    g_dirty_calls++;
+    if (!g_scope || g_borrow_n != 1 || p != (nvn_gpu_pipe)(uintptr_t)0x9002) g_dirty_invalid++;
+}
 static int g_compute_pipe_calls;
 static nvn_gpu_shader g_compute_pipe_shader;
 nvn_gpu_rc nvn_gpu_cpipe_get(const nvn_gpu_stage_desc *cs, int mode, nvn_gpu_pipe *out, nvn_gpu_err *err) {
     (void)mode; (void)err;
     if (!cs || !cs->sh || !out) return (nvn_gpu_rc){NVN_GPU_E_ARG};
     g_compute_pipe_calls++; g_compute_pipe_shader = cs->sh;
+    if (g_pipe_fail) return (nvn_gpu_rc){NVN_GPU_E_COMPILE};
     *out = (nvn_gpu_pipe)(uintptr_t)0x9002;
     return (nvn_gpu_rc){NVN_GPU_OK};
 }
@@ -391,11 +400,17 @@ static int mode_compute(void) {
     CHECK(nvk_pipe_warm_build(&rec) == 0, "compute prewarm succeeds");
     CHECK(g_compute_pipe_calls == 1 && g_compute_pipe_shader == g_prog.sh[0] && g_pipe_get_calls == 0,
           "compute recipe must build a compute pipeline with its borrowed CS");
+    CHECK(g_dirty_calls == 1 && !g_dirty_invalid && !g_scope, "dirty prepare inside borrow and warm scope");
     g_prog.is_compute = 0;
     CHECK(nvk_pipe_warm_build(&rec) == -1 && g_compute_pipe_calls == 1, "compute recipe rejects a graphics program");
     g_prog.is_compute = 1;
     rec.desc[1] = 1;
     CHECK(nvk_pipe_warm_build(&rec) == -1 && g_compute_pipe_calls == 1, "compute recipe rejects malformed bytes");
+    rec.desc[1] = 0;
+    g_pipe_fail = 1;
+    CHECK(nvk_pipe_warm_build(&rec) == -1 && g_compute_pipe_calls == 2, "base compute build failure");
+    g_pipe_fail = 0;
+    CHECK(g_dirty_calls == 1 && !g_dirty_invalid && !g_scope, "rejected recipe cannot prepare dirty");
     CHECK(g_borrow_n == 0, "compute borrow returned");
     return g_fail;
 }
@@ -1587,7 +1602,58 @@ static int mode_aging_epoch(void) {
     return g_fail;
 }
 
-static const char *k_modes[] = {"compute", "compute_off", "compute_first", "compute_keep", "fields", "dedup", "collide", "cap", "defcap", "hardcap", "frozen", "lease", "save", "load", "periodic", "save_race",
+// 启动行为探针掩码与管线预热的强符号链接合同：
+//   - mask=0 时，8/16 位 USCALED/SSCALED 顶点格式（RGBA8_UI2F / RGBA16_I2F）整条跳过；
+//   - 仅置 RGBA8_UI2F 对应位时，nvn_vk_pipe_warm 必须经 nvn_vk_format.c 强符号放行 RGBA8_UI2F、继续跳过 RGBA16_I2F；
+//   - 即使全开 0xffff，32 位 RGBA32_I2F 依然必跳过。
+static int mode_vattr_scaled(void) {
+    prog_setup(0x61);
+    nvn_gpu_pipe_desc d8, d16, d32;
+    base_desc(&d8);  d8.attr[0].fmt  = NVN_FORMAT_RGBA8_UI2F;
+    base_desc(&d16); d16.attr[0].fmt = NVN_FORMAT_RGBA16_I2F;
+    base_desc(&d32); d32.attr[0].fmt = NVN_FORMAT_RGBA32_I2F;
+    CHECK(nvk_pipe_warm_note_prog(&d8,  &g_prog, NULL), "vattr_scaled note rgba8_ui2f");
+    CHECK(nvk_pipe_warm_note_prog(&d16, &g_prog, NULL), "vattr_scaled note rgba16_i2f");
+    CHECK(nvk_pipe_warm_note_prog(&d32, &g_prog, NULL), "vattr_scaled note rgba32_i2f");
+    nvk_pipe_warm_save();
+    CHECK(nvk_pipe_warm_load() == 3, "vattr_scaled load 3 recipes");
+    struct nvk_pipe_rec recs[3];
+    for (int i = 0; i < 3; i++) {
+        memset(&recs[i], 0, sizeof recs[i]);
+        CHECK(nvk_pipe_warm_take(&recs[i]) == 1, "vattr_scaled take %d", i);
+    }
+    nvn_vk_vattr_set_scaled_ok_mask(0u);
+    g_pipe_get_calls = 0;
+    for (int i = 0; i < 3; i++)
+        CHECK(nvk_pipe_warm_build(&recs[i]) == -1, "vattr_scaled mask=0 must skip rec %d", i);
+    CHECK(g_pipe_get_calls == 0, "vattr_scaled mask=0 must not call nvn_gpu_pipe_get (got %d)", g_pipe_get_calls);
+
+    const int idx8 = nvn_vk_vattr_scaled_index(NVN_FORMAT_RGBA8_UI2F);
+    CHECK(idx8 >= 0 && idx8 < NVN_VK_VATTR_SCALED_N, "vattr_scaled rgba8_ui2f index valid (%d)", idx8);
+    nvn_vk_vattr_set_scaled_ok_mask(1u << (unsigned)idx8);
+    int ok_single = 0;
+    g_pipe_get_calls = 0;
+    for (int i = 0; i < 3; i++) {
+        if (nvk_pipe_warm_build(&recs[i]) == 0) ok_single++;
+    }
+    CHECK(ok_single == 1 && g_pipe_get_calls == 1,
+          "vattr_scaled single-bit mask must build 1 via strong nvn_vattr_must_cpu_decode (ok=%d calls=%d)", ok_single, g_pipe_get_calls);
+
+    nvn_vk_vattr_set_scaled_ok_mask(0xffffu);
+    int ok_all = 0;
+    g_pipe_get_calls = 0;
+    for (int i = 0; i < 3; i++) {
+        if (nvk_pipe_warm_build(&recs[i]) == 0) ok_all++;
+    }
+    CHECK(ok_all == 2 && g_pipe_get_calls == 2,
+          "vattr_scaled 0xffff mask must build 2 (8/16-bit) and skip 32-bit (ok=%d calls=%d)", ok_all, g_pipe_get_calls);
+
+    nvn_vk_vattr_set_scaled_ok_mask(0u);
+    CHECK(g_borrow_n == 0, "vattr_scaled borrow returned");
+    return g_fail;
+}
+
+static const char *k_modes[] = {"compute", "compute_off", "compute_first", "compute_keep", "vattr_scaled", "fields", "dedup", "collide", "cap", "defcap", "hardcap", "frozen", "lease", "save", "load", "periodic", "save_race",
                                 "tag_reload", "tag_invalid", "tag_mt", "tag_prog", "tag_twin",
                                 "aging_thrash", "aging_touch", "aging_epoch",
                                 "diag_thrash", "diag_vary", "diag_calm", "diag_evict", "diag_clear", "diag_mt"};
@@ -1648,7 +1714,7 @@ int main(int argc, char **argv) {
     if (argc >= 3 && (!strcmp(argv[1], "tag_old") || !strcmp(argv[1], "tag_new"))) return mode_tag(!strcmp(argv[1], "tag_new"), atoi(argv[2])) ? 1 : 0;
     if (argc >= 2) {
         const char *m = argv[1];
-        int (*fn)(void) = !strcmp(m, "compute") ? mode_compute : !strcmp(m, "compute_off") ? mode_compute_off : !strcmp(m, "compute_first") ? mode_compute_first : !strcmp(m, "compute_keep") ? mode_compute_keep : !strcmp(m, "fields") ? mode_fields : !strcmp(m, "dedup") ? mode_dedup :
+        int (*fn)(void) = !strcmp(m, "compute") ? mode_compute : !strcmp(m, "compute_off") ? mode_compute_off : !strcmp(m, "compute_first") ? mode_compute_first : !strcmp(m, "compute_keep") ? mode_compute_keep : !strcmp(m, "vattr_scaled") ? mode_vattr_scaled : !strcmp(m, "fields") ? mode_fields : !strcmp(m, "dedup") ? mode_dedup :
                           !strcmp(m, "collide") ? mode_collide : !strcmp(m, "cap") ? mode_cap :
                           !strcmp(m, "defcap") ? mode_defcap : !strcmp(m, "hardcap") ? mode_hardcap :
                           !strcmp(m, "frozen") ? mode_frozen : !strcmp(m, "lease") ? mode_lease :
@@ -1715,7 +1781,7 @@ int main(int argc, char **argv) {
     }
     static const char *k_tag_name[] = {"keep", "evict", "recency"};
     for (int variant = 0; variant < 3; variant++) {
-        char da[600], db[600], fa[700], fb[700], vs[8];
+        char da[600], db[600], fa[700], fb[700], vs[16];
         snprintf(da, sizeof da, "%s/tag%d-plain", base, variant);
         snprintf(db, sizeof db, "%s/tag%d-tagged", base, variant);
         snprintf(vs, sizeof vs, "%d", variant);

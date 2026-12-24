@@ -1,11 +1,13 @@
 // 预热调度：见 nvn_warm.h 的合同。一个后台线程按「先程序、后管线」的顺序把清单喂完。
 #include "../../../runtime/include/s2a_mono_wait.h"
+#include "nvn_warm_burst.h"
 #include "nvn_warm.h"
 #include "nvn_diag.h"
 #include "nvn_vk_prog_warm.h"
 #include "nvn_vk_gfx_warm.h"
 #include "nvn_vk_pipe_warm.h"
 #include "nvn_vk_pipe_demand.h"   // 首遇在编（s2a_warm_progress 的 pending_first）
+#include "nvn_vk_driver_cache.h"  // 驱动管线缓存成批提前写出（warm_tick_plc）
 #include "nvn_plat.h"
 #include "nvn_vk_thread.h"   // 会进驱动编译器的线程显式开大栈
 #include "../../../graphics/nvn/gfx/nvn/nvn_warm.h"   // 宿主读的进度结构 s2a_warm_state 与速率窗口（两端同一份）
@@ -22,12 +24,16 @@
 #include <unistd.h>
 
 #define WARM_RETRY 8            // 在途重试槽（程序等编译、管线等程序）
+#define WARM_BACKOFF_MAX_MS 80
 #define WARM_TICK_MS 5          // 没活可做时一轮的睡眠粒度
 #define WARM_LOG_MS 5000        // 进度日志间隔
 #define WARM_PROG_RETRY_MS 20000   // 程序：编译在途最多等这么久（iOS 的编译服务同样可能十秒级）
 #define WARM_PIPE_RETRY_MS 5000    // 管线：等程序发布，正常只差毫秒级
 #define WARM_SAVE_MS 30000          // 定期落盘：进程被强杀时最后一次 Stop 不会来，清单不能只靠收尾写
 #define WARM_FIRST_SAVE_MS 10000    // 第一次定期落盘（本局前面的记录先落地，别都压在 30 秒之后）
+#define WARM_BURST_QUIET_MS 2000    // 成批新配方后：安静这么久（没再收新配方）就落盘，不等 30 秒周期（nvn_warm_burst.h）
+#define WARM_BURST_GAP_MS 5000      // 离上次落盘至少这么久
+#define WARM_BURST_MIN 16           // 自上次落盘新收至少这么多条才算一批
 #define WARM_IDLE_MS 250            // 清单做完之后线程留在原地等 Stop 的睡眠粒度（它还要负责定期落盘）
 // Stop 的统一截止（nvn_warm.h 合同：交互调用方只等 ≤500 毫秒；会话硬界限 700 毫秒，见 nvk_session.h）。
 // 三段各自有上限，加起来不越过统一截止：① 等线程走到退出点 ② 后台构建静默 ③ 等清单落盘完成。
@@ -46,6 +52,15 @@ static void warm_thread_name(const char *name) {
 #else
     pthread_setname_np(pthread_self(), name);
 #endif
+}
+
+// 后台预热线程放进 capacity_affinity 的中小核组：预热只是提前做关键路径上本来就要做的编译，不能占顶核
+//   （真机 #3270：温控降频后 submit_cpu 翻倍，预热线程还在大核上抢核）。弱链接：宿主单测 / 不链亲和表的构建跳过；
+//   之后建出来的 GPL 预热工作线程继承这里的掩码，名字也归 capacity_affinity 的 background 分类。
+// 弱引用 s2a_capacity_pin_little（capacity_affinity.cpp 提供；android/tools/nvn_warm_test.sh 宿主单测不链）
+static void warm_pin_little(void) {
+    extern void s2a_capacity_pin_little(void) __attribute__((weak));
+    if (s2a_capacity_pin_little) s2a_capacity_pin_little();
 }
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -76,14 +91,15 @@ static _Atomic unsigned g_detached;   // 预算内没退出 → detach 交还的
 //   速率来自一个小环（读的一侧和预热线程都采样，g_wp_mu 下）。安卓首帧不等预热，有清单就一开始在后台（WARM_BG + WARM_WHY_CONFIG，
 //   同 iOS DM_PSO_PREPARE=0 那一支）；清单跑完 WARM_DONE；没有清单 / 开关关 / 还在载入清单时 WARM_NONE
 static _Atomic int g_wp_phase = WARM_NONE, g_wp_why = WARM_WHY_NONE;
-static _Atomic long g_wp_total, g_gfx_done;
+static _Atomic long g_wp_total, g_gfx_done, g_gfx_total;   // g_gfx_total：离线库规范配方预热总份数（进度行）
 static _Atomic uint64_t g_wp_t0;   // 纳秒，0 = 还没开始
 static pthread_mutex_t g_wp_mu = PTHREAD_MUTEX_INITIALIZER;
 static warm_ring g_wp_ring;
 
-struct prog_retry { struct nvk_prog_rec rec; int64_t first_ms; uint8_t used; };
-struct pipe_retry { struct nvk_pipe_rec rec; int64_t first_ms; uint8_t used; };
-static struct prog_retry g_pretry[WARM_RETRY];   // 只有预热线程碰
+struct retry_time { int64_t first_ms, next_ms; unsigned delay_ms; };
+struct prog_retry { struct nvk_prog_rec rec; struct retry_time time; };
+struct pipe_retry { struct nvk_pipe_rec rec; struct retry_time time; };
+static struct prog_retry g_pretry[WARM_RETRY];   // 只有预热线程碰，delay_ms 为 0 表示空槽
 static struct pipe_retry g_qretry[WARM_RETRY];
 
 static int64_t warm_now_ms(void) {
@@ -191,7 +207,7 @@ static void warm_progress(const char *tag) {
     const uint64_t pipe_failed = pipe_sched_failed > qs.failed ? pipe_sched_failed : qs.failed;
     warm_log("nvk warm %s: 程序 载入 %llu / 记录 %llu / 建 %llu / 失败 %llu / 本局 draw 命中 %llu 自备 %llu（剩 %llu）；"
              "管线 载入 %llu / 记录 %llu / 建 %llu / 失败 %llu / draw 命中 %llu / 标签命中 %llu（剩 %llu）；同内容组的变体程序 发布 %llu / 没发布 %llu（剩 %d）；"
-             "重试溢出丢弃 程序 %llu / 管线 %llu；%lld 毫秒"
+             "重试溢出丢弃 程序 %llu / 管线 %llu；离线库规范配方预热 %lld / %lld 份；%lld 毫秒"
              "；PSO feedback=%s（created/valid/no_feedback/app_hit/driver_ns/p95_le_ns/wall_ns）%s",
              tag,
              (unsigned long long)ps.loaded, (unsigned long long)ps.recorded, (unsigned long long)ps.built,
@@ -201,6 +217,7 @@ static void warm_progress(const char *tag) {
              (unsigned long long)pipe_failed, (unsigned long long)qs.draw_hits, (unsigned long long)qs.tag_hits, (unsigned long long)qs.pending,
              (unsigned long long)atomic_load(&g_alias_built), (unsigned long long)atomic_load(&g_alias_other), nvk_prog_warm_alias_pending(),
              (unsigned long long)atomic_load(&g_prog_retry_drop), (unsigned long long)atomic_load(&g_pipe_retry_drop),
+             (long long)atomic_load(&g_gfx_done), (long long)atomic_load(&g_gfx_total),
              (long long)(g_t0 ? warm_now_ms() - g_t0 : 0), mode, line);
 }
 
@@ -246,6 +263,87 @@ static void warm_persist(int stopping, const char *tag) {
              (unsigned long long)ps.recorded, (unsigned long long)qs.recorded);
 }
 
+// 协调线程每轮调一次：到 30 秒周期就定期落盘；没到但「自上次落盘清单新内容成了一批、且安静了」就提前落一次
+//   新内容 = 程序清单载荷变更（stats.changed：新收 / 改写，只碰热度的不算）+ 管线新配方（stats.recorded：只在清单里没有时加）。
+//   两份都算：安卓上有的游戏管线配方整局只有二十来条，新内容几乎全在程序清单（真机一局 30 秒内新增上千条），只数管线就永远凑不成一批
+//   （bench / 玩家直接杀进程没有停局：进新区域那一批首遇管线若落在最后一个 30 秒里，下一局清单里没有它们，照样现建、照样卡）。
+//   两种落盘都把 burst.saved 推到当时的条数。成批那次一定打一行（真机按这一行的时刻和条数核成批首遇落了盘）。
+struct warm_save_clock { int64_t next_save, last_save; int burst_on; struct warm_burst burst; struct warm_burst plc; int64_t plc_kick; struct warm_burst draw; };
+
+// 弱链接：宿主单测只链本文件时没有后端，不叫
+int nvn_gpu_vk_pipe_cache_status(struct nvk_driver_cache_status *out, int measure) __attribute__((weak));
+int nvn_gpu_vk_pipe_cache_kick(void) __attribute__((weak));
+
+// 驱动管线缓存（VkPipelineCache）成批即写。后端只在「建管线那一刻」判局中补写（比上次多 64 条且距上次 ≥ 30 秒），
+//   进程在两次之间被杀，最后不到 30 秒里建的管线全丢：12-16 vivo 冷局最后一次局中写出在 32 条绘制路径计算管线之前 2 秒，
+//   下一局这些计算管线只命中驱动缓存 2/36，预热照样编 7 秒（驱动缓存 23621945 字节 = 冷局最后那次写出）。
+// 判据数的是「绘制路径」新建（游戏首遇、提交线程等着编的那些：贵、丢了下一局又卡）：本局累计 ≥ 4 条没叫过、距上次叫 ≥ 5 秒，就叫。
+//   不数预热线程建的：冷局图形预热整局一直在建（vivo pb_C2：640 条贯穿 180 秒），数总数就永远等不到「安静」——第一版这样写，真机一次没叫过。
+//   不要求「这批安静」：首遇一批前后拖十几秒、后面还零星跟着（vivo pb_C4：计算 2→32 条 18:56:45→59，图形绘制路径 64 条到 59.9，
+//   08.4 被强杀），等安静就落空——第二版这样写，那一批一份没写进去。所以只按 5 秒节流：一批进行中每 5 秒写一份，最后一份距批尾不超过 5 秒。
+//   写出取数据走驱动自带同步（后端局中补写本来就在游戏线程上取），不怕和提交线程建管线并发；绘制路径新建一局约百条，写出次数有界。
+//   叫的时候后端把本局所有没写出的（含预热建的）一并写出。基线跟本协调线程叫过的那次走。
+#define WARM_PLC_DRAW_MIN 4
+#ifndef WARM_PLC_QUIET_MS
+#define WARM_PLC_QUIET_MS 0     // 负对照（宿主单测）编成 2000 = 第二版「等安静」
+#endif
+static uint64_t warm_draw_builds(void) {
+    struct nvk_pipe_creation_stats pc[NVK_PIPE_CREATION_BUCKETS];
+    (void)nvn_vk_pipe_creation_stats(pc);
+    return pc[NVK_PIPE_GFX_DRAW].created + pc[NVK_PIPE_COMPUTE_DRAW].created;
+}
+static void warm_tick_plc(int64_t now, struct warm_save_clock *sv) {
+    struct nvk_driver_cache_status st;
+    if (!sv->burst_on || !nvn_gpu_vk_pipe_cache_status || !nvn_gpu_vk_pipe_cache_kick) return;
+    if (!nvn_gpu_vk_pipe_cache_status(&st, 0) || !st.persistent || st.saving) return;
+    const uint64_t draws = warm_draw_builds();   // 驱动缓存判据输入（单测负对照按这行改成 st.created）
+    if (!warm_burst_due(&sv->plc, draws, now, sv->plc_kick, WARM_PLC_QUIET_MS, WARM_BURST_GAP_MS, WARM_PLC_DRAW_MIN)) return;
+    sv->plc_kick = now;
+    const int kicked = nvn_gpu_vk_pipe_cache_kick();
+    if (kicked)
+        warm_log("nvk warm 驱动管线缓存成批提前写出：绘制路径新建 %llu 条（上次叫时 %llu 条），本局经缓存建出 %llu 条（上次写出时 %llu 条），不等下一条新管线",
+                 (unsigned long long)draws, (unsigned long long)sv->plc.saved,
+                 (unsigned long long)st.created, (unsigned long long)st.committed);
+    if (kicked || st.committed >= st.created) warm_burst_saved(&sv->plc, draws);   // 后端已全写出也算：不每 5 秒空叫
+}
+// gpl = 这一处要连带落 GPL 子库清单（忙循环；空闲分支每轮自己落，传 0）
+static void warm_tick_save(int64_t now, struct warm_save_clock *sv, struct nvk_gfx_warm_plan *gfx, int gpl) {
+    struct nvk_prog_warm_stats ps;
+    struct nvk_pipe_warm_stats qs;
+    memset(&ps, 0, sizeof ps);
+    memset(&qs, 0, sizeof qs);
+    nvk_prog_warm_stats(&ps);
+    nvk_pipe_warm_stats(&qs);
+    const uint64_t news = ps.changed + qs.recorded;
+    warm_tick_plc(now, sv);
+    // 预热清单同样按「绘制路径新建」成批落盘（判据同驱动缓存那条：≥ 4 条、距上次落盘 ≥ 5 秒、不等安静）。下面那条按清单新内容、
+    //   要安静 2 秒的，在首遇一批拖十几秒、后面零星跟着时等不到：12-16 vivo 冷局本局记了 110 条管线配方，最后一次落盘（30 秒定期）
+    //   只有 21 条，强杀后下一局清单只读到 21 条，那一批首遇照样在绘制路径现建。
+    const uint64_t draws = warm_draw_builds();
+    if (now >= sv->next_save) {
+        sv->next_save = now + WARM_SAVE_MS;
+        warm_persist(0, "定期");
+    } else if (sv->burst_on && warm_burst_due(&sv->draw, draws, now, sv->last_save, WARM_PLC_QUIET_MS, WARM_BURST_GAP_MS, WARM_PLC_DRAW_MIN)) {
+        sv->next_save = now + WARM_SAVE_MS;
+        warm_persist(0, "绘制路径新建后");
+        warm_log("nvk warm 绘制路径新建后清单提前落盘：绘制路径新建 %llu 条（上次落盘时 %llu 条），清单新内容 %llu 条（程序 %llu、管线 %llu）",
+                 (unsigned long long)draws, (unsigned long long)sv->draw.saved, (unsigned long long)news,
+                 (unsigned long long)ps.changed, (unsigned long long)qs.recorded);
+    } else if (sv->burst_on && warm_burst_due(&sv->burst, news, now, sv->last_save, WARM_BURST_QUIET_MS, WARM_BURST_GAP_MS, WARM_BURST_MIN)) {
+        sv->next_save = now + WARM_SAVE_MS;
+        warm_persist(0, "成批新配方后");
+        warm_log("nvk warm 成批新配方提前落盘：本局清单新内容 %llu 条（程序 %llu、管线 %llu；上次落盘时 %llu 条），不等 30 秒周期",
+                 (unsigned long long)news, (unsigned long long)ps.changed, (unsigned long long)qs.recorded, (unsigned long long)sv->burst.saved);
+    } else {
+        return;
+    }
+    sv->last_save = now;
+    warm_burst_saved(&sv->burst, news);
+    warm_burst_saved(&sv->draw, draws);
+    nvk_gfx_warm_persist(gfx);
+    if (gpl) nvk_gpl_warm_persist();
+}
+
 // 停局落盘：由落盘者（预热线程退出前 / 一次性 saver）调用；完成后置标志并唤醒 Stop 的等待者。
 // Stop 侧只等 g_saved，不做任何文件动作。
 static void warm_persist_stop(void) {
@@ -256,15 +354,49 @@ static void warm_persist_stop(void) {
     pthread_mutex_unlock(&g_mu);
 }
 
+static struct retry_time retry_start(void) {
+    const int64_t now = warm_now_ms();
+    return (struct retry_time){now, now + WARM_TICK_MS, WARM_TICK_MS};
+}
 static int pretry_push(const struct nvk_prog_rec *r) {
     for (int i = 0; i < WARM_RETRY; i++)
-        if (!g_pretry[i].used) { g_pretry[i].rec = *r; g_pretry[i].used = 1; g_pretry[i].first_ms = warm_now_ms(); return 0; }
+        if (!g_pretry[i].time.delay_ms) { g_pretry[i].rec = *r; g_pretry[i].time = retry_start(); return 0; }
     return -1;
 }
 static int qretry_push(const struct nvk_pipe_rec *r) {
     for (int i = 0; i < WARM_RETRY; i++)
-        if (!g_qretry[i].used) { g_qretry[i].rec = *r; g_qretry[i].used = 1; g_qretry[i].first_ms = warm_now_ms(); return 0; }
+        if (!g_qretry[i].time.delay_ms) { g_qretry[i].rec = *r; g_qretry[i].time = retry_start(); return 0; }
     return -1;
+}
+
+// 每轮从上次尝试的下一槽起，尚未发布不算进展，继续找其它到期任务。
+// 返回 1 = 一笔落定，0 = 已空，-1 = 尚有在途，交回主循环走可中断等待和定期保存。
+static int warm_retry(int program, unsigned *cursor) {
+    const unsigned start = *cursor;
+    const int limit = program ? WARM_PROG_RETRY_MS : WARM_PIPE_RETRY_MS;
+    int pending = 0;
+    for (unsigned n = 0; n < WARM_RETRY; n++) {
+        const unsigned i = (start + n) % WARM_RETRY;
+        struct retry_time *t = program ? &g_pretry[i].time : &g_qretry[i].time;
+        if (!t->delay_ms) continue;
+        pending = -1;
+        if (warm_now_ms() < t->next_ms) continue;
+        if (warm_stopping()) break;
+        *cursor = (i + 1) % WARM_RETRY;
+        const int rc = program ? nvk_prog_warm_build(&g_pretry[i].rec) : nvk_pipe_warm_build(&g_qretry[i].rec);
+        const int64_t now = warm_now_ms();
+        if (rc == 1 && now - t->first_ms < limit) {
+            if (t->delay_ms < WARM_BACKOFF_MAX_MS) t->delay_ms *= 2;
+            t->next_ms = now + t->delay_ms;
+            if (t->next_ms > t->first_ms + limit) t->next_ms = t->first_ms + limit;
+            continue;
+        }
+        t->delay_ms = 0;
+        if (program) atomic_fetch_add(rc ? &g_prog_failed : &g_prog_built, 1);
+        else atomic_fetch_add(rc ? &g_pipe_failed : &g_pipe_built, 1);
+        return 1;
+    }
+    return pending;
 }
 
 // 清单加载：本局 profile / 编译闭包可能还没冻结（provider activate 的顺序），最多重试约 10 秒。
@@ -299,6 +431,7 @@ static void warm_leave(void) {
 static void *warm_saver_main(void *unused) {
     (void)unused;
     warm_thread_name("nvk-warm-save");
+    warm_pin_little();
     warm_persist_stop();
     return NULL;
 }
@@ -323,10 +456,12 @@ static void *warm_main(void *unused) {
     {   // 让出游戏线程：预热只是把关键路径上本来就要做的活提前，不跟游戏抢核（iOS 后台预热同样降 QoS）
         setpriority(PRIO_PROCESS, 0, 5);
         warm_thread_name("nvk-warm");
+        warm_pin_little();
     }
     g_t0 = warm_now_ms();
     atomic_store(&g_wp_t0, warm_now_ns());
     struct nvk_gfx_warm_plan *gfx = NULL;
+    int gpl_warm_active = 0, gpl_warm_sealed = 0;
     int loaded = warm_load();
     if (loaded == -1) {   // 载入重试期间就收到 Stop：照常落盘退出（清单落盘归本线程）
         warm_log("nvk warm：载入清单时收到 Stop，清单没载入");
@@ -341,7 +476,9 @@ static void *warm_main(void *unused) {
     // 先做上一局真用过的清单，最后才做包内配方：配方是整包的、冷编可达数分钟（真机 01002B00111A2000 有 1600 条以上，7 分钟没做完），
     //   排在前面时清单整局轮不到，玩家走到的场景照样当场编。新装的第一局没有清单，直接从配方开始。
     //   配方期间照常定期落盘，进程被强杀也不丢本局前面的记录。
-    int64_t next_save = g_t0 + WARM_FIRST_SAVE_MS;
+    // 成批新配方后尽快落盘（nvn_warm_burst.h；开关 nvk_warm_burst_save，缺省 1，局内只读一次）
+    struct warm_save_clock sv = { .next_save = g_t0 + WARM_FIRST_SAVE_MS, .last_save = warm_now_ms(),
+                                  .burst_on = nvn_plat_flag("nvk_warm_burst_save", 1) != 0 };
     int gfx_count = 0, gfx_at = -1;   // -1 = 包内配方还没打开（上一局清单做完才打开）
     struct nvk_prog_rec pr;
     struct nvk_pipe_rec qr;
@@ -351,7 +488,10 @@ static void *warm_main(void *unused) {
     int prog_budget = loaded < 0 ? 0 : nvk_prog_warm_pending();
     int pipe_budget = loaded < 0 ? 0 : nvk_pipe_warm_pending();
     int alias_budget = loaded < 0 ? 0 : nvk_prog_warm_alias_pending();   // 同内容组的变体程序（清单 rec.alias，开局冻结）：代表与管线都取完才取
-    int prog_done = loaded < 0 ? 1 : 0, idle_rounds = 0, drained = 0;
+    // 清单冻结后、第一次发布程序前启动。标记已命中或两种来源均为空时不建池。
+    gpl_warm_active = nvk_gpl_warm_start(prog_budget > 0 || alias_budget > 0, warm_gfx_stopping, NULL);
+    unsigned pcursor = 0, qcursor = 0;
+    int prog_done = loaded < 0 ? 1 : 0, drained = 0;
     if (loaded >= 0) {   // 进度：本局预热集（开局冻结的这批）就是宿主看到的 total
         atomic_store(&g_wp_total, (long)prog_budget + pipe_budget);
         atomic_store(&g_wp_why, WARM_WHY_CONFIG);
@@ -383,20 +523,15 @@ static void *warm_main(void *unused) {
             }
         }
         // 第二遍：等编译在途的程序（同身份，编译服务里正在做）。
+        int programs_ready = 0;
         if (!did && prog_done) {
-            for (int i = 0; i < WARM_RETRY; i++) {
-                if (!g_pretry[i].used) continue;
-                int rc = nvk_prog_warm_build(&g_pretry[i].rec);
-                if (rc == 0) { g_pretry[i].used = 0; atomic_fetch_add(&g_prog_built, 1); }
-                else if (rc < 0) { g_pretry[i].used = 0; atomic_fetch_add(&g_prog_failed, 1); }
-                else if (warm_now_ms() - g_pretry[i].first_ms > WARM_PROG_RETRY_MS) { g_pretry[i].used = 0; atomic_fetch_add(&g_prog_failed, 1); }
-                did = 1;
-                break;
-            }
+            const int progress = warm_retry(1, &pcursor);
+            did = progress > 0;
+            programs_ready = progress == 0;
         }
         // 变体程序先行（debug.s2a.nvk_warm_alias_first=1，缺省开）：代表程序完成后、管线开始前发布全部变体，
         // 避免引用变体的管线借用失败（rc=1）占满重试槽空等 5 秒并静默丢弃。
-        if (!did && prog_done && g_alias_first && alias_budget > 0) {
+        if (!did && programs_ready && g_alias_first && alias_budget > 0) {
             if (nvk_prog_warm_take_alias(&pr)) {
                 alias_budget--;
                 atomic_fetch_add(nvk_prog_warm_build(&pr) == 0 ? &g_alias_built : &g_alias_other, 1);
@@ -404,7 +539,12 @@ static void *warm_main(void *unused) {
             } else alias_budget = 0;
         }
         // 第三遍：管线（代表程序与变体程序全部发布之后才开始，顺序由这份循环保证）。
-        if (!did && prog_done && (!g_alias_first || alias_budget <= 0)) {
+        if (!did && programs_ready && (!g_alias_first || alias_budget <= 0)) {
+            if (gpl_warm_active && !gpl_warm_sealed) {
+                // programs-v6 与变体均已送完：封口 GPL warm 队列（0-file 冷局立即 skip=no_pairs，有 TSV 对则续跑）
+                nvk_gpl_warm_seal();
+                gpl_warm_sealed = 1;
+            }
             if (pipe_budget > 0 && nvk_pipe_warm_take(&qr)) {
                 pipe_budget--;
                 int rc = nvk_pipe_warm_build(&qr);
@@ -416,21 +556,16 @@ static void *warm_main(void *unused) {
                         atomic_fetch_add(&g_pipe_failed, 1);
                     }
                 } else atomic_fetch_add(&g_pipe_failed, 1);
-            }
+            } else pipe_budget = 0;   // 冻结计划已取尽，不再等本局新记录
         }
-        if (!did && prog_done) {
-            for (int i = 0; i < WARM_RETRY; i++) {
-                if (!g_qretry[i].used) continue;
-                int rc = nvk_pipe_warm_build(&g_qretry[i].rec);
-                if (rc == 0) { g_qretry[i].used = 0; atomic_fetch_add(&g_pipe_built, 1); }
-                else if (rc < 0) { g_qretry[i].used = 0; atomic_fetch_add(&g_pipe_failed, 1); }
-                else if (warm_now_ms() - g_qretry[i].first_ms > WARM_PIPE_RETRY_MS) { g_qretry[i].used = 0; atomic_fetch_add(&g_pipe_failed, 1); }
-                did = 1;
-                break;
-            }
+        int pipes_ready = 0;
+        if (!did && programs_ready) {
+            const int progress = warm_retry(0, &qcursor);
+            did = progress > 0;
+            pipes_ready = progress == 0;
         }
         // 旧顺序回退（debug.s2a.nvk_warm_alias_first=0）：代表与管线都已取走才做变体程序。
-        if (!did && prog_done && !g_alias_first && pipe_budget <= 0 && alias_budget > 0) {
+        if (!did && programs_ready && !g_alias_first && pipe_budget <= 0 && alias_budget > 0) {
             if (nvk_prog_warm_take_alias(&pr)) {
                 alias_budget--;
                 atomic_fetch_add(nvk_prog_warm_build(&pr) == 0 ? &g_alias_built : &g_alias_other, 1);
@@ -438,66 +573,71 @@ static void *warm_main(void *unused) {
             } else alias_budget = 0;
         }
         if (!did) {
-            int more = !prog_done || prog_budget > 0 || pipe_budget > 0 || alias_budget > 0;
-            int retry_left = 0;
-            for (int i = 0; i < WARM_RETRY; i++) retry_left += g_pretry[i].used + g_qretry[i].used;
-            const int list_done = !more && (!retry_left || ++idle_rounds > 400);
+            // 每槽按单调钟到期。不能按空转轮数截断，否则退避等待也会消耗重试预算。
+            const int list_done = programs_ready && pipes_ready && pipe_budget <= 0 && alias_budget <= 0;
             if (list_done && gfx_at < 0) {
-                if (loaded >= 0) warm_progress(retry_left ? "清单完成（在途重试到期）" : "清单完成");
+                if (loaded >= 0) warm_progress("清单完成");
                 gfx_at = 0;
                 gfx_count = nvk_gfx_warm_begin(&gfx, warm_gfx_stopping, NULL);
-                if (gfx_count) {
+                // 配方交并行预热池多路建（nvk_gpl_warm.inc；路数与让路见 nvn_warm.h 头注），本线程只等它建完再收尾落盘
+                if (gfx_count && nvk_gpl_warm_canon(gfx, (size_t)gfx_count, warm_gfx_stopping, NULL)) {
+                    gpl_warm_active = 1;   // 停局时 nvk_gpl_warm_stop 先收齐各路，计划才释放
                     atomic_fetch_add(&g_wp_total, gfx_count);
+                    atomic_store(&g_gfx_total, (long)gfx_count);
                     atomic_store(&g_wp_why, WARM_WHY_CONFIG);
                     atomic_store(&g_wp_phase, WARM_BG);
+                } else {
+                    nvk_gfx_hints_close();
+                    gfx_count = 0;
                 }
             }
             if (list_done && gfx_at < gfx_count) {
-                nvk_gfx_warm_build(gfx, (size_t)gfx_at++);
-                atomic_fetch_add(&g_gfx_done, 1);
-                did = 1;
-                if (gfx_at == gfx_count && !warm_stopping()) { nvk_gfx_warm_finished(gfx); nvk_gfx_warm_persist(gfx); }
+                size_t built = 0;
+                const int idle = nvk_gpl_warm_canon_poll(&built);
+                atomic_store(&g_gfx_done, (long)built);
+                if (idle) {   // 1 = 池里各路都退了；-1 = 池已不在（只有停局会撤池）
+                    nvk_gfx_hints_close();
+                    gfx_at = gfx_count;
+                    did = 1;
+                    if ((long)built >= gfx_count && !warm_stopping()) { nvk_gfx_warm_finished(gfx); nvk_gfx_warm_persist(gfx); }
+                } else (void)warm_sleep_or_stop(WARM_IDLE_MS);   // 池在建：每 250 毫秒看一次进度，照常定期落盘
             } else if (list_done) { drained = 1; atomic_store(&g_why, WHY_DONE); warm_progress("全部完成"); }
             if (drained) atomic_store(&g_wp_phase, WARM_DONE);
-            if (more) idle_rounds = 0;
             if (!drained && !did) (void)warm_sleep_or_stop(WARM_TICK_MS);
-        } else {
-            idle_rounds = 0;
         }
         {
             int64_t now = warm_now_ms();
             if (!drained) (void)wp_sample(warm_now_ns(), warm_rows_done());   // 没人读时速率窗口也往前走（同 iOS）
             if (!drained && now - last_log >= WARM_LOG_MS) { last_log = now; warm_progress("进度"); }
             // 定期落盘：玩家直接杀进程时没有 Stop，本局记录靠这一步落盘（文件有界，原子写；
-            // 只有载荷变更才写盘，热度可等停局保存）。
-            if (now >= next_save) {
-                next_save = now + WARM_SAVE_MS;
-                warm_persist(0, "定期");
-                nvk_gfx_warm_persist(gfx);
-            }
+            // 只有载荷变更才写盘，热度可等停局保存）。成批新配方安静后提前落一次（warm_tick_save）。
+            warm_tick_save(now, &sv, gfx, gpl_warm_active);
         }
         continue;
 idle:
+        if (gpl_warm_active && !gpl_warm_sealed) {
+            nvk_gpl_warm_seal();
+            gpl_warm_sealed = 1;
+        }
+        if (gpl_warm_active) nvk_gpl_warm_persist();
         if (!did) {
             (void)warm_sleep_or_stop(WARM_IDLE_MS);
-            int64_t now = warm_now_ms();
-            if (now >= next_save) {
-                next_save = now + WARM_SAVE_MS;
-                warm_persist(0, "定期");
-                nvk_gfx_warm_persist(gfx);
-            }
+            warm_tick_save(warm_now_ms(), &sv, gfx, 0);
         }
     }
 stopped:
+    if (gpl_warm_active) nvk_gpl_warm_stop();
     nvk_gfx_warm_end(gfx);
+    nvk_gfx_hints_release();
     warm_exit_stop();
     return NULL;
 }
 
 void nvk_warm_start(void) {
-    if (!warm_on()) { atomic_store(&g_why, WHY_OFF); return; }
+    if (!warm_on()) { nvk_gfx_hints_close(); atomic_store(&g_why, WHY_OFF); return; }
     pthread_mutex_lock(&g_mu);
     if (g_state != W_IDLE || g_live || atomic_load(&g_retired)) { pthread_mutex_unlock(&g_mu); return; }
+    nvk_gfx_hints_open();
     memset(g_pretry, 0, sizeof g_pretry);
     memset(g_qretry, 0, sizeof g_qretry);
     g_alias_first = nvn_plat_flag("nvk_warm_alias_first", 1) != 0;
@@ -508,6 +648,7 @@ void nvk_warm_start(void) {
     g_live = 1;
     int rc = nvk_driver_thread_create(&g_th, warm_main, NULL, 0);   // 预热建管线：会进驱动编译器
     if (rc) {
+        nvk_gfx_hints_close();
         g_live = 0;
         g_state = W_IDLE;
         pthread_mutex_unlock(&g_mu);
@@ -543,6 +684,7 @@ int nvk_warm_stop(void) {
 
     int saver_ok = 1;
     if (spawn_saver) {
+        nvk_gfx_hints_release();   // 还没 start 就停局，初始化期间也可能已经收过提示
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);

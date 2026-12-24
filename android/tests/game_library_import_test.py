@@ -8,6 +8,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 JAVA = ROOT / 'app/src/main/java'
+# 探针进程只防挂死：判红靠探针自己的有界等待（导入收尾每步 120 秒、回报 10 秒），给出具名原因。
+# 原先外层 20 秒比探针内部的等待还短，门禁机四槽并跑时 51 项那支被外层先掐断，只剩 TimeoutExpired（12-19 main 8d07bb8b8 先红后绿）。
+PROBE_HANG_GUARD = 600
 GAME_LIBRARY = JAVA / 'org/s2arm/android/GameLibrary.java'
 LIBRARY_ACTIVITY = JAVA / 'org/s2arm/android/LibraryActivity.java'
 
@@ -33,8 +36,8 @@ STUBS = {
  public static ClipData newRawUri(CharSequence label,Uri uri){throw new AssertionError("diagnostic share unexpectedly called");}
  public static ClipData newPlainText(CharSequence label,CharSequence text){return new ClipData();} }''',
 'android/content/SharedPreferences.java': '''package android.content; public interface SharedPreferences {
- boolean getBoolean(String key,boolean fallback); int getInt(String key,int fallback); Editor edit();
- interface Editor { Editor putBoolean(String key,boolean value); Editor putInt(String key,int value); void apply(); } }''',
+ boolean getBoolean(String key,boolean fallback); int getInt(String key,int fallback); String getString(String key,String fallback); Editor edit();
+ interface Editor { Editor putBoolean(String key,boolean value); Editor putInt(String key,int value); Editor putString(String key,String value); Editor remove(String key); void apply(); } }''',
 'android/provider/OpenableColumns.java': '''package android.provider; public interface OpenableColumns { String DISPLAY_NAME="_display_name"; }''',
 'android/database/Cursor.java': '''package android.database; public interface Cursor extends AutoCloseable {
  boolean moveToNext(); String getString(int i); void close(); }''',
@@ -62,10 +65,14 @@ STUBS = {
   private final java.util.Map<String,Object> values=new java.util.HashMap<>();
   public boolean getBoolean(String key,boolean fallback){return (Boolean)values.getOrDefault(key,fallback);}
   public int getInt(String key,int fallback){return (Integer)values.getOrDefault(key,fallback);}
+  public String getString(String key,String fallback){return (String)values.getOrDefault(key,fallback);}
   public SharedPreferences.Editor edit(){return new SharedPreferences.Editor(){private final java.util.Map<String,Object> staged=new java.util.HashMap<>();
    public SharedPreferences.Editor putBoolean(String key,boolean value){staged.put(key,value);return this;}
    public SharedPreferences.Editor putInt(String key,int value){staged.put(key,value);return this;}
-   public void apply(){values.putAll(staged);}
+   public SharedPreferences.Editor putString(String key,String value){staged.put(key,value);return this;}
+   private final java.util.Set<String> removed=new java.util.HashSet<>();
+   public SharedPreferences.Editor remove(String key){removed.add(key);return this;}
+   public void apply(){values.keySet().removeAll(removed);values.putAll(staged);}
   };}
  } }''',
 'android/content/pm/ApplicationInfo.java': '''package android.content.pm; public class ApplicationInfo {
@@ -193,27 +200,28 @@ STUBS = {
   public AlertDialog show(){return new AlertDialog();} } }''',
 'org/s2arm/android/R.java': '''package org.s2arm.android; public class R { public static class string { public static final int panel_close=9001, snap_setting=9801, snap_setting_note=9802, snap_toggle_failed=9803, gpu_driver_import=9401, gpu_driver_zip=9402, gpu_driver_folder=9403, gpu_driver_clear=9404, gpu_driver_none=9405, gpu_driver_current=9406, gpu_driver_ok=9407, gpu_driver_cleared=9408, gpu_driver_not_archive=9409, gpu_driver_too_big=9410, gpu_driver_bad=9411, gpu_driver_no_external=9412, gpu_driver_io=9413, gpu_driver_io_detail=9414, gpu_readiness_open=9415, gpu_readiness_title=9416, gpu_readiness_copy=9417, gpu_readiness_copied=9418, gpu_readiness_system=9419, gpu_readiness_empty=9420, gpu_driver_known_bad=9421, settings_toggle_fullscreen=9201, settings_fullscreen_patch_note=9202, settings_fps_title=9203, settings_fps_patch_note=9204, settings_patch_note=9205, import_game=1, fps_overlay_show=2, export_diagnostics=3, export_diagnostics_running=4, export_diagnostics_failed=5, export_diagnostics_done=6,
  library_delete=9101, library_delete_cancel=9102, library_delete_title=9103, library_delete_message=9104, library_delete_busy_playing=9105, library_delete_busy_import=9106, library_deleted=9107, library_delete_failed=9108, library_deleted_with_saves=9109, library_delete_saves=9110,
- library_game_starting=7, library_current_game=8, library_switch_title=9, library_switch_message=10, library_switch_confirm=11, library_switch_waiting=12, library_switch_timeout=13, library_launch_failed=14, library_switch_cancel=15, player_err_fmt=100, player_err_import=101, player_err_start=102, player_err_no_space=103, player_err_no_space_next=104, player_err_apk=105, player_err_apk_next=106, player_err_access=107, player_err_access_next=108, player_err_pack=109, player_err_pack_next=110, player_err_other=111, player_err_other_next=112, player_err_vulkan10=990, player_err_vulkan10_next=991, library_title=113, library_more=114, import_progress=115,
+ library_game_starting=7, library_current_game=8, library_switch_title=9, library_switch_message=10, library_switch_confirm=11, library_switch_waiting=12, library_switch_timeout=13, library_launch_failed=14, library_switch_cancel=15, player_err_fmt=100, player_err_import=101, player_err_start=102, player_err_no_space=103, player_err_no_space_next=104, player_err_apk=105, player_err_apk_next=106, player_err_access=107, player_err_access_next=108, player_err_pack=109, player_err_pack_next=110, player_err_other=111, player_err_other_next=112, player_err_vulkan10=990, player_err_vulkan10_next=991, player_err_32bit=993, player_err_32bit_next=994, library_title=113, library_more=114, import_progress=115,
  save_diagnostics=116, save_diagnostics_done=117, save_diagnostics_failed=118,
  player_err_all_files=130, player_err_all_files_next=131, player_err_in_place=132, player_err_in_place_next=133,
  in_place_game=134, in_place_access_title=135, in_place_access_text=136, in_place_access_open=137, in_place_not_local=138,
- last_session_dismiss=119, quality_high=139, quality_saver=140, quality_note=141, ui_language_restart=9601,
+ last_session_dismiss=119, scaling_filter=139, scaling_filter_note=141, ui_language_restart=9601,
  mods_title=142, mods_for_game=143, mods_no_game=144, mods_import_zip=145, mods_import_folder=146, mods_none=147, mods_item=148, mods_remove=149,
  mods_working=150, mods_imported=151, mods_failed=152, mods_err_not_archive=153, mods_err_too_many=154, mods_err_too_large=155, mods_err_no_romfs=156,
  mods_err_missing=157, mods_err_name_taken=158, mods_note_other_game=159, mods_note_exefs=160, mods_note_empty=161, mods_note=162,
  stall_off_note=163, stall_reopen=164, stall_reopen_failed=165, ldn_settings=166,
  import_save=167, import_save_select_game=168, import_save_reading=169, import_save_summary=170,
- import_save_confirm_title=171, import_save_confirm=172, import_save_access_failed=173, import_save_failed=174, import_save_done=175, export_save=176, export_save_backup=177, export_save_running=178, export_save_ready=179, export_save_done=180, export_save_cancelled=181, export_save_none=182, export_save_dir_failed=183, export_save_select_game=184, export_save_no_backup=185, export_save_busy=186, export_save_failed=187, export_save_running_game=188, export_save_changed=189, cpatch_open=190, cpatch_load_failed=191, game_language=192,
+ import_save_confirm_title=171, import_save_confirm=172, import_save_access_failed=173, import_save_failed=174, import_save_done=175, import_save_pick_file=1001, import_save_pick_folder=1002, import_save_community_summary=1003, import_save_pending_done=1004, export_save=176, export_save_backup=177, export_save_running=178, export_save_ready=179, export_save_done=180, export_save_cancelled=181, export_save_none=182, export_save_dir_failed=183, export_save_select_game=184, export_save_no_backup=185, export_save_busy=186, export_save_failed=187, export_save_running_game=188, export_save_changed=189, cpatch_open=190, cpatch_load_failed=191, game_language=192,
  library_installed=193, library_updated=194, library_already_installed=195, library_registered_in_place=196, in_place_progress=197,
  mods_err_io=198, export_save_write_failed=199, export_save_other=200, settings_app_section=201, settings_game_section=202, report_problem=203,
  library_stale_text=9202,
  import_games=204, import_refresh=205, import_how=206, import_how_title=207, import_how_text=208, import_dismiss=209, import_running=210, import_opening=211,
  import_missing_img=212, import_missing_s2arm=213, import_pair_mismatch=214, import_format_unsupported=215, import_abi_mismatch=216, import_app_too_old=217,
- import_no_space=218, import_bad_file=219, import_failed_other=220, import_pack_too_old=221, import_no_space_need=222, import_game_running=223, import_version_mismatch=224, library_image_missing_title=225, library_image_missing_text=226, library_unusable_title=227, library_unusable_app_text=228, library_unusable_broken_text=229, odpack_entry=230, odpack_beta_note=231, fps_overlay_position=9301; }
- public static class array { public static final int fps_overlay_positions=9302; } }''',
+ import_no_space=218, import_bad_file=219, import_failed_other=220, import_pack_too_old=221, import_no_space_need=222, import_game_running=223, import_version_mismatch=224, library_image_missing_title=225, library_image_missing_text=226, library_unusable_title=227, library_unusable_app_text=228, library_unusable_broken_text=229, odpack_entry=230, odpack_beta_note=231, fps_overlay_position=9301, fps_overlay_item_fps=9303, fps_overlay_item_memory=9304, fps_overlay_item_temperature=9305, fps_overlay_fps=9306; }
+ public static class array { public static final int fps_overlay_positions=9302, scaling_filter_labels=9303; } }''',
 'org/s2arm/android/NativeBridge.java': '''package org.s2arm.android; final class NativeBridge {
  static final int LIBRARY_STALE=2; static int libraryState(String revisionRoot){return 0;}
  static RuntimeLibrary loaded(){throw new AssertionError("save import unexpectedly called");}
+ static void configureRunVersion(String packedLine,String runLine){}
  static void load(RuntimeLibrary runtime,String apk,String[] splits,String nativeDir) throws RuntimeLibrary.Rejected {
   throw new AssertionError("save import unexpectedly called");}
  static byte[] saveTransfer(byte[] request){throw new AssertionError("save service unexpectedly called");}
@@ -234,6 +242,9 @@ STUBS = {
 'org/s2arm/android/GameVolumeSettings.java': '''package org.s2arm.android; final class GameVolumeSettings {
  static String item(android.content.Context c, String t) {return "sound";}
  static void showLibrary(android.app.Activity a, String t, Runnable r) {throw new AssertionError("game volume unexpectedly opened");} }''',
+# 换号后每款设置迁移另有 game_identity_prefs_test（真类、真 SharedPreferences 语义）；这里导入流程只要调用点编得过、迁了几项不判
+'org/s2arm/android/GameIdentityPrefs.java': '''package org.s2arm.android; final class GameIdentityPrefs {
+ static int migrate(android.content.Context c, String from, String to) {return 0;} }''',
 # #528 第 13 项：社区补丁页另有 community_patch_settings_test；这里面板读表回「包里没有」，点开 / 起局快照不该走到
 'org/s2arm/android/CommunityPatchSettings.java': '''package org.s2arm.android; final class CommunityPatchSettings {
  static String table(android.content.Context c, String t) throws java.io.IOException, BootContract.BadGame {return null;}
@@ -263,6 +274,9 @@ STUBS = {
  public static final String EXTRA="resume"; public static String requireSame(File f,int p,String t,File g) throws IOException,BootContract.BadGame{return t;} }''',
 # 在手机上出包（Beta）页：库页只拿它的类开页面；真类连着前台服务与 android.system，这里不编
 'org/s2arm/android/PackActivity.java': '''package org.s2arm.android; public class PackActivity {}''',
+# 库页这一半的换程序重新起局（LibraryRelaunch）：真类连着加载页 MainActivity 与 ProgramRelaunch（android.system），这里不编；本测各局都不是换程序起的局
+'org/s2arm/android/LibraryRelaunch.java': '''package org.s2arm.android; final class LibraryRelaunch {
+ LibraryRelaunch(android.app.Activity a,android.os.Handler h,java.util.function.Consumer<String> s,java.util.function.Consumer<String> f){} void ifAsked(){} }''',
 'org/s2arm/android/GameActivity.java': '''package org.s2arm.android; import android.content.*; public class GameActivity { static final String SWITCH_EXTRA="org.s2arm.android.SWITCH_GAME", NAME_EXTRA="s2arm.game_name";
  public static int runningPid(Context c){return 0;} public static Intent launch(Context c,Intent i,String t){return i.putExtra("fixture.title",t);} }''',
 'org/s2arm/android/BootSpecSource.java': '''package org.s2arm.android; import java.io.*; import android.content.Context;
@@ -296,7 +310,7 @@ final class GpuReadiness { static final class Report { boolean empty = true; } s
 import java.io.*; import java.nio.file.*; import java.lang.reflect.*; import java.util.concurrent.*;
 public class ImportProbe {
  static int checks; static boolean refused; static String refusal;
- static void done(BlockingQueue<String> q) throws Exception { refused=false; refusal=null; long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(4);
+ static void done(BlockingQueue<String> q) throws Exception { refused=false; refusal=null; long end=System.nanoTime()+TimeUnit.SECONDS.toNanos(120);
   // 收尾信号是库清单那行「Games: …」，它只进日志（不当状态发给界面）；界面队列只看拒绝原因，它先于收尾发出，收尾后再排空一遍
   while(System.nanoTime()<end){String s=q.poll(50,TimeUnit.MILLISECONDS); note(s); if(s!=null && s.startsWith("Games:") && q==android.util.Log.queue)return;
    String l=q==android.util.Log.queue?null:android.util.Log.queue.poll(); if(l!=null && l.startsWith("Games:")){for(String r;(r=q.poll())!=null;)note(r);return;}}
@@ -646,7 +660,7 @@ class GameLibraryImportTest(unittest.TestCase):
             sources = []
             for relative, content in STUBS.items():
                 if preferences_not_published and relative == 'android/content/Context.java':
-                    before = 'public void apply(){values.putAll(staged);}'
+                    before = 'public void apply(){values.keySet().removeAll(removed);values.putAll(staged);}'
                     self.assertEqual(content.count(before), 1)
                     content = content.replace(before, 'public void apply(){}')
                 path = base / 'src' / relative
@@ -713,7 +727,7 @@ class GameLibraryImportTest(unittest.TestCase):
             return subprocess.run(
                 ['java', '-Djava.io.tmpdir=' + str(base), '-cp', str(base / 'classes'),
                  probe or ('org.s2arm.android.W2ImportProbe' if w2 else 'org.s2arm.android.ImportProbe'), str(base / 'data')],
-                capture_output=True, text=True, timeout=20)
+                capture_output=True, text=True, timeout=PROBE_HANG_GUARD)
 
     def test_player_launch_requests_notification_permission_once(self):
         result = self.run_contract(probe='org.s2arm.android.NotificationLaunchProbe')

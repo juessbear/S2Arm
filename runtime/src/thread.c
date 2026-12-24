@@ -25,9 +25,12 @@
 #include <mach/mach.h>
 #include <pthread/qos.h>
 #include "s2a_qos.h"   // 全进程线程调度档一张表
+#include "s2a_wg_guard.h"   // 帧间隔工作组按读数进 / 退组的判定
 #include <os/workgroup.h>
 #endif
 #include <dlfcn.h>
+#include "s2a_mono_wait.h"   // 带超时的等待按单调钟算截止（墙钟被校时会跳）：苹果与安卓都用（thread_android.inc 的停世界等待）
+#include "s2a_funcstart.h"   // 宿主地址越过最近有名符号时给真正所在的无符号函数（12-21 treg_sweep_gone+0x7b0 之鉴）
 #if defined(__APPLE__)
 #include <mach/mach_time.h>
 #else
@@ -248,7 +251,7 @@ void s2a_thread_ipc_now(uint32_t handle, int cmd) {
 static int thread_condition_wait(thr_t *t, pthread_cond_t *cv, const struct timespec *deadline) {
 #if defined(__APPLE__)
     (void)t;
-    return deadline ? pthread_cond_timedwait(cv, &G, deadline) : pthread_cond_wait(cv, &G);
+    return deadline ? s2a_cond_wait_mono(cv, &G, deadline) : pthread_cond_wait(cv, &G);   // deadline 一律是单调钟（s2a_mono_after_ns）
 #else
     return android_condition_wait(t, cv, deadline);
 #endif
@@ -650,7 +653,7 @@ static void wt_bucket(int k, uint64_t ns) { int b = ns < 1000 ? 0 : ns < 10000 ?
 static _Atomic int g_t_hostwakes; int s2a_test_host_wakes(void) { return atomic_load(&g_t_hostwakes); }
 void (*s2a_test_wake_pending)(void);   // 状态改完、宿主唤醒还没发的那一小段
 void (*s2a_test_wake_sent)(void);      // 宿主唤醒已发、发的一方还没从调用里出来的那一小段
-void s2a_test_wl_cap(uint64_t ns);
+uint64_t s2a_test_wl_cap(uint64_t ns);
 void s2a_test_stop_flag(void) { extern int (*s2a_test_boundary(void))(void); g_stop_boundary = s2a_test_boundary(); atomic_store(&g_session_stop, 1); }
 int s2a_test_exited(uint32_t h);
 #endif
@@ -829,7 +832,7 @@ int s2a_det_replaying(void); void s2a_det_acquire(void), s2a_det_release(void); 
 static int64_t block_det(thr_t *t, int64_t ns) {
     int mode = s2a_det_replaying() ? 3 : s2a_det_mode();   // 分叉后的重放按真等走
     struct timespec dl;
-    if (ns > 0) { clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += ns / 1000000000; dl.tv_nsec += ns % 1000000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; } }
+    if (ns > 0) { dl = s2a_mono_after_ns((uint64_t)ns); }
     pthread_mutex_unlock(&G); s2a_det_release();
     for (int real = mode != 3;; real = 1) {
         if (real) { glock(); while (!t->woke && (thread_condition_wait(t, &t->cv, ns > 0 ? &dl : NULL)) != ETIMEDOUT) {} pthread_mutex_unlock(&G); }
@@ -839,7 +842,7 @@ static int64_t block_det(thr_t *t, int64_t ns) {
     }
     int64_t want = 0; int woke = s2a_det_wait_outcome(t->woke, t->woke ? t->wres : R_TIMEOUT, &want);
     if (mode == 3 && woke && !t->woke) {   // 录的被唤醒：等真唤醒（10 秒上限）
-        struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += 10;
+        struct timespec dl = s2a_mono_after_ns(10000000000ull);
         while (!t->woke) if (thread_condition_wait(t, &t->cv, &dl) == ETIMEDOUT) { s2a_det_diverge_note("录的被唤醒，重放 10 秒等不到唤醒"); break; }
     }
     if (mode == 3 && !woke && t->woke && t->wkind != 4) s2a_det_diverge_note("录的超时，重放时已被唤醒（锁 / 条件 / 地址）");
@@ -868,7 +871,7 @@ static int64_t block(thr_t *t, int kind, int64_t ns) {
     if (s2a_det_mode()) return block_det(t, ns);
 #endif
     struct timespec dl;
-    if (ns > 0) { clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += ns / 1000000000; dl.tv_nsec += ns % 1000000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; } }
+    if (ns > 0) { dl = s2a_mono_after_ns((uint64_t)ns); }
     wait_diag_block_locked(t, kind, ns, ns > 0 ? &dl : NULL);
 #if defined(__APPLE__)
     // 带超时：在本线程 kqueue 上等按时定时器或唤醒方的用户事件（按时醒，见 thr_kq）；放 G 等、拿回 G 复查 woke，唤醒在 G 下置位，不会丢
@@ -1310,7 +1313,10 @@ static void stop_tramp(void) { thread_exit(cur()); __builtin_unreachable(); }
 void sw_thread_returned(void) { die("游戏线程入口函数返回（Horizon 要求 ExitThread）"); }
 #endif
 
-// ---------- 帧间隔工作组（缺省关；S2A_WORKGROUP=1/render/all 可开）：iOS 游戏把每帧开始 / 截止交给系统 ----------
+// ---------- 帧间隔工作组（缺省按读数进组：S2A_WORKGROUP 不设；=0 关；=1/render/all 常开对照）：iOS 游戏把每帧开始 / 截止交给系统 ----------
+// 按读数（12-19 #3041）：每个 10 秒能耗窗（energy.c → s2a_wg_window）按 s2a_wg_guard.h 判，帧赶不上 + 进程被挪下性能核 + 瓶颈在 CPU 才进组，
+//   帧稳住连续 3 窗退组。成员 = s2a_qos.h 里 USER_INTERACTIVE 角色：出图线程、游戏主线程、提交线程，以及直连层编码 dm-encode / 统一缓冲拷贝 dm-ub-copy /
+//   上屏 nvn-present(-link)——它们各自在循环里调 s2a_wg_member_tick（os_workgroup_join / leave 只能本线程调），所以进 / 退组要到成员下次醒来才生效。
 // 渲染线程（S2A.GPU，s2a_frame_presented 首次调时）与游戏线程加入同一个 os_workgroup_interval；渲染线程每次出图结束上一帧间隔、开始下一帧，
 // 截止 = 现在 + 帧周期：缺省每帧取标称帧率（ap_host.c s2a_ap_nominal_fps，出图实际跟的节拍，60 帧表 / 帧步进 / 过热封顶切换都跟着变；还没报过按 30），
 //   S2A_WG_PERIOD_MS 设了就固定用它（A/B 用）。系统性能控制器知道截止后可按时用低频 / 能效核做完。
@@ -1323,14 +1329,17 @@ static __thread int t_wg_joined;
 // 10-30 帧率能耗线分档（维护者 A/B）：S2A_WORKGROUP=1 出图线程 + 游戏主线程（原样）；=render 只有出图线程；=all 再加每条游戏线程
 //   （它第一次进线程类系统调用时在自己线程上加入：os_workgroup_join 只能本线程调）。丝之歌：工作组开 P 核 1.9 → 3.5 GHz、慢帧仍 2.6%，
 //   留在能效核约 1.4 GHz 的是没进组的 Unity 工作线程（nx-86/87/88），要看它们进组后慢帧动不动
-static int g_wg_mode;   // 1 出图 + 主线程，2 只有出图，3 全部游戏线程
+static int g_wg_mode;   // 1 USER_INTERACTIVE 角色常在组（12-19 前只有出图 + 主线程），2 只有出图，3 再加全部游戏线程，4 按读数（缺省）
+static _Atomic int g_wg_want;   // 成员该不该在组里：1–3 档恒 1，4 档由 s2a_wg_window 按读数改
+static _Atomic uint32_t g_wg_frames, g_wg_slow;   // 本窗上屏帧数 / 其中慢帧（> 1.5 个帧周期），s2a_wg_frame 记、s2a_wg_window 取走清零
 static int wg_on(void) {
     if (g_wg_state) return g_wg_state > 0;
     g_wg_state = -1;
     // 缺省关（10-30 丝之歌三条路线干净读数：只开短睡退避 1.69 W；再开工作组 all 2.47 W；工作组 + 退避压到 20 µs 4.83 W，都 60 帧、慢帧 0%）：
     //   工作组把线程钉在性能核高频，功耗只升不降；退避才是省电的那一半。S2A_WORKGROUP=1 / render / all 仍可开（对照用）
-    const char *e = getenv("S2A_WORKGROUP"); if (!e || !*e) e = "0";
-    g_wg_mode = !strcmp(e, "1") ? 1 : !strcmp(e, "render") ? 2 : !strcmp(e, "all") ? 3 : 0;
+    //   12-19 起缺省改按读数（4 档）：只在被挪下性能核、帧赶不上时进组，平时不在组里、功耗同关着
+    const char *e = getenv("S2A_WORKGROUP"); if (!e || !*e) e = "auto";
+    g_wg_mode = !strcmp(e, "1") ? 1 : !strcmp(e, "render") ? 2 : !strcmp(e, "all") ? 3 : !strcmp(e, "auto") ? 4 : 0;
     if (!g_wg_mode) { LOG("帧间隔工作组：关（S2A_WORKGROUP=%s）", e); return 0; }
     const char *pm = getenv("S2A_WG_PERIOD_MS"); double ms = pm ? atof(pm) : 0;
     mach_timebase_info(&g_wg_tb); g_wg_period = ms > 0 ? (uint64_t)(ms * 1e6 * g_wg_tb.denom / g_wg_tb.numer) : 0;
@@ -1339,31 +1348,66 @@ static int wg_on(void) {
     mk_t mk = h ? (mk_t)dlsym(h, "AudioWorkIntervalCreate") : NULL;
     g_wg = mk ? mk("s2a.frame", OS_CLOCK_MACH_ABSOLUTE_TIME, NULL) : NULL;
     if (!g_wg) { LOG("【红】帧间隔工作组：AudioWorkIntervalCreate %s，本功能关", mk ? "返回空" : "找不到"); return 0; }
-    g_wg_state = 1; LOG("帧间隔工作组：开（%s：%s，帧周期 %s）", e, g_wg_mode == 1 ? "出图线程 + 游戏主线程" : g_wg_mode == 2 ? "只有出图线程" : "出图线程 + 全部游戏线程", g_wg_period ? pm : "跟标称帧率"); return 1;
+    atomic_store(&g_wg_want, g_wg_mode != 4);
+    g_wg_state = 1; LOG("帧间隔工作组：开（%s：%s，帧周期 %s）", e, g_wg_mode == 1 ? "出图 / 主线程 / 提交 / 编码 / 拷贝 / 上屏常在组" : g_wg_mode == 2 ? "只有出图线程" : g_wg_mode == 3 ? "出图 / 编码 / 拷贝 / 上屏 + 全部游戏线程常在组" :
+        "按读数进组：出图 / 主线程 / 提交 / 编码 / 拷贝 / 上屏，被挪下性能核且帧赶不上时进、帧稳住 3 窗退", g_wg_period ? pm : "跟标称帧率"); return 1;
 }
 static __thread os_workgroup_join_token_s t_wg_tok;   // 本线程加入时拿的令牌：离开必须由同一线程用同一令牌（os_workgroup_leave）
 static void wg_join_self(const char *who) {
     if (t_wg_joined || !wg_on()) return;
     int rc = os_workgroup_join((os_workgroup_t)g_wg, &t_wg_tok);
     t_wg_joined = rc == 0 ? 1 : -1;
-    if (rc) LOG("【红】帧间隔工作组：%s 加入失败 rc=%d", who, rc); else LOG("帧间隔工作组：%s 已加入", who);
+    if (rc) LOG("【红】帧间隔工作组：%s 加入失败 rc=%d", who, rc); else if (g_wg_mode != 4) LOG("帧间隔工作组：%s 已加入", who);   // 4 档进退组由 s2a_wg_window 打一行汇总
 }
 static void wg_leave_self(void) {
-    if (t_wg_joined != 1) return;
+    if (t_wg_joined != 1) { t_wg_joined = -1; return; }
     os_workgroup_leave((os_workgroup_t)g_wg, &t_wg_tok); t_wg_joined = -1;   // -1：不再重新加入（线程正在退出）
 }
+static void wg_leave_live(void) { if (t_wg_joined == 1) { os_workgroup_leave((os_workgroup_t)g_wg, &t_wg_tok); t_wg_joined = 0; } }   // 退组、之后还能再进（4 档）
+// 成员线程在自己的循环里调（直连层编码 / 拷贝 / 上屏 / 提交线程，游戏主线程在线程类系统调用入口）：按 g_wg_want 进 / 退组。快路径只读两个变量
+void s2a_wg_member_tick(const char *who) {
+    if (g_wg_state < 0 || t_wg_joined < 0) return;
+    int want = atomic_load_explicit(&g_wg_want, memory_order_relaxed);
+    if (g_wg_state > 0 && want == (t_wg_joined == 1)) return;
+    if (!wg_on() || g_wg_mode == 2) return;
+    if (atomic_load(&g_wg_want)) wg_join_self(who); else wg_leave_live();
+}
+void s2a_wg_member_leave(void) { if (g_wg_state > 0) wg_leave_self(); }   // 会退出的成员线程（上屏链接线程）退出前调：带着工作组退出会被系统库中止进程
 // 每上屏一帧（ap_host.c s2a_frame_presented，渲染线程）：首次在本线程加入；结束上一帧间隔、开始下一帧。fps = 当前标称帧率（0 = 还没报过，按 30）
 void s2a_wg_frame(int fps) {
     if (!wg_on()) return;
-    if (!t_wg_joined) wg_join_self("渲染线程");
-    if (t_wg_joined < 0) return;
-    static int started;
-    if (started) { int frc = os_workgroup_interval_finish(g_wg, NULL); if (frc) { static int n; if (!n++) LOG("【红】帧间隔工作组：interval_finish rc=%d", frc); } }
     uint64_t now = thread_clock(), per = g_wg_period;
     if (!per) { per = (uint64_t)(1e9 / (fps > 0 ? fps : 30) * g_wg_tb.denom / g_wg_tb.numer); }
+    static uint64_t last; if (last) { atomic_fetch_add_explicit(&g_wg_frames, 1, memory_order_relaxed); if ((now - last) * 2 > per * 3) atomic_fetch_add_explicit(&g_wg_slow, 1, memory_order_relaxed); } last = now;
+    static int started;
+    if (!atomic_load_explicit(&g_wg_want, memory_order_relaxed)) {   // 4 档不在组里：收掉在跑的间隔再退组
+        if (t_wg_joined == 1) { if (started) os_workgroup_interval_finish(g_wg, NULL); started = 0; wg_leave_live(); }
+        return; }
+    if (!t_wg_joined) wg_join_self("渲染线程");
+    if (t_wg_joined < 0) return;
+    if (started) { int frc = os_workgroup_interval_finish(g_wg, NULL); if (frc) { static int n; if (!n++) LOG("【红】帧间隔工作组：interval_finish rc=%d", frc); } }
     int rc = os_workgroup_interval_start(g_wg, now, now + per, NULL);
     if (rc) { LOG("【红】帧间隔工作组：interval_start rc=%d，本功能关", rc); g_wg_state = -1; return; }
     started = 1;
+}
+// 每个 10 秒能耗窗（energy.c s2a_energy_capture）调一次：pshare = 进程 CPU 时间里性能核占比（< 0 = 读不到），gpu = GPU 忙 / 墙钟（< 0 = 读不到），sec = 窗口秒数。
+// 4 档按 s2a_wg_guard.h 进 / 退组；变化时打一行：这一窗与上一窗的帧率、慢帧、性能核占比、GPU 忙，以及变化后第一窗的同样读数（诊断库验效果用）
+void s2a_wg_window(double pshare, double gpu, double sec) {
+    uint32_t fr = atomic_exchange(&g_wg_frames, 0), sl = atomic_exchange(&g_wg_slow, 0);
+    if (g_wg_state <= 0 || g_wg_mode != 4 || pshare < 0 || sec <= 0) return;
+    static s2a_wg_guard g; static struct { uint32_t fr, sl; double ps, gp, sec; } prev; static int after;   // after：刚变过，下一窗打「变化后首窗」
+    #define WG_W(f, s, p, q, t) ((t) > 0 ? (f) / (t) : 0.0), (f) ? 100.0 * (s) / (f) : 0.0, 100.0 * (p), (q) < 0 ? -1.0 : 100.0 * (q)
+    if (after) { LOG("帧间隔工作组：%s后首窗 %.1f 帧/秒、慢帧 %.0f%%、性能核占比 %.0f%%、GPU 忙 %.0f%%", after > 0 ? "进组" : "退组", WG_W(fr, sl, pshare, gpu, sec)); after = 0; }
+    int a = s2a_wg_guard_step(&g, (int)fr, (int)sl, pshare, gpu);
+    if (a) {
+        atomic_store(&g_wg_want, a > 0);
+        LOG("帧间隔工作组：%s（本窗 %.1f 帧/秒、慢帧 %.0f%%、性能核占比 %.0f%%、GPU 忙 %.0f%%；上一窗 %.1f 帧/秒、慢帧 %.0f%%、性能核占比 %.0f%%、GPU 忙 %.0f%%）",
+            a > 0 ? "进组（帧赶不上、进程被挪下性能核、瓶颈在 CPU）" : "退组（连续 3 窗慢帧 < 2%）", WG_W(fr, sl, pshare, gpu, sec),
+            WG_W(prev.fr, prev.sl, prev.ps, prev.gp, prev.sec));
+        after = a;
+    }
+    #undef WG_W
+    prev.fr = fr; prev.sl = sl; prev.ps = pshare; prev.gp = gpu; prev.sec = sec;
 }
 
 #else
@@ -1396,7 +1440,7 @@ uint32_t s2a_thread_main_init(void) {
 #if defined(__APPLE__)
     set_qos(guest_qos(1, 7));
     atomic_store(&g_main_mach, pthread_mach_thread_np(pthread_self()));   // 心跳读它的调度档 / 当前优先级（s2a_guest_main_sched）
-    if (wg_on() && g_wg_mode != 2) wg_join_self("游戏主线程");
+    if (wg_on() && g_wg_mode != 2) s2a_wg_member_tick("游戏主线程");   // 1 / 3 档当场进组；4 档按读数（线程类系统调用入口再看）
 #elif defined(__ANDROID__)
     if (s2a_android_set_thread_nice) s2a_android_set_thread_nice(0);
 #endif
@@ -1955,10 +1999,11 @@ static void sched_nocore_top(void) {   // 收局：「在跑客体却不持核�
 }
 static void hc_ret_str(uint64_t ret, char *b, size_t n) {   // 返回地址 + 宿主符号（dladdr 只解析，不加锁）
     Dl_info d;
-    if (ret && dladdr((void *)(uintptr_t)ret, &d) && d.dli_sname) {
+    char fn[96]; uintptr_t from; const char *nm;
+    if (ret && dladdr((void *)(uintptr_t)ret, &d) && (nm = s2a_func_name(&d, (uintptr_t)ret, fn, sizeof fn, &from))) {
         const char *im = d.dli_fname ? strrchr(d.dli_fname, '/') : NULL; im = im ? im + 1 : d.dli_fname;
-        snprintf(b, n, "%#llx（%s+%#llx，%s）", (unsigned long long)ret, d.dli_sname,
-                 (unsigned long long)(ret - (uint64_t)(uintptr_t)d.dli_saddr), im ? im : "?");
+        snprintf(b, n, "%#llx（%s+%#llx，%s）", (unsigned long long)ret, nm,
+                 (unsigned long long)(ret - (uint64_t)from), im ? im : "?");
     } else snprintf(b, n, "%#llx", (unsigned long long)ret);
 }
 static void sched_corewait_top(int thr);
@@ -2067,8 +2112,8 @@ static void *preempt_watchdog(void *a) {
         pthread_mutex_lock(&g_cmu);
         while (!g_ncw && !sched_diag()) pthread_cond_wait(&g_wd_cv, &g_cmu);   // 调度诊断关：空闲期没事可做，等第一个等核者叫醒（不再每 20 ms 醒一次采样）
         while (!g_ncw) {
-            struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 20000000; if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
-            if (pthread_cond_timedwait(&g_wd_cv, &g_cmu, &dl) == ETIMEDOUT && !g_ncw) { pthread_mutex_unlock(&g_cmu); sched_sample(); pthread_mutex_lock(&g_cmu); }
+            struct timespec dl = s2a_mono_after_ns(20000000);
+            if (s2a_cond_wait_mono(&g_wd_cv, &g_cmu, &dl) == ETIMEDOUT && !g_ncw) { pthread_mutex_unlock(&g_cmu); sched_sample(); pthread_mutex_lock(&g_cmu); }
         }
         pthread_mutex_unlock(&g_cmu);
         struct timespec ts = {per_ns / 1000000000L, per_ns % 1000000000L}; nanosleep(&ts, NULL);   // 有等核者时 0.5 ms 周期 → 抢占延迟上界 ~0.5 ms + 投递
@@ -2786,9 +2831,11 @@ static uint32_t thr_pause(thr_t *t) {
             //   定它是在哪种宿主调用里长时间不回（图形 API 等 GPU？），再判该等它回游戏代码还是直接致命
             uint64_t pc = __darwin_arm_thread_state64_get_pc(st), lr = __darwin_arm_thread_state64_get_lr(st); Dl_info di = {0}, dl = {0};
             int okp = n == ARM_THREAD_STATE64_COUNT && dladdr((void *)pc, &di), okl = n == ARM_THREAD_STATE64_COUNT && dladdr((void *)lr, &dl);
+            char fp_[96], fl_[96]; uintptr_t ap = 0, al = 0;   // 越过最近有名符号时给真正所在的无符号函数
+            const char *np = okp ? s2a_func_name(&di, (uintptr_t)pc, fp_, sizeof fp_, &ap) : NULL, *nl = okl ? s2a_func_name(&dl, (uintptr_t)lr, fl_, sizeof fl_, &al) : NULL;
             die("【红】SetThreadActivity：线程 %#x 2 秒内没停到游戏代码或系统调用里（重试 %d 次）；最后一次挂住时 pc %#llx（%s+%#llx）lr %#llx（%s+%#llx）", t->handle, k,
-                (unsigned long long)pc, okp && di.dli_sname ? di.dli_sname : "?", (unsigned long long)(okp && di.dli_saddr ? pc - (uint64_t)di.dli_saddr : 0),
-                (unsigned long long)lr, okl && dl.dli_sname ? dl.dli_sname : "?", (unsigned long long)(okl && dl.dli_saddr ? lr - (uint64_t)dl.dli_saddr : 0));
+                (unsigned long long)pc, np ? np : "?", (unsigned long long)(np && ap ? pc - (uint64_t)ap : 0),
+                (unsigned long long)lr, nl ? nl : "?", (unsigned long long)(nl && al ? lr - (uint64_t)al : 0));
         }
         usleep(20);
     }
@@ -3755,7 +3802,9 @@ static int wl_enabled(void) { return !s2a_det_mode(); }   // 确定性档由调�
 #endif
 int svc_thread(int num, uint64_t *regs) {
 #if defined(__APPLE__)
-    if (__builtin_expect(g_wg_state > 0 && g_wg_mode == 3 && !t_wg_joined, 0)) { thr_t *w = thread_current_or_null(); if (w) { char nm[48]; snprintf(nm, sizeof nm, "游戏线程 %llu（优先级 %d）", (unsigned long long)w->id, w->prio); wg_join_self(nm); } }
+    if (__builtin_expect(g_wg_state > 0 && t_wg_joined >= 0 && atomic_load_explicit(&g_wg_want, memory_order_relaxed) != (t_wg_joined == 1), 0)) {   // 3 档全部游戏线程、1 / 4 档游戏主线程
+        thr_t *w = thread_current_or_null();
+        if (w && (g_wg_mode == 3 || (w->is_main && (g_wg_mode == 1 || g_wg_mode == 4)))) { char nm[48]; snprintf(nm, sizeof nm, "游戏线程 %llu（优先级 %d）", (unsigned long long)w->id, w->prio); s2a_wg_member_tick(nm); } }
 #endif
     { thr_t *s = thread_current_or_null(); if (s) { atomic_fetch_add_explicit(&s->nsvc_all, 1, memory_order_relaxed);
         if (hz_pin() && !s->pinned && s->tlr && *(volatile uint16_t *)((uint8_t *)s->tlr + 0x100)) { glock(); pin_set(s, 1); pthread_mutex_unlock(&G); } } }
@@ -4459,7 +4508,7 @@ void *s2a_thread_tlr(void) { thr_t *t = thread_current_or_null(); return t ? t->
 #ifdef S2A_UNIT_TEST
 // t_thread ⑨：线程此刻持有的虚拟核（-1 = 未持有；句柄无效 -2）
 int s2a_test_blocked(uint32_t h) { glock(); thr_t *t = h_obj(h, S2A_OBJ_THREAD); int b = t && t->wkind; pthread_mutex_unlock(&G); return b; }   // 该线程此刻在等待队列里（已阻塞）
-void s2a_test_wl_cap(uint64_t ns) { g_wl_cap_ns = ns; }
+uint64_t s2a_test_wl_cap(uint64_t ns) { const uint64_t o = g_wl_cap_ns; g_wl_cap_ns = ns; return o; }   // 回原值：单测改完要放回去
 uint64_t s2a_test_wl_capped(void) { return atomic_load(&g_wl_capped); }
 int s2a_test_exited(uint32_t h) { glock(); thr_t *t = h_obj(h, S2A_OBJ_THREAD); int b = !t || t->exited; pthread_mutex_unlock(&G); return b; }
 int s2a_test_held_core(uint32_t h) { glock(); thr_t *t = h_obj(h, S2A_OBJ_THREAD); int c = t ? t->held_core - 1 : -2; pthread_mutex_unlock(&G); return c; }
@@ -4564,14 +4613,16 @@ void s2a_thread_dump(void) {
             char hb[1536]; int hn = 0; uint64_t fp0 = fp; int hosted = 0;
             if (run && (pc || lr)) for (int k = 0; k < 2; k++) { if (!at[k] || module_of((void *)at[k])) continue;
                 Dl_info di = {0}; if (dladdr((void *)at[k], &di) && hn < (int)sizeof hb - 160) { const char *lib = di.dli_fname ? strrchr(di.dli_fname, '/') : NULL;
-                    hn += snprintf(hb + hn, sizeof hb - hn, " %s%s:%s+%#llx", k ? "lr " : "pc ", lib ? lib + 1 : "?", di.dli_sname ? di.dli_sname : "?", (unsigned long long)(at[k] - (uint64_t)(di.dli_saddr ? di.dli_saddr : di.dli_fbase))); } }
+                    char fn[96]; uintptr_t from; const char *nm = s2a_func_name(&di, (uintptr_t)at[k], fn, sizeof fn, &from);   // 越界给真正所在的无符号函数
+                    hn += snprintf(hb + hn, sizeof hb - hn, " %s%s:%s+%#llx", k ? "lr " : "pc ", lib ? lib + 1 : "?", nm ? nm : "?", (unsigned long long)(at[k] - (uint64_t)(nm && from ? from : (uintptr_t)di.dli_fbase))); } }
             for (int d = 0; d < 16 && fp && !(fp & 0xF); d++) {
                 uint64_t fr[2]; vm_size_t got = 0;
                 if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, sizeof fr, (vm_address_t)fr, &got) != KERN_SUCCESS || got != sizeof fr) break;
                 uint64_t ra = fr[1] & 0x0000007fffffffffull;   // 去掉指针认证位
                 if (s2a_guest_where(ra, w, sizeof w)) bn += snprintf(bt + bn, sizeof bt - bn, " ← %s", w);
                 else if (run) { Dl_info di = {0}; if (!dladdr((void *)ra, &di)) break; const char *lib = di.dli_fname ? strrchr(di.dli_fname, '/') : NULL; hosted = 1;
-                    bn += snprintf(bt + bn, sizeof bt - bn, " ← 宿主 %s:%s+%#llx", lib ? lib + 1 : "?", di.dli_sname ? di.dli_sname : "?", (unsigned long long)(ra - (uint64_t)(di.dli_saddr ? di.dli_saddr : di.dli_fbase))); }
+                    char fn[96]; uintptr_t from; const char *nm = s2a_func_name(&di, (uintptr_t)ra, fn, sizeof fn, &from);
+                    bn += snprintf(bt + bn, sizeof bt - bn, " ← 宿主 %s:%s+%#llx", lib ? lib + 1 : "?", nm ? nm : "?", (unsigned long long)(ra - (uint64_t)(nm && from ? from : (uintptr_t)di.dli_fbase))); }
                 else break;
                 if (fr[0] <= fp || bn >= (int)sizeof bt - 256) break;
                 fp = fr[0];

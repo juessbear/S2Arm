@@ -14941,6 +14941,46 @@
         }
       }
     },
+    "No computer? Turn your own game file (.nsp, .nsz, .xci or .xcz) into a game right here on this iPhone.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No computer? Turn your own game file (.nsp, .nsz, .xci or .xcz) into a game right here on this iPhone."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "¿No tienes ordenador? Convierte tu propio archivo de juego (.nsp, .nsz, .xci o .xcz) en un juego aquí mismo, en este iPhone."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pas d’ordinateur ? Transformez votre propre fichier de jeu (.nsp, .nsz, .xci ou .xcz) en jeu directement sur cet iPhone."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パソコンがなくても、自分のゲームファイル（.nsp、.nsz、.xci、.xcz）をこの iPhone 上でそのままゲームにできます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有电脑？也可以直接在这台 iPhone 上，把你自己的游戏文件（.nsp、.nsz、.xci 或 .xcz）出包成游戏。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "沒有電腦？也可以直接在這臺 iPhone 上，把你自己的遊戲檔案（.nsp、.nsz、.xci 或 .xcz）出包成遊戲。"
+          }
+        }
+      }
+    },
     "Your own": {
       "localizations": {
         "de": {
@@ -24487,42 +24527,42 @@
         }
       }
     },
-    "Connect this iPhone to the computer, then click “Push to iPhone” for this game in S2Arm. It picks up from what was already copied, so it won’t start over.": {
+    "Connect this device to the computer (with a cable, or on the same Wi-Fi and unlocked), then in S2Arm click “Push to iPhone” for this game. With a cable it picks up from what was already copied, so it won’t start over.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Connect this iPhone to the computer, then in S2Arm click “Export…” for this game, tick this iPhone and start. It picks up from what was already copied, so it won’t start over."
+            "value": "Connect this device to the computer (with a cable, or on the same Wi-Fi and unlocked), then in S2Arm click “Push to iPhone” for this game. With a cable it picks up from what was already copied, so it won’t start over."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "连上电脑，在 S2Arm 启动器里对这款点「导出…」，勾上这台 iPhone 后开始，会从已传的部分接着继续，不用从头来。"
+            "value": "让这台设备连上这台电脑（数据线，或同一 Wi-Fi 并解锁），再在 S2Arm 里点这款的「推到 iPhone」。用数据线时会接着已传的部分继续，不用从头来。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "連上電腦，在 S2Arm 啟動器裡對這款點「匯出…」，勾上這台 iPhone 後開始，會從已傳的部分接著繼續，不用從頭來。"
+            "value": "讓這台裝置連上這台電腦（傳輸線，或同一個 Wi-Fi 並解鎖），再在 S2Arm 裡點這款的「推到 iPhone」。用傳輸線時會接著已傳的部分繼續，不用從頭來。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "コンピュータにつないで、S2Arm ランチャーでこのゲームの「書き出す…」をクリックし、この iPhone にチェックを入れて開始してください。転送済みの部分から続きを送るので、最初からやり直す必要はありません。"
+            "value": "この端末をコンピュータにつなぎ（ケーブル、または同じ Wi-Fi でロック解除）、S2Arm でこのゲームの「iPhone に送る」をクリックしてください。ケーブルを使うと転送済みの部分から続きを送るので、最初からやり直す必要はありません。"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Conecta el iPhone al ordenador y, en el lanzador de S2Arm, haz clic en «Exportar…» en este juego, marca este iPhone y empieza. Continúa desde lo que ya se copió, sin empezar de cero."
+            "value": "Conecta este dispositivo al ordenador (con cable, o en la misma red Wi-Fi y desbloqueado) y, en S2Arm, haz clic en «Enviar al iPhone» en este juego. Con cable continúa desde lo que ya se copió, sin empezar de cero."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Connectez l'iPhone à l'ordinateur, puis dans le lanceur S2Arm, cliquez sur « Exporter… » pour ce jeu, cochez cet iPhone et lancez. La copie reprend là où elle s'était arrêtée, sans repartir de zéro."
+            "value": "Connectez cet appareil à l’ordinateur (par câble, ou sur le même réseau Wi-Fi et déverrouillé), puis dans S2Arm cliquez sur « Envoyer sur l'iPhone » pour ce jeu. Par câble, la copie reprend là où elle s’était arrêtée, sans repartir de zéro."
           }
         }
       }
@@ -25639,42 +25679,42 @@
         }
       }
     },
-    "No prebuilt shaders—new scenes stutter the first time. If your computer offers “Update this game”, update, then “Export…” here.": {
+    "No prebuilt shaders—new scenes stutter the first time. Packed on a computer: when it offers “Update this game”, update, then “Export…” here. Packed on this iPhone: use “Report a problem” so we can see why.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "No prebuilt shaders—new scenes stutter the first time. If your computer offers “Update this game”, update, then “Export…” here."
+            "value": "No prebuilt shaders—new scenes stutter the first time. Packed on a computer: when it offers “Update this game”, update, then “Export…” here. Packed on this iPhone: use “Report a problem” so we can see why."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sin sombreadores precompilados: tirones la primera vez en cada escena. Si el PC ofrece «Actualizar este juego», actualiza y «Exportar…» aquí."
+            "value": "Sin sombreadores precompilados: tirones la primera vez en cada escena. Empaquetado en el PC: si ofrece «Actualizar este juego», actualiza y «Exportar…» aquí. Empaquetado en este iPhone: usa «Informar de un problema» para que veamos por qué."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pas de shaders précompilés : saccades à la première visite de chaque scène. Si le PC propose « Mettre à jour ce jeu », mettez à jour puis « Exporter… » ici."
+            "value": "Pas de shaders précompilés : saccades à la première visite de chaque scène. Empaqueté sur le PC : s’il propose « Mettre à jour ce jeu », mettez à jour puis « Exporter… » ici. Empaqueté sur cet iPhone : utilisez « Signaler un problème » pour que nous voyions pourquoi."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "事前作成のシェーダーがなく、新しい場面は初回だけ重くなります。PCに「このゲームを更新」が出たら更新→「書き出し…」でこの端末へ"
+            "value": "事前作成のシェーダーがなく、新しい場面は初回だけ重くなります。PCで作ったもの：PCに「このゲームを更新」が出たら更新→「書き出し…」でこの端末へ。このiPhoneで作ったもの：原因を調べるため「問題を報告」から送ってください"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "这款没有离线着色器库，新场景第一次会卡一下；电脑上这款出现「更新这款」时，更新后再「导出…」到这台"
+            "value": "这款没有离线着色器库，新场景第一次会卡一下。电脑上出的包：电脑上这款出现「更新这款」时，更新后再「导出…」到这台；在这台 iPhone 上出的包：请用「故障报修」发给我们查原因"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "這款沒有離線著色器庫，新場景第一次會卡一下；電腦上這款出現「更新這款」時，更新後再「匯出…」到這臺"
+            "value": "這款沒有離線著色器庫，新場景第一次會卡一下。電腦上出的包：電腦上這款出現「更新這款」時，更新後再「匯出…」到這臺；在這臺 iPhone 上出的包：請用「故障報修」發給我們查原因"
           }
         }
       }

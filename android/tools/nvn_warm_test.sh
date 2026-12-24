@@ -20,17 +20,91 @@ CFLAGS=(-std=gnu11 -O1 -Wall -Wextra -Werror -pthread -D_GNU_SOURCE
   -I "$android/native" -I "$android/native/nvn"
   -I "$repo/graphics/nvn/replay" -I "$repo/graphics/nvn/gfx/nvn" -I "$repo/graphics/nvn/gfx/nvn/include")
 cc_bin="${CC:-cc}"
+# nvn_warm.c 的 warm_pin_little 弱引用 s2a_capacity_pin_little（capacity_affinity.cpp 提供，本测不链）：ELF 认未定义弱符号，
+#   苹果 ld 要逐个放行。放行集按源码弱声明推出（tools/weak_link_decl.py）；本脚本每次编译都直接链接，放进 CFLAGS 一处生效
+if [ "$(uname -s)" = Darwin ]; then read -r -a weak <<< "$(python3 "$repo/tools/weak_link_decl.py" flags nvnwarm)"; CFLAGS+=("${weak[@]}"); fi
+# 只替换时间源和短等待；启动、停止、落盘仍走生产调度。
+sed -e '/^static int64_t warm_now_ms(void) {/a\
+    extern int64_t retry_clock_ms(void); return retry_clock_ms();
+' -e '/^static int warm_sleep_or_stop(uint32_t ms) {/a\
+    if (ms <= WARM_TICK_MS) { extern void retry_sleep(unsigned); retry_sleep(ms); return 0; }
+' "$android/native/nvn/nvn_warm.c" >"$tmp/retry.c"
+"$cc_bin" "${CFLAGS[@]}" -o "$tmp/retry" "$android/tests/nvn_warm_test.c" "$tmp/retry.c"
+for kind in prog pipe prog-timeout pipe-timeout; do NVK_TEST_RETRY_CLOCK=$kind "$tmp/retry"; done
+sed 's/t->delay_ms \*= 2/t->delay_ms *= 1/' "$tmp/retry.c" >"$tmp/nobackoff.c"
+"$cc_bin" "${CFLAGS[@]}" -o "$tmp/nobackoff" "$android/tests/nvn_warm_test.c" "$tmp/nobackoff.c"
+for kind in prog pipe; do
+    if NVK_TEST_RETRY_CLOCK=$kind "$tmp/nobackoff" >"$tmp/bad.log" 2>&1; then exit 1; fi
+    grep 'no retry backoff' "$tmp/bad.log"
+done
 "$cc_bin" "${CFLAGS[@]}" -o "$tmp/t" "$android/tests/nvn_warm_test.c" "$android/native/nvn/nvn_warm.c"
+NVK_TEST_STOP_ONLY=1 "$tmp/t"
 NVK_TEST_PERIODIC=1 "$tmp/t"                 # 纯热度不刷定期落盘日志，停局仍保存
 NVK_TEST_PERIODIC=1 NVK_TEST_PERIODIC_PUBLISH=1 NVK_TEST_LONGFRAME=1 "$tmp/t"  # 管线载荷落盘及诊断行
 NVK_WARM_OFF=1 "$tmp/t"                      # ⑦ 开关关 + 无预热线程时的快落盘（saver）
 NVK_WARM_SLOW_SAVE_US=3000000 "$tmp/t"        # ⑤ 慢落盘：Stop 必须有界
 NVK_WARM_OFF=1 NVK_WARM_SLOW_SAVE_US=3000000 "$tmp/t"   # ⑥ 没有预热线程 + 慢落盘
 NVK_TEST_PROGRESS=1 "$tmp/t"                 # ⑧ 进度读数
+NVK_TEST_BURST=on "$tmp/t"                   # ⑩ 成批新配方：开局 5 秒提前落一次，不等 10 秒定期（nvn_warm_burst.h）
+NVK_TEST_BURST=off "$tmp/t"                  # ⑩ 开关 nvk_warm_burst_save=0：10 秒前不提前落盘
+NVK_TEST_BURST=prog "$tmp/t"                 # ⑩ 新内容在程序清单（管线 0 条）：同样提前落一次
+NVK_TEST_BURST=hot "$tmp/t"                  # ⑩ 只是反复使用（热度变、载荷不变）：不提前落盘
+NVK_TEST_BURST=plc "$tmp/t"                  # ⑪ 驱动管线缓存：一批新管线安静 2 秒后叫后端写出一次，不等建下一条
+NVK_TEST_BURST=plcmix "$tmp/t"               # ⑪ 预热线程同时一直在建（真机冷局）：绘制路径那批照样叫 1 次
+NVK_TEST_BURST=plcwarm "$tmp/t"              # ⑪ 只有预热线程建、绘制路径 0 条：不叫
+NVK_TEST_BURST=plctrickle "$tmp/t"           # ⑪ 绘制路径一直零星新建、从不安静（真机首遇一批拖十几秒）：每 5 秒叫一次，9.5 秒内 2 次
+NVK_TEST_BURST=plcoff "$tmp/t"               # ⑪ 开关 nvk_warm_burst_save=0：不叫
+NVK_TEST_BURST=plcbusy "$tmp/t"              # ⑪ 后端正在写：不叫第二份
+# ⑩ 负对照：判据恒不到（只靠周期落盘）→ on 必须红在「one early save」
+"$cc_bin" "${CFLAGS[@]}" -DNVN_WARM_NEG_NO_BURST -o "$tmp/t_noburst" "$android/tests/nvn_warm_test.c" "$android/native/nvn/nvn_warm.c"
+if NVK_TEST_BURST=on "$tmp/t_noburst" > "$tmp/noburst.log" 2>&1; then echo "负对照失效：去掉成批落盘后 ⑩ 仍绿" >&2; exit 1; fi
+grep -q "one early save" "$tmp/noburst.log" || { cat "$tmp/noburst.log" >&2; echo "负对照红在别处" >&2; exit 1; }
+echo "负对照·预期：PASS: 去掉成批落盘 → ⑩ 红在 one early save"
+if NVK_TEST_BURST=plc "$tmp/t_noburst" > "$tmp/noplc.log" 2>&1; then echo "负对照失效：去掉成批判据后 ⑪ 仍绿" >&2; exit 1; fi
+grep -q "one early driver cache write" "$tmp/noplc.log" || { cat "$tmp/noplc.log" >&2; echo "负对照红在别处" >&2; exit 1; }
+echo "负对照·预期：PASS: 去掉成批判据 → ⑪ 红在 one early driver cache write"
+# ⑪ 负对照：数经缓存建出的总数（第一版的写法，真机冷局一次没叫）→ plcmix 必须红在「one early driver cache write」
+sed 's/const uint64_t draws = warm_draw_builds();   \/\/ 驱动缓存判据输入/const uint64_t draws = st.created;   \/\/ 驱动缓存判据输入/' "$android/native/nvn/nvn_warm.c" > "$tmp/nvn_warm_total.c"
+cmp -s "$android/native/nvn/nvn_warm.c" "$tmp/nvn_warm_total.c" && { echo "负对照没改到源码（锚点变了）" >&2; exit 1; }
+"$cc_bin" "${CFLAGS[@]}" -o "$tmp/t_total" "$android/tests/nvn_warm_test.c" "$tmp/nvn_warm_total.c"
+if NVK_TEST_BURST=plcmix "$tmp/t_total" > "$tmp/total.log" 2>&1; then echo "负对照失效：数总数时 plcmix 仍绿" >&2; exit 1; fi
+grep -q "one early driver cache write" "$tmp/total.log" || { cat "$tmp/total.log" >&2; echo "负对照红在别处" >&2; exit 1; }
+echo "负对照·预期：PASS: 数经缓存建出总数 → ⑪ plcmix 红在 one early driver cache write"
+# ⑪ 负对照：等这批安静 2 秒（第二版的写法，真机 pb_C4 批尾没写进去）→ plctrickle 必须红在「a write every 5 s」
+"$cc_bin" "${CFLAGS[@]}" -DWARM_PLC_QUIET_MS=2000 -o "$tmp/t_quiet" "$android/tests/nvn_warm_test.c" "$android/native/nvn/nvn_warm.c"
+if NVK_TEST_BURST=plctrickle "$tmp/t_quiet" > "$tmp/quiet.log" 2>&1; then echo "负对照失效：等安静时 plctrickle 仍绿" >&2; exit 1; fi
+grep -q "a write every 5 s" "$tmp/quiet.log" || { cat "$tmp/quiet.log" >&2; echo "负对照红在别处" >&2; exit 1; }
+echo "负对照·预期：PASS: 等这批安静 → ⑪ plctrickle 红在 a write every 5 s"
+# ⑪ 负对照：去掉清单的「绘制路径新建后落盘」（只剩按清单新内容、等安静的那条）→ plc 必须红在「one early manifest save」
+sed 's/} else if (sv->burst_on \&\& warm_burst_due(\&sv->draw,/} else if (0 \&\& warm_burst_due(\&sv->draw,/' "$android/native/nvn/nvn_warm.c" > "$tmp/nvn_warm_nodraw.c"
+cmp -s "$android/native/nvn/nvn_warm.c" "$tmp/nvn_warm_nodraw.c" && { echo "负对照没改到源码（锚点变了）" >&2; exit 1; }
+"$cc_bin" "${CFLAGS[@]}" -o "$tmp/t_nodraw" "$android/tests/nvn_warm_test.c" "$tmp/nvn_warm_nodraw.c"
+if NVK_TEST_BURST=plc "$tmp/t_nodraw" > "$tmp/nodraw.log" 2>&1; then echo "负对照失效：没有绘制路径落盘时 plc 仍绿" >&2; exit 1; fi
+grep -q "one early manifest save" "$tmp/nodraw.log" || { cat "$tmp/nodraw.log" >&2; echo "负对照红在别处" >&2; exit 1; }
+echo "负对照·预期：PASS: 去掉绘制路径新建后落盘 → ⑪ plc 红在 one early manifest save"
+# ⑩ 负对照：只数管线新配方（不数程序清单载荷变更）→ prog 必须红在「one early save」
+sed 's/const uint64_t news = ps.changed + qs.recorded;/const uint64_t news = qs.recorded;/' "$android/native/nvn/nvn_warm.c" > "$tmp/nvn_warm_pipeonly.c"
+cmp -s "$android/native/nvn/nvn_warm.c" "$tmp/nvn_warm_pipeonly.c" && { echo "负对照没改到源码（锚点变了）" >&2; exit 1; }
+"$cc_bin" "${CFLAGS[@]}" -o "$tmp/t_pipeonly" "$android/tests/nvn_warm_test.c" "$tmp/nvn_warm_pipeonly.c"
+if NVK_TEST_BURST=prog "$tmp/t_pipeonly" > "$tmp/pipeonly.log" 2>&1; then echo "负对照失效：只数管线时 prog 仍绿" >&2; exit 1; fi
+grep -q "one early save" "$tmp/pipeonly.log" || { cat "$tmp/pipeonly.log" >&2; echo "负对照红在别处" >&2; exit 1; }
+echo "负对照·预期：PASS: 只数管线新配方 → ⑩ prog 红在 one early save"
+# 纯判据（手算期望：安静 2 秒 / 间隔 5 秒 / 至少 16 条）与它的负对照
+"$cc_bin" -std=gnu11 -Wall -Wextra -Werror -I "$android/native/nvn" -o "$tmp/burst" "$android/tests/nvn_warm_burst_test.c"
+"$tmp/burst"
+"$cc_bin" -std=gnu11 -Wall -Wextra -Werror -DNVN_WARM_NEG_NO_BURST -I "$android/native/nvn" -o "$tmp/burst_neg" "$android/tests/nvn_warm_burst_test.c"
+if "$tmp/burst_neg" > "$tmp/burst_neg.log"; then echo "负对照失效：判据恒不到时纯判据单测仍绿" >&2; exit 1; fi
+echo "负对照·预期：PASS: 纯判据 $(tail -1 "$tmp/burst_neg.log")"
+"$cc_bin" -std=gnu11 -Wall -Wextra -Werror -DNVN_WARM_NEG_NO_YIELD -I "$android/native/nvn" -o "$tmp/yield_neg" "$android/tests/nvn_warm_burst_test.c"
+if "$tmp/yield_neg" > "$tmp/yield_neg.log"; then echo "负对照失效：规范预热不让路时纯判据单测仍绿" >&2; exit 1; fi
+grep -q "FAIL: 绘制路径正有 1 条在建：让路" "$tmp/yield_neg.log" || { cat "$tmp/yield_neg.log" >&2; echo "负对照红在别处" >&2; exit 1; }
+echo "负对照·预期：PASS: 不让路 → 「绘制路径正有 1 条在建：让路」红"
 NVK_TEST_LIBPACK_GFX=pass "$tmp/t"
 NVK_TEST_LIBPACK_GFX=stop "$tmp/t"
+NVK_TEST_LIBPACK_GFX=nopool "$tmp/t"          # 配方没交进并行预热池：不建、不收尾，计划照常释放
 NVK_TEST_ALIAS_FIRST=bg "$tmp/t"              # Step 2D10-A：变体程序先于管线（0 丢单、0 5 秒空等）
 NVK_TEST_ALIAS_FIRST=legacy "$tmp/t"          # Step 2D10-A：nvk_warm_alias_first=0 回退验证失败与溢出如实上报
+NVK_TEST_GPL_WARM=1 "$tmp/t"                  # GPL 并行预热：非阻塞启动 + seal 时序 + stop 回收
 "$cc_bin" "${CFLAGS[@]}" -g -fsanitize=address -o "$tmp/asan" "$android/tests/nvn_warm_test.c" "$android/native/nvn/nvn_warm.c"
 ASAN_OPTIONS=halt_on_error=1 NVK_TEST_ALIAS_FIRST=bg "$tmp/asan"
 "$cc_bin" "${CFLAGS[@]}" -g -fsanitize=thread -o "$tmp/tsan" "$android/tests/nvn_warm_test.c" "$android/native/nvn/nvn_warm.c"
@@ -38,6 +112,7 @@ ASAN_OPTIONS=halt_on_error=1 NVK_TEST_ALIAS_FIRST=bg "$tmp/asan"
 tsan_run=(); [ "$(uname -s)" = Linux ] && tsan_run=(setarch "$(uname -m)" -R)
 TSAN_OPTIONS="halt_on_error=1 exitcode=66" NVK_TEST_PROGRESS_RACE=1 ${tsan_run[@]+"${tsan_run[@]}"} "$tmp/tsan"   # ⑨ 读进度与预热并发：有告警就以 66 退出
 TSAN_OPTIONS="halt_on_error=1 exitcode=66" NVK_TEST_ALIAS_FIRST=bg ${tsan_run[@]+"${tsan_run[@]}"} "$tmp/tsan"
+TSAN_OPTIONS="halt_on_error=1 exitcode=66" NVK_TEST_GPL_WARM=1 ${tsan_run[@]+"${tsan_run[@]}"} "$tmp/tsan"
 
 # ---- 负对照：done 漏数失败的程序行（⑧ 第二批含固定失败的 3 号，done 停在 5 等不到 6，必须变红）----
 python3 - "$android/native/nvn/nvn_warm.c" "$tmp/nvn_warm_done_neg.c" <<'PY'
@@ -114,6 +189,11 @@ edits = {
         'const uint64_t pipe_failed = qs.failed; (void)pipe_sched_failed;',
     ),
 }
+# 配方交池后不登记要停池：停局时计划在池还在建时就释放（替身 nvk_gfx_warm_end 断言池已停）
+edits['pool-not-stopped'] = (
+    'gpl_warm_active = 1;   // 停局时 nvk_gpl_warm_stop 先收齐各路，计划才释放',
+    '(void)0;',
+)
 edits['recipes-first'] = (
     'int gfx_count = 0, gfx_at = -1;',
     'int gfx_count = nvk_gfx_warm_begin(&gfx, warm_gfx_stopping, NULL), gfx_at = 0;',
@@ -122,14 +202,16 @@ for name, (before, after) in edits.items():
     assert s.count(before) == 1, name
     (out / f'{name}.c').write_text(s.replace(before, after, 1))
 PY
-for mutant in alias-after-pipe hide-sched-pipe-failed recipes-first; do
+for mutant in alias-after-pipe hide-sched-pipe-failed recipes-first pool-not-stopped; do
     "$cc_bin" "${CFLAGS[@]}" -o "$tmp/$mutant" "$android/tests/nvn_warm_test.c" "$tmp/$mutant.c"
     case "$mutant" in
         alias-after-pipe) af_mode=bg; assert_name=g_alias_order_violation ;;
-        hide-sched-pipe-failed) af_mode=legacy; assert_name='失败 12' ;;
+        hide-sched-pipe-failed) af_mode=legacy; assert_name='失败 4' ;;
         recipes-first) af_mode=; assert_name='recipes run after last session' ;;
+        pool-not-stopped) af_mode=; assert_name='g_pool_live' ;;
     esac
     mode=(NVK_TEST_ALIAS_FIRST="$af_mode"); [ -n "$af_mode" ] || mode=(NVK_TEST_LIBPACK_GFX=run)
+    [ "$mutant" = pool-not-stopped ] && mode=(NVK_TEST_LIBPACK_GFX=stop)
     if env "${mode[@]}" "$tmp/$mutant" >"$tmp/$mutant.out" 2>&1; then
         echo '【负对照结束】'; cat "$tmp/$mutant.out"; echo "【红】负对照没有变红：$mutant 后用例仍然通过"; exit 1
     fi

@@ -183,6 +183,10 @@ public final class S2ArmLauncherModel: ObservableObject {
     var playSessionActive: Bool { playBusy }
     @Published private(set) var games: [GameSummary] = []
     @Published private(set) var loading = false
+    /// 已发出、还没处理完结果的附带只读刷新（建议更新 / 总控台 / 安卓手机）。这几个是另起的 Task，经非主线程的 provider 才到执行器：
+    ///   从发起到执行器收到请求之间，执行器的在途数看不见它们。发起时（主线程同步）加一，结果处理完减一，
+    ///   「模型这边还有没有没落地的作业」就以它为准（12-23 PlaySlotTests 收尾偶发红：启动读的 updateHints / androidDevices 正在路上）
+    var backgroundReads = 0
     /// 游戏库读回来过（成功或失败）：之前库是空的只说明还没读完，不能显示「还没有游戏」。
     @Published private(set) var libraryLoaded = false
     @Published private(set) var libraryError: String?
@@ -522,7 +526,8 @@ public final class S2ArmLauncherModel: ObservableObject {
         freeSignReminder = !updateDefaults.bool(forKey: Self.freeSignReminderOffKey)
         provider = S2ArmEngineProvider(client: client)
         controller = NS2LauncherController(
-            socketURL: provider.client.environment.privateRoot.appendingPathComponent("ns2-relay.sock"), watchGame: true)   // 游戏的手柄设置画面交给面板分配玩家（#520 E）
+            socketURL: provider.client.environment.privateRoot.appendingPathComponent("ns2-relay.sock"),
+            store: nil, orderFile: PlayerAssignment.orderFileURL, watchGame: true)   // 游戏的手柄设置画面交给面板分配玩家（#520 E）
         let preferredXboxSocket = provider.client.environment.privateRoot.appendingPathComponent("xbox-gip-relay.sock")
         xboxGipSocketURL = preferredXboxSocket.path.utf8.count < 100
             ? preferredXboxSocket
@@ -677,6 +682,32 @@ public final class S2ArmLauncherModel: ObservableObject {
         }
     }
 
+    /// 商店横图、英文名由作业层在后台查（pack/jobs/store_meta_bg.py，脱离作业、不发事件），常比导入 / 启动后的那次重读晚几秒：
+    ///   之后一段时间盯着它会写的两个文件，内容变了就重读一次，封面不用玩家手动刷新。
+    ///   比内容不比修改时间：断网时后台会原样重写 catalog.json，而每次重读又会再起后台，比时间会一直重读
+    private(set) var storeMetaWatch: Task<Void, Never>?
+    func watchStoreMeta(every interval: Duration = .seconds(1), times: Int = 45) {   // 后台一轮联网约 10 秒（STORE_BUDGET），留足等锁和慢网
+        storeMetaWatch?.cancel()
+        let environment = provider.client.environment
+        guard !environment.library.isEmpty else { return }
+        let files = [URL(fileURLWithPath: environment.library).appendingPathComponent("catalog.json"),   // 横图放好、英文名记下
+                     environment.privateRoot.appendingPathComponent("library-index.json")]   // 文件夹改成英文名（封面路径跟着变）
+        storeMetaWatch = Task { [weak self] in
+            var seen = await Self.contents(files)
+            for _ in 0..<times {
+                try? await Task.sleep(for: interval)
+                if Task.isCancelled { return }
+                let now = await Self.contents(files)
+                guard let self, !Task.isCancelled, self.provider.client.environment.library == environment.library else { return }
+                if now != seen { seen = now; self.refresh() }
+            }
+        }
+    }
+    /// 游戏库可能在慢盘上：不在主线程读
+    nonisolated private static func contents(_ files: [URL]) async -> [Data?] {
+        await Task.detached(priority: .utility) { files.map { try? Data(contentsOf: $0) } }.value
+    }
+
     public func refresh(_ done: (() -> Void)? = nil) {
         guard !loading else { refreshAgain = (refreshAgain ?? []) + (done.map { [$0] } ?? []); return }
         if let done { refreshWaiters.append(done) }
@@ -690,6 +721,7 @@ public final class S2ArmLauncherModel: ObservableObject {
         loading = true
         // 启动器这次打开后的第一次读带 startup（剃刀 H14）：作业层只在这一次清残留 / 判任务目录清理，之后每次刷新只读
         let startup = !startupCatalogSent; startupCatalogSent = true
+        if startup { watchStoreMeta() }
         provider.library.load(startup: startup) { [weak self] result in
             guard let self else { return }
             self.loading = false
@@ -2188,6 +2220,7 @@ public final class S2ArmLauncherModel: ObservableObject {
             if state == .completed, !repairQueue.isEmpty { repair(repairQueue.removeFirst()) } else if state != .completed { repairQueue = [] }
         }
         pumpQueuedDeletes()   // 出包结束（成 / 败 / 取消）或占着的库类作业做完：排着删的款接着删
+        if session.kind == .importGames { watchStoreMeta() }
         refresh()   // 运行文件 / 存档 / 游戏库状态可能变了
     }
 

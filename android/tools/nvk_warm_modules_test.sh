@@ -110,11 +110,13 @@ print(f'PASS: 重算身份负对照 {len(cases)} 项全部变红')
 PY
 echo '【负对照结束】'
 pipe_flags=(-std=gnu11 -O1 -Wall -Wextra -Werror -pthread -D_GNU_SOURCE
+  -I "$android/tests/vkhost" -I "$repo/graphics/nvn/third_party/vulkan-headers/include"
   -I "$android/native" -I "$android/native/nvn" -I "$android/native/direct"
   -I "$repo/graphics/nvn/replay" -I "$repo/graphics/nvn/gfx/nvn" -I "$repo/graphics/nvn/gfx/nvn/include" -I "$repo/graphics/nvn/gfx/tex")
-# 对目录的 fsync 注入 I/O 失败，普通文件仍调用宿主 fsync。
+# 对目录的 fsync 注入 I/O 失败，普通文件仍调用宿主 fsync；同链 nvn_vk_format.c 以验证强符号 nvn_vattr_must_cpu_decode 生效。
+"$cc" "${pipe_flags[@]}" -c "$android/native/nvn/nvn_vk_format.c" -o "$tmp/fmt.o"
 "$cc" "${pipe_flags[@]}" -Dfsync=nvk_test_fsync -c "$android/native/nvn/nvn_vk_pipe_warm.c" -o "$tmp/pipe.o"
-"$cc" "${pipe_flags[@]}" -DNVK_TEST_DIR_FSYNC -o "$tmp/t_pipe" "$android/tests/nvn_vk_pipe_warm_test.c" "$tmp/pipe.o"
+"$cc" "${pipe_flags[@]}" -DNVK_TEST_DIR_FSYNC -o "$tmp/t_pipe" "$android/tests/nvn_vk_pipe_warm_test.c" "$tmp/pipe.o" "$tmp/fmt.o"
 "$tmp/t_pipe"
 # 负对照（管线清单满表淘汰规则：先挑本轮没碰过的旧条目）：各改被测实现一处，整套用例必须红在对应的断言上（编译失败不算红）
 python3 - "$repo" "$tmp" <<'PY'
@@ -123,7 +125,7 @@ repo, tmp = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 src, test = repo/'android/native/nvn/nvn_vk_pipe_warm.c', repo/'android/tests/nvn_vk_pipe_warm_test.c'
 text = src.read_text()
 inc = []
-for d in ('android/native', 'android/native/nvn', 'android/native/direct', 'graphics/nvn/replay', 'graphics/nvn/gfx/nvn', 'graphics/nvn/gfx/nvn/include', 'graphics/nvn/gfx/tex'):
+for d in ('android/tests/vkhost', 'graphics/nvn/third_party/vulkan-headers/include', 'android/native', 'android/native/nvn', 'android/native/direct', 'graphics/nvn/replay', 'graphics/nvn/gfx/nvn', 'graphics/nvn/gfx/nvn/include', 'graphics/nvn/gfx/tex'):
     inc += ['-I', str(repo/d)]
 INS = '    s->fresh = 1;   // 新记进来的算本轮碰过：旧条目挤光之前不会被下一条新配方挤掉\n'
 TCH = '    s->fresh = 1;   // 命中（含 memo / 桶链 / 标签快路径）也算本轮碰过\n'
@@ -134,6 +136,8 @@ CMP = '        if (!b || s->uses < b->uses || (s->uses == b->uses && s->seen < b
 TAG = '            pw_touch_locked(s);\n            g.st.tag_hits++;\n'
 # (名字, 改动, 必须全部出现的断言片段)——产品里只有一条规则；满表淘汰以前的老规则 = 改坏项 no-fresh-preference
 cases = [
+    ('no-compute-dirty', [('        if (nvn_gpu_ok(r) && pipe && nvn_gpu_cpipe_prepare_dirty) nvn_gpu_cpipe_prepare_dirty(pipe);', '')],
+     ['dirty prepare inside borrow and warm scope']),
     ('new-not-fresh', [(INS, '')], ['aging thrash:']),                                  # 新记进来不算碰过：新配方又会互相挤
     ('hit-not-fresh', [(TCH, '')], ['aging touch:']),                                    # 命中不算碰过：刚被命中的旧条目照样被挤
     ('load-keeps-fresh', [(LOAD, '')], ['aging thrash:']),                               # 载入不清标记：旧条目一进来就当碰过
@@ -156,7 +160,7 @@ for name, edits, expects in cases:
         t = t.replace(old, new)
     m = tmp / f'pipe_warm_{name}.c'; m.write_text(t)
     exe = tmp / f't_pipe_{name}'
-    subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror', '-pthread', '-D_GNU_SOURCE', *inc, '-o', str(exe), str(test), str(m)], check=True)
+    subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror', '-pthread', '-D_GNU_SOURCE', *inc, '-o', str(exe), str(test), str(m), str(tmp/'fmt.o')], check=True)
     d = tmp / f'pw_dir_{name}'; d.mkdir()
     r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=300, env=dict(os.environ, S2A_PW_DIR=str(d)))
     out = r.stdout + r.stderr
@@ -166,8 +170,8 @@ for name, edits, expects in cases:
         if line_no not in [f[0] for f in fails]: fails.append((line_no, text_))
     hit = next((l.strip()[:90] for l in out.splitlines() if expects[0] in l), expects[0])
     where = '；'.join(f'nvn_vk_pipe_warm_test.c:{n}「{t_}」' for n, t_ in fails[:3]) + f'（共 {len(fails)} 处）' if fails else f'「{hit}」'
-    print(f'管线清单淘汰规则 负对照 {name}：红在 {where}')
-print(f'PASS: 管线清单淘汰规则负对照 {len(cases)} 项全部变红')
+    print(f'管线清单 负对照 {name}：红在 {where}')
+print(f'PASS: 管线清单负对照 {len(cases)} 项全部变红')
 PY
 "$cc" -std=gnu11 -O1 -Wall -Wextra -Werror -pthread -D_GNU_SOURCE \
   -I "$android/native/nvn" -o "$tmp/t_once" \
@@ -190,6 +194,49 @@ subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-O1', '-Wall', '-Wext
 r = subprocess.run([str(exe)], capture_output=True, text=True)
 assert r.returncode != 0 and 'FAIL' in r.stderr and 'live line' in r.stderr, r.stderr
 print('计算管线慢行文本 负对照 lib-flag-inverted：红在 live line')
+PY
+# 按程序键导出 SPIR-V（nvn_vk_spv_dump.h，诊断开关 nvk_spv_dump）+ 负控：不核点名 → ③ 红；同名覆盖写 → ② 红
+"$cc" -std=gnu11 -O1 -Wall -Wextra -Werror -pthread -D_GNU_SOURCE \
+  -I "$android/native/nvn" -I "$repo/graphics/nvn/replay" -o "$tmp/t_spvdump" "$android/tests/nvn_vk_spv_dump_test.c"
+"$tmp/t_spvdump"
+python3 - "$repo" "$tmp" <<'PY'
+import os, pathlib, subprocess, sys
+repo, tmp = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+hdr = (repo/'android/native/nvn/nvn_vk_spv_dump.h').read_text()
+cases = [('no-key-check', '    if (!hit || !code || !bytes) return 0;', '    if (!code || !bytes) return 0;', '③ 没点名的键'),
+         ('overwrite', 'O_WRONLY | O_CREAT | O_EXCL', 'O_WRONLY | O_CREAT | O_TRUNC', '② 同名再来')]
+for name, old, new, want in cases:
+    assert hdr.count(old) == 1, name
+    mut = tmp/f'spvdump_{name}'; mut.mkdir(exist_ok=True)
+    (mut/'nvn_vk_spv_dump.h').write_text(hdr.replace(old, new))
+    exe = mut/'t'
+    subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror', '-pthread', '-D_GNU_SOURCE', '-I', str(mut),
+                    '-I', str(repo/'graphics/nvn/replay'), '-o', str(exe), str(repo/'android/tests/nvn_vk_spv_dump_test.c')], check=True)
+    r = subprocess.run([str(exe)], capture_output=True, text=True)
+    assert r.returncode != 0 and want in r.stderr, (name, r.stderr)
+    print(f'SPIR-V 导出 负对照 {name}：红在「{want}」')
+PY
+# 建图形管线致命注记的管线状态摘要（nvn_vk_pipe_note.h）+ 负控：不看格式就写混合槽 → ④ 红；不看混合位 → ① 红
+pn_inc=(-I "$android/native" -I "$repo/graphics/nvn/replay" -I "$repo/graphics/nvn/gfx/nvn" -I "$repo/graphics/nvn/gfx/nvn/include")
+"$cc" -std=gnu11 -O1 -Wall -Wextra -Werror -pthread -D_GNU_SOURCE -I "$android/native/nvn" "${pn_inc[@]}" \
+  -o "$tmp/t_pipenote" "$android/tests/nvn_vk_pipe_note_test.c"
+"$tmp/t_pipenote"
+python3 - "$repo" "$tmp" "${pn_inc[@]}" <<'PY'
+import os, pathlib, subprocess, sys
+repo, tmp, inc = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3:]
+hdr = (repo/'android/native/nvn/nvn_vk_pipe_note.h').read_text()
+cases = [('slot-without-format', '        if (!d->cfmt[i]) continue;\n        NVK_PN("%s%u:%x"', '        NVK_PN("%s%u:%x"', '④ 没格式的槽'),
+         ('blend-bit-ignored', '        if ((d->color.blend_en >> i) & 1u) {', '        if (1) {', '① 典型状态')]
+for name, old, new, want in cases:
+    assert hdr.count(old) == 1, name
+    mut = tmp/f'pipenote_{name}'; mut.mkdir(exist_ok=True)
+    (mut/'nvn_vk_pipe_note.h').write_text(hdr.replace(old, new))
+    exe = mut/'t'
+    subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror', '-pthread', '-D_GNU_SOURCE', '-I', str(mut),
+                    *inc, '-o', str(exe), str(repo/'android/tests/nvn_vk_pipe_note_test.c')], check=True)
+    r = subprocess.run([str(exe)], capture_output=True, text=True)
+    assert r.returncode != 0 and want in r.stderr, (name, r.stderr)
+    print(f'管线状态注记 负对照 {name}：红在「{want}」')
 PY
 # 首局预热随包种子（nvn_vk_{prog,pipe}_warm.h「随包种子」）：两个模块一起链，本机清单为空读种子 / 本机优先 / 坏种子打黄不用 / 坏条目逐条跳过 /
 #   程序没定时管线稍后重试 / 种子配方逐字段对上手写字节

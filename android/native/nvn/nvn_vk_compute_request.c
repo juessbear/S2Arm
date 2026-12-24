@@ -214,8 +214,14 @@ int nvk_compute_request_prepare(const struct s2a_record_dispatch_state *s,
         (textures->count && !textures->items)) { REJECT("missing complete CS texture facts"); }
     for (int i = 0; i < textures->count; i++) {
         const struct s2a_compile_texture_src *t = &textures->items[i];
+        const unsigned ht = t->handle >> 28;
+        const unsigned hc0 = t->cbuf_slot >= 0 ? (unsigned)t->cbuf_slot & 0xFFFFu : 0u;
+        const unsigned hhi = t->cbuf_slot >= 0 ? (unsigned)t->cbuf_slot >> 16 : 0u;
+        const unsigned hc1 = hhi ? hhi - 1u : hc0;
+        const int packed_ubo = (ht == 1u || ht == 2u) && t->cbuf_slot >= 0 &&
+            hc0 >= 3u && hc0 <= 18u && hc1 >= 3u && hc1 <= 18u;
         if (!t->stage || strcmp(t->stage, "cs") || !t->format || !t->sampler_type ||
-            t->handle > (1u << 20) || t->cbuf_slot < -1 || t->cbuf_slot > (1 << 20) ||
+            (!packed_ubo && (t->handle > (1u << 20) || t->cbuf_slot < -1 || t->cbuf_slot > (1 << 20))) ||
             !t->array_length || t->array_length > 65536 ||
             (t->is_buffer != 0 && t->is_buffer != 1) || (t->normalized != 0 && t->normalized != 1) ||
             (t->separate != 0 && t->separate != 1)) { REJECT("invalid CS texture fact"); }
@@ -224,11 +230,33 @@ int nvk_compute_request_prepare(const struct s2a_record_dispatch_state *s,
                 { REJECT("duplicate CS texture query"); }
     }
     if (nvk_compute_profile_parse(c, &out->profile, why, cap)) return -1;
-    if (!s2a_source_acquire(s->keys[0], &out->source) || !out->source.ref || !out->source.complete ||
-        !out->source.code || !out->source.code_bytes || (out->source.code_bytes & 3u) ||
-        !out->source.control ||
-        out->source.control_bytes < (nvn_ctl_v2_bytes(out->source.control, out->source.control_bytes) ? (uint32_t)NVN2_CTL_MIN : 0x75cu))
-        { REJECT("missing complete pinned CS source"); }
+    // 拿不到可用的计算源：按哪一种具名拒收（D-8MSP：一款格斗游戏每局同一份计算着色器在这里被拒、派发整笔跳过，
+    //   原先五种情形合成一句，诊断分不出该修源存储、登记还是长度门槛）。键用十六进制写出，可与 setshaders 诊断行对上
+    {
+        char k16[17]; for (int i = 0; i < 8; i++) snprintf(k16 + 2 * i, 3, "%02x", s->keys[0][i]);
+        char message[200];
+        if (!s2a_source_acquire(s->keys[0], &out->source) || !out->source.ref) {
+            const int kind = s2a_source_miss_kind(s->keys[0]);
+            snprintf(message, sizeof message, "missing complete pinned CS source: key %s %s", k16,
+                     kind == 2 ? "is ambiguous (the same short key was registered with different content)" :
+                     kind == 3 ? "not found (source store not initialised)" : "not found (never registered or evicted)");
+            REJECT(message);
+        }
+        const uint32_t need = nvn_ctl_v2_bytes(out->source.control, out->source.control_bytes) ? (uint32_t)NVN2_CTL_MIN : 0x75cu;
+        if (!out->source.complete || !out->source.code || !out->source.control) {
+            snprintf(message, sizeof message, "missing complete pinned CS source: key %s has no %s", k16,
+                     !out->source.code && !out->source.control ? "code or control" : !out->source.code ? "code" : "control");
+            REJECT(message);
+        }
+        if (!out->source.code_bytes || (out->source.code_bytes & 3u)) {
+            snprintf(message, sizeof message, "missing complete pinned CS source: key %s code is %u bytes (not a positive multiple of 4)", k16, out->source.code_bytes);
+            REJECT(message);
+        }
+        if (out->source.control_bytes < need) {
+            snprintf(message, sizeof message, "missing complete pinned CS source: key %s control segment is %u bytes, need at least 0x%x", k16, out->source.control_bytes, need);
+            REJECT(message);
+        }
+    }
     // Switch 2（NVN2）程序：控制段只凭字节认（nvn_ctl.h）。代码区直接是 Ampere 指令（计算阶段没有 SPH、没有 0x12345679 头），整段交编译器，
     //   编译器按控制段 +0x38 只取指令区（graphics/tools/direct/nvn2/Nvn2Control.cs）
     const int cs_v2 = nvn_ctl_v2_bytes(out->source.control, out->source.control_bytes);
@@ -307,6 +335,7 @@ int nvk_compute_request_prepare(const struct s2a_record_dispatch_state *s,
     id.source_code_bytes[0] = out->source.code_bytes;
     id.source_control_bytes[0] = out->source.control_bytes;
     id.ubo_use[5] = s->ubo_use[5];
+    for (int i = 0; i < 16; i++) id.ubo_bytes[5][i] = s->ubo_bytes[i] > 0x10000u ? 0x10000u : s->ubo_bytes[i];
     id.texture_array_length = s->tex_pool_n;
     id.sampler_array_length = s->samp_pool_n;
     // The S2AI1 fixed graphics segment is neutral for compute, not inherited draw state.
@@ -355,6 +384,22 @@ int nvk_compute_request_prepare(const struct s2a_record_dispatch_state *s,
     }
     sb_puts(&b, "],"); sb_key_u32(&b, "textureArrayLength", s->tex_pool_n);
     sb_puts(&b, ","); sb_key_u32(&b, "samplerArrayLength", s->samp_pool_n);
+    {
+        // 用户常量缓冲里的句柄数组长度：每 8 字节一个 32 位组合句柄（Ryujinx QueryTextureArrayLengthFromBuffer = 绑定字节数 / 8）。
+        int any = 0; for (int i = 0; i < 16; i++) if (s->ubo_bytes[i] >= 8) any = 1;
+        if (any) {
+            sb_puts(&b, ",\"stageTextureBufferLengths\":{\"cs\":{");
+            int first = 1;
+            for (int i = 0; i < 16; i++) {
+                if (s->ubo_bytes[i] < 8) continue;
+                if (!first) sb_puts(&b, ",");
+                first = 0;
+                char sl[12]; snprintf(sl, sizeof sl, "%d", i + 3);   // 12 = 任意 int 的十进制位数 + 符号 + 结尾 0（gcc -Werror=format-truncation 按 int 全域判）
+                sb_key_u32(&b, sl, s->ubo_bytes[i] / 8);
+            }
+            sb_puts(&b, "}}");
+        }
+    }
     sb_puts(&b, ",\"transformFeedbackEnabled\":false}}");
     if (b.oom) { free(b.p); REJECT("compute REQUEST allocation limit"); }
     out->json = b.p;

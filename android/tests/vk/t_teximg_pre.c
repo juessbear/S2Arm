@@ -82,9 +82,10 @@ int nvn_plat_flag(const char *n, int d) {
     if (!strcmp(n, "nvk_pipe_cache")) return 0;
     return d;
 }
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
 void nvn_plat_log(int l, const char *c, const char *s) {
     (void)l;
-    fprintf(stderr, "[%s] %s\n", c ? c : "", s ? s : "");
+    s2a_test_logf("[%s] %s\n", c ? c : "", s ? s : "");
 }
 
 // ---- Vulkan wrappers: simulate Mali prefersDedicatedAllocation=1 for RT & count foreground allocs ----
@@ -329,7 +330,7 @@ int main(int argc, char **argv) {
     nvn_gpu_tex_release(rt2);
     nvn_gpu_tex_release(big1);
     nvn_gpu_tex_release(big2);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 
     struct stat ms;
     CHECK(stat(manifest, &ms) == 0 && ms.st_size > 0, "s1 close must flush non-empty manifest %s", manifest);
@@ -362,6 +363,8 @@ int main(int argc, char **argv) {
             fclose(mf);
         }
         CHECK(have_rt_tpl, "s1 manifest must contain dedicated RT template row");
+        CHECK(!strncmp(s1_hdr, "S2A_PRE_V1\tteximg\t", 18) && strchr(s1_hdr, '\n'),
+              "s1 manifest header comes from the shared prebuild layer: %s", s1_hdr);
     }
 
     // ---- Session 2: cross-session async pre-creation claim (2x gt4m + 1x dedicated RT) ----
@@ -402,7 +405,7 @@ int main(int argc, char **argv) {
     nvn_gpu_tex_release(s2_rt);
     nvn_gpu_tex_release(s2_big1);
     nvn_gpu_tex_release(s2_big2);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 
     // ---- Session 3: 60s TTL eviction of unclaimed pre-created handles ----
     GPU(nvn_gpu_open(&od, &err));
@@ -424,7 +427,7 @@ int main(int argc, char **argv) {
           (unsigned long long)st3[TIP_STAT_EXPIRED], (unsigned long long)st3[TIP_STAT_HELD_BYTES]);
     printf("teximg-pre s3 ttl_expired=%llu held=%llu\n",
            (unsigned long long)st3[TIP_STAT_EXPIRED], (unsigned long long)st3[TIP_STAT_HELD_BYTES]);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 
     // ---- Session 4: kill-switch nvk_teximg_pre=0 ----
     g_tip_flag = 0;
@@ -443,22 +446,22 @@ int main(int argc, char **argv) {
     printf("teximg-pre s4 off pre_ok=%llu pre_hit=%llu pool_put=%llu pool_hit=%llu\n",
            (unsigned long long)st4[TIP_STAT_PRE_OK], (unsigned long long)st4[TIP_STAT_PRE_HIT],
            (unsigned long long)st4[TIP_STAT_POOL_PUT], (unsigned long long)st4[TIP_STAT_POOL_HIT]);
-    GPU(nvn_gpu_close(5000000000ull, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 
     // ---- Session 5: >96 rows & >160 ready slots (100 rows, 15x peak=12 + 85x peak=1 = 265 inst) ----
     if (have_rt_tpl) {
         FILE *mf = fopen(manifest, "w");
         REQUIRE(mf != NULL);
-        fprintf(mf, "S2A_TEXIMG_PRE_V1%s", strchr(s1_hdr, '\t'));
+        fputs(s1_hdr, mf);
         for (unsigned i = 0; i < 100; i++) {
             const unsigned w = 128 + i, h = 128;
             const unsigned pk = i < 15 ? 12u : 1u;
             const unsigned long long rb = (unsigned long long)w * h * 4ull;
             const unsigned long long tns = (unsigned long long)(200 - i) * 100000ull;
-            fprintf(mf, "%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%x\t%x\t%u\t%u\t%u\t%u\t%x\t%x\t%u\t%llu\t%llu\t1\n",
+            fprintf(mf, "%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%u\t%x\t%x\t%u\t%u\t%u\t%u\t%x\t%x\t%u\t%llu\t%llu\t1\t0\t%u\n",
                     rt_f[0], rt_f[1], rt_f[2], rt_f[3], w, h, rt_f[6], rt_f[7], rt_f[8], rt_f[9],
                     rt_f[10], rt_f[11], rt_f[12], rt_f[13], rt_f[14], rt_f[15], rt_f[16], rt_f[17],
-                    pk, rb, tns);
+                    pk, rb, tns, pk);
         }
         fclose(mf);
 
@@ -490,18 +493,18 @@ int main(int argc, char **argv) {
                (unsigned long long)st5[TIP_STAT_MANIFEST_ROWS], (unsigned long long)st5[TIP_STAT_PRE_OK],
                s5_fg_img, s5_fg_mem);
         nvn_gpu_tex_release(tail_rt);
-        GPU(nvn_gpu_close(5000000000ull, &err));
+        GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 
         // ---- Session 6: 2-pass Pass-1 coverage guarantee under tight 1 MiB budget ----
         mf = fopen(manifest, "w");
         REQUIRE(mf != NULL);
-        fprintf(mf, "S2A_TEXIMG_PRE_V1%s", strchr(s1_hdr, '\t'));
+        fputs(s1_hdr, mf);
         // Key A: 256x256 (256 KiB), peak=12 (3 MiB > 1 MiB budget!), higher alloc_ns
-        fprintf(mf, "%u\t%u\t%u\t%u\t256\t256\t%u\t%u\t%u\t%u\t%x\t%x\t%u\t%u\t%u\t%u\t%x\t%x\t12\t262144\t90000000\t1\n",
+        fprintf(mf, "%u\t%u\t%u\t%u\t256\t256\t%u\t%u\t%u\t%u\t%x\t%x\t%u\t%u\t%u\t%u\t%x\t%x\t12\t262144\t90000000\t1\t0\t12\n",
                 rt_f[0], rt_f[1], rt_f[2], rt_f[3], rt_f[6], rt_f[7], rt_f[8], rt_f[9],
                 rt_f[10], rt_f[11], rt_f[12], rt_f[13], rt_f[14], rt_f[15], rt_f[16], rt_f[17]);
         // Key B: 260x256 (~260 KiB), peak=1, lower alloc_ns -> Pass 1 must still prebuild 1x Key B!
-        fprintf(mf, "%u\t%u\t%u\t%u\t260\t256\t%u\t%u\t%u\t%u\t%x\t%x\t%u\t%u\t%u\t%u\t%x\t%x\t1\t266240\t10000000\t1\n",
+        fprintf(mf, "%u\t%u\t%u\t%u\t260\t256\t%u\t%u\t%u\t%u\t%x\t%x\t%u\t%u\t%u\t%u\t%x\t%x\t1\t266240\t10000000\t1\t0\t1\n",
                 rt_f[0], rt_f[1], rt_f[2], rt_f[3], rt_f[6], rt_f[7], rt_f[8], rt_f[9],
                 rt_f[10], rt_f[11], rt_f[12], rt_f[13], rt_f[14], rt_f[15], rt_f[16], rt_f[17]);
         fclose(mf);
@@ -531,20 +534,18 @@ int main(int argc, char **argv) {
                (unsigned long long)st6[TIP_STAT_PRE_OK], (unsigned long long)st6[TIP_STAT_PRE_SKIP_MEM],
                s6_fg_img, s6_fg_mem);
         nvn_gpu_tex_release(kb_rt);
-        GPU(nvn_gpu_close(5000000000ull, &err));
+        GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
         g_tip_mb = 256;
     }
 
-    // At 1 MiB only one of these 768+ KiB keys fits. A stale uptime score
-    // must not crowd out a genuinely measured key.
+    // At 1 MiB only one of these 768+ KiB keys fits. A recorded build time over the 60 s sample cap
+    // is dropped on load and must not crowd out a genuinely measured key.
     if (have_rt_tpl) {
         FILE *mf = fopen(manifest, "w");
         REQUIRE(mf != NULL);
-        const char *scope = strchr(s1_hdr, '\t');
-        REQUIRE(scope != NULL);
-        fprintf(mf, "S2A_TEXIMG_PRE_V1%s", scope);
-        manifest_rt(mf, rt_f, 512, 384, 7200000000000ull, 0, 0);
-        manifest_rt(mf, rt_f, 520, 384, 12000000ull, 0, 0);
+        fputs(s1_hdr, mf);
+        manifest_rt(mf, rt_f, 512, 384, 7200000000000ull, 1, 0);
+        manifest_rt(mf, rt_f, 520, 384, 12000000ull, 1, 0);
         REQUIRE(fclose(mf) == 0);
         g_tip_mb = 1;
         g_hitch = 1;
@@ -556,23 +557,13 @@ int main(int argc, char **argv) {
             sleep_ms(10);
         }
         CHECK(stats[TIP_STAT_MANIFEST_ROWS] == 2 && stats[TIP_STAT_PRE_OK] == 1 &&
-              stats[TIP_STAT_PRE_SKIP_MEM] == 1, "s7 both V1 keys retained under tight budget");
-        mf = fopen(manifest, "r");
-        REQUIRE(mf != NULL);
+              stats[TIP_STAT_PRE_SKIP_MEM] == 1, "s7 both keys loaded, only the measured one fits the tight budget");
         char line[640];
-        CHECK(fgets(line, sizeof line, mf) && strstr(line, "S2A_TEXIMG_PRE_V2"), "s7 manifest rewritten as V2");
-        unsigned retained = 0;
-        while (fgets(line, sizeof line, mf)) {
-            if (strstr(line, "\t512\t384\t") && strstr(line, "\t1\t786432\t0\t1\t0\t1\n")) retained |= 1;
-            if (strstr(line, "\t520\t384\t") && strstr(line, "\t1\t798720\t12000000\t1\t0\t1\n")) retained |= 2;
-        }
-        fclose(mf);
-        CHECK(retained == 3, "s7 retain both V1 keys, bytes and peaks, clear only the uptime score");
         nvn_gpu_tex different = tracked_rt(521, 384, 1, "s7 key-diff width must allocate");
-        nvn_gpu_tex texture = tracked_rt(520, 384, 0, "s7 stale V1 uptime must not displace the measured key");
+        nvn_gpu_tex texture = tracked_rt(520, 384, 0, "s7 over-cap build time must not displace the measured key");
         nvn_gpu_tex depleted = tracked_rt(520, 384, 1, "s7 second request after claim must allocate");
         nvn_gpu_tex limited = tracked_rt(512, 384, 1, "s7 key skipped on budget must allocate");
-        CHECK(nvn_vk_teximg_pre_hitch_take(line, sizeof line) && strstr(line, "manifest=V1 budget=1.0MiB") &&
+        CHECK(nvn_vk_teximg_pre_hitch_take(line, sizeof line) && strstr(line, "manifest=V2 budget=1.0MiB") &&
               strstr(line, "key-diff:width") && strstr(line, "depleted") && strstr(line, "quota "),
               "s7 exclusive miss reasons for three distinct requests: %s", line);
         printf("teximg-pre s7 %s\n", line);
@@ -583,13 +574,13 @@ int main(int argc, char **argv) {
         nvn_gpu_tex_release(unknown);
         nvn_gpu_tex_release(limited); nvn_gpu_tex_release(depleted);
         nvn_gpu_tex_release(texture); nvn_gpu_tex_release(different);
-        GPU(nvn_gpu_close(5000000000ull, &err));
+        GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 
         // V2 should attempt the early and frequent key first, even with lower measured latency.
         // That allocation fails on the worker. The other key still prebuilds and the original falls back.
         mf = fopen(manifest, "w");
         REQUIRE(mf != NULL);
-        fprintf(mf, "S2A_TEXIMG_PRE_V2%s", scope);
+        fputs(s1_hdr, mf);
         manifest_rt(mf, rt_f, 512, 384, 6000000ull, 5, 0);
         manifest_rt(mf, rt_f, 256, 384, 40000000ull, 1, 3000);
         REQUIRE(fclose(mf) == 0);
@@ -609,7 +600,7 @@ int main(int argc, char **argv) {
         CHECK(nvn_vk_teximg_pre_hitch_take(line, sizeof line) && strstr(line, "manifest=V2") &&
               strstr(line, "build-failed"), "s8 build failure is visible: %s", line);
         nvn_gpu_tex_release(backup); nvn_gpu_tex_release(recovery);
-        GPU(nvn_gpu_close(5000000000ull, &err));
+        GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
         if (nvn_vk_teximg_pre_stats) nvn_vk_teximg_pre_stats(stats);
         CHECK(stats[TIP_STAT_HELD_BYTES] == 0, "s8 OOM and close release all held image bytes");
         printf("teximg-pre s8 worker_oom=%u held_after_close=%llu\n", injected,
@@ -620,7 +611,7 @@ int main(int argc, char **argv) {
         {
             mf = fopen(manifest, "w");
             REQUIRE(mf != NULL);
-            fprintf(mf, "S2A_TEXIMG_PRE_V2%s", scope);
+            fputs(s1_hdr, mf);
             // 3 keys x ~786 KiB each (total ~3.1 MiB across peak=1+2+1 > 1 MiB budget)
             manifest_rt_peak(mf, rt_f, 512, 384, 1u, 15000000ull, 1u, 0u);
             manifest_rt_peak(mf, rt_f, 516, 384, 2u, 10000000ull, 2u, 1000u);
@@ -683,12 +674,12 @@ int main(int argc, char **argv) {
                    (unsigned long long)rcnt, (unsigned long long)stats[TIP_STAT_PRE_OK],
                    (unsigned long long)stats[TIP_STAT_HELD_BYTES]);
             nvn_gpu_tex_release(k2_b); nvn_gpu_tex_release(k2_a); nvn_gpu_tex_release(k1); nvn_gpu_tex_release(k3_fg);
-            GPU(nvn_gpu_close(5000000000ull, &err));
+            GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
 
             // ABBA rollback: nvk_teximg_pre_refill=0 must keep Key 2 in quota miss without refilling
             mf = fopen(manifest, "w");
             REQUIRE(mf != NULL);
-            fprintf(mf, "S2A_TEXIMG_PRE_V2%s", scope);
+            fputs(s1_hdr, mf);
             manifest_rt_peak(mf, rt_f, 512, 384, 1u, 15000000ull, 1u, 0u);
             manifest_rt_peak(mf, rt_f, 516, 384, 1u, 10000000ull, 1u, 1000u);
             REQUIRE(fclose(mf) == 0);
@@ -708,7 +699,7 @@ int main(int argc, char **argv) {
             CHECK(nvn_vk_teximg_pre_hitch_take(line, sizeof line) && strstr(line, "quota"),
                   "s9b refill=0 must report quota miss: %s", line);
             nvn_gpu_tex_release(rb2); nvn_gpu_tex_release(rb1);
-            GPU(nvn_gpu_close(5000000000ull, &err));
+            GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
             g_tip_refill_flag = 1;
         }
 
@@ -716,7 +707,7 @@ int main(int argc, char **argv) {
         {
             mf = fopen(manifest, "w");
             REQUIRE(mf != NULL);
-            fprintf(mf, "S2A_TEXIMG_PRE_V2%s", scope);
+            fputs(s1_hdr, mf);
             manifest_rt_peak(mf, rt_f, 512, 384, 1u, 15000000ull, 1u, 0u);
             manifest_rt_peak(mf, rt_f, 516, 384, 1u, 10000000ull, 1u, 1000u);
             REQUIRE(fclose(mf) == 0);
@@ -745,14 +736,14 @@ int main(int argc, char **argv) {
             printf("teximg-pre s10 guard=%s\n", line);
             if (nvn_vk_teximg_pre_test_mem_guard) nvn_vk_teximg_pre_test_mem_guard(0);
             nvn_gpu_tex_release(g2); nvn_gpu_tex_release(g1);
-            GPU(nvn_gpu_close(5000000000ull, &err));
+            GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
         }
 
         // ---- Session 11 (Step 2D12-A): Byte-aware ROI priority (compact high-ROI RT beats giant low-density texture) ----
         {
             mf = fopen(manifest, "w");
             REQUIRE(mf != NULL);
-            fprintf(mf, "S2A_TEXIMG_PRE_V2%s", scope);
+            fputs(s1_hdr, mf);
             // Giant 1600x1600 (~9.77 MiB): alloc=4ms, demand=1, first=2s -> old score 1.33ms > compact 0.77ms
             // Compact 1024x1024 (4 MiB):   alloc=5ms, demand=4, first=25s -> new ROI score 2.3x higher than giant!
             manifest_rt_peak(mf, rt_f, 1600, 1600, 1u, 4000000ull, 1u, 2000u);
@@ -771,7 +762,7 @@ int main(int argc, char **argv) {
             printf("teximg-pre s11 roi pre_ok=%llu skip_mem=%llu\n",
                    (unsigned long long)stats[TIP_STAT_PRE_OK], (unsigned long long)stats[TIP_STAT_PRE_SKIP_MEM]);
             nvn_gpu_tex_release(c2); nvn_gpu_tex_release(c1);
-            GPU(nvn_gpu_close(5000000000ull, &err));
+            GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
             g_tip_refill_flag = 1; g_tip_mb = 256;
         }
     }

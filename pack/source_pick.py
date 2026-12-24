@@ -25,10 +25,21 @@ bases = {x['baseId'] for _, x in pk if x['type'] == 'base'}
 want = os.environ.get('S2A_WANT_TID', '').upper()
 size = {b: sum(x.get('contentBytes') or 0 for _, x in pk if x['baseId'] == b and x['type'] == 'base') for b in bases}
 names = {b: next((x['name'] for _, x in pk if x['baseId'] == b and x['type'] == 'base'), '') for b in bases}
+# 读出来了、却没有要的本体时，点名读出来的是什么（#3281：只放了更新的玩家原先只看到「0 款」，得出诊断包才知道缺本体）
+def have(skip=()):
+    kind = {'update': '更新', 'dlc': 'DLC', 'base': '本体'}; out = []
+    for b in sorted({x['baseId'] for _, x in pk} - set(skip)):
+        xs = [x for _, x in pk if x['baseId'] == b]; nm = next((x['name'] for x in xs if x.get('name')), '') or b
+        ups = sorted({x.get('display') or str(x.get('version')) for x in xs if x['type'] == 'update'})
+        parts = [f'更新（v{"、v".join(ups)}）'] if ups else []
+        nd = sum(1 for x in xs if x['type'] == 'dlc'); parts += [f'DLC {nd} 个'] if nd else []
+        parts += [kind.get(t, t) for t in sorted({x['type'] for x in xs} - {'update', 'dlc'})]
+        out.append(f'{nm}（{b}）的{"、".join(parts)}')
+    return '；'.join(out)
 cand = '、'.join(f'{names[b] or "?"}（{b}，{size[b] / 1e9:.2f} GB）' for b in sorted(bases, key=lambda b: -size[b]))
 if want:
     if want not in bases:
-        print(f'🔴 指定的程序号 {want} 不在这些包里的本体中（有：{cand or "无"}）' + (f'；读不出来的：{said}' if bad else ''), file=sys.stderr); sys.exit(1)   # 启动器总会给程序号，走的是这一句（#3191）
+        print(f'🔴 指定的程序号 {want} 不在这些包里的本体中（有：{cand or "无"}）' + (f'；读出来的只有 {have(bases)}，缺游戏本体，请把本体放进同一个文件夹' if have(bases) else '') + (f'；读不出来的：{said}' if bad else ''), file=sys.stderr); sys.exit(1)   # 启动器总会给程序号，走的是这一句（#3191）
     tid = want
 elif len(bases) == 1:
     tid = next(iter(bases))
@@ -42,12 +53,16 @@ elif len(bases) > 1:
 else:
     if bad and not pk:   # 一个都没读出来：报读取器说的原因，不报「0 款」（D-DPDZ：容器格式不对被「一个文件夹只放一个游戏」盖住）
         print(f'🔴 安装包读不出来：{said}', file=sys.stderr); sys.exit(1)
-    print('🔴 本体应恰好 1 款，实际 0 款（无）：一个文件夹只放一个游戏的本体 + 更新 + DLC' + (f'；另有读不出来的：{said}' if bad else ''), file=sys.stderr); sys.exit(1)
+    print(f'🔴 缺游戏本体：这个文件夹里只有 {have() or "读不出游戏内容的包"}，请把本体放进同一个文件夹' + (f'；另有读不出来的：{said}' if bad else ''), file=sys.stderr); sys.exit(1)
 mine = [(f, x) for f, x in pk if x['baseId'] == tid]
 base = next(x for _, x in mine if x['type'] == 'base')
 upd = max((x['version'] for _, x in mine if x['type'] == 'update'), default=None)
 # 真正跑的是最新更新里的程序（更新的 ExeFS 是完整的）：有的游戏本体 32 位、更新后 64 位（0100152000022000 1.0 AArch32 → 4.0.1 AArch64）；更新读不出（unknown）才看本体
 isa = next((x['guestIsa'] for _, x in mine if x['type'] == 'update' and x['version'] == upd and x['guestIsa'] != 'unknown'), base['guestIsa'])
+# 地址空间类型（--inspect 的 guestAddressSpace）取法同上；不是 1 / 3 的运行时没有布局，同 32 位程序一样拦（pack/jobs/library.py guest_32bit）。读不出（-1 / 旧读取器没这个字段）不拦
+ast = next((x.get('guestAddressSpace', -1) for _, x in mine if x['type'] == 'update' and x['version'] == upd and 0 <= x.get('guestAddressSpace', -1) <= 7), base.get('guestAddressSpace', -1))
+if isa == 'aarch32' or (ast >= 0 and ast not in (1, 3)):
+    print(f'🔴 {base["name"]}：这款是 32 位游戏，目前不支持（指令集 {isa}，地址空间类型 {ast}）', file=sys.stderr); sys.exit(1)
 if isa != 'aarch64':
     print(f'🔴 {base["name"]} 是 {isa} 程序，S2Arm 只跑 AArch64', file=sys.stderr); sys.exit(1)
 disp = next((x['display'] for _, x in mine if x['type'] == 'update' and x['version'] == upd), base['display'])

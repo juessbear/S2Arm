@@ -81,8 +81,23 @@ class Pick(unittest.TestCase):
             self.assertEqual(self.read_fail(name), (1, '🔴 安装包读不出来：bad.nsp：容器格式不对：不是 xci / nsp'))
         self.assertEqual(self.read_fail('e{}', err='first\nlast line\n'), (1, '🔴 安装包读不出来：bad.nsp：last line'))
         rc, err = self.read_fail('e{}', [('/g/u.nsp', [pkg('update', 'A' * 16, 'Game')])])   # 有更新、本体那份读不出：两样都说
-        self.assertEqual(rc, 1); self.assertIn('实际 0 款', err); self.assertIn('另有读不出来的：bad.nsp：容器格式不对', err)
+        self.assertEqual((rc, err), (1, '🔴 缺游戏本体：这个文件夹里只有 Game（' + 'A' * 16 + '）的更新（v1.0），请把本体放进同一个文件夹；另有读不出来的：bad.nsp：容器格式不对：不是 xci / nsp'))
         self.assertEqual(self.read_fail('e{}', [('/g/b.xci', [pkg('base', 'A' * 16, 'Game')])])[0], 0)   # 本体读得出就照出
+
+    def test_update_only_names_update(self):   # #3281 / #3282：只放了更新（或更新 + DLC），原先只报「本体应恰好 1 款，实际 0 款（无）」。期望手写
+        T = '0100ABCDEF123000'; u = pkg('update', T, 'Game X', ver=65536, disp='1.5.1.1')
+        rc, _, err = pick([('/g/u.nsp', [u])])
+        self.assertEqual((rc, err.strip()), (1, '🔴 缺游戏本体：这个文件夹里只有 Game X（0100ABCDEF123000）的更新（v1.5.1.1），请把本体放进同一个文件夹'))
+        rc, _, err = pick([('/g/u.nsp', [u]), ('/g/d1.nsp', [pkg('dlc', T, 'Game X')]), ('/g/d2.nsp', [pkg('dlc', T, 'Game X')])])
+        self.assertEqual((rc, err.strip()), (1, '🔴 缺游戏本体：这个文件夹里只有 Game X（0100ABCDEF123000）的更新（v1.5.1.1）、DLC 2 个，请把本体放进同一个文件夹'))
+        rc, _, err = pick([('/g/u.nsp', [u])], want=T)   # 启动器总带程序号（#3191）：那一句也要说读出来的是更新
+        self.assertEqual((rc, err.strip()), (1, f'🔴 指定的程序号 {T} 不在这些包里的本体中（有：无）；读出来的只有 Game X（{T}）的更新（v1.5.1.1），缺游戏本体，请把本体放进同一个文件夹'))
+
+    def test_keys_missing_names_key(self):   # #3282：唯一的包缺密钥读不出，要直接说缺哪一把密钥，不报「0 款」。期望手写
+        err = 'Container metadata could not be decrypted or verified\n【原因 keys_missing】prod.keys 里没有 key_area_key_application_11\n'
+        self.assertEqual(self.read_fail('i{}.err', err=err), (1, '🔴 安装包读不出来：bad.nsp：prod.keys 里没有 key_area_key_application_11'))
+        rc, msg = self.read_fail('i{}.err', [('/g/u.nsp', [pkg('update', 'A' * 16, 'Game', disp='1.2')])], err=err)   # 更新读得出、另一份缺密钥：两样都说
+        self.assertEqual((rc, msg), (1, '🔴 缺游戏本体：这个文件夹里只有 Game（' + 'A' * 16 + '）的更新（v1.2），请把本体放进同一个文件夹；另有读不出来的：bad.nsp：prod.keys 里没有 key_area_key_application_11'))
 
     def test_unreadable_with_title_id(self):   # #3191：启动器总会给程序号，走「指定的程序号不在」那一句，也要点名文件和原因。期望手写
         rc, err = self.read_fail('i{}.err', want='A' * 16, err='head\n【原因 header_unreadable】文件头解不开：多半是 prod.keys 不对或不完整\n')
@@ -293,15 +308,38 @@ class RmtreeLoud(unittest.TestCase):
                 os.chmod(d / 'sub', 0o500)
             oneclick_win.rmtree_loud(d)
             self.assertFalse(d.exists())
-            d.mkdir()
-            with patch.object(oneclick_win.shutil, 'rmtree', side_effect=PermissionError(13, '拒绝访问', str(d))):
-                with self.assertRaises(OSError) as cm:
-                    oneclick_win.rmtree_loud(d)
-                self.assertIn('删不掉', str(cm.exception)); self.assertIn(str(d), str(cm.exception))
+            d.mkdir(); (d / 'keep.bin').write_bytes(b'k')
+            deny = patch.object(oneclick_win.shutil, 'rmtree', side_effect=PermissionError(13, '拒绝访问', str(d)))
+            with deny, patch.object(oneclick_win, 'ASIDE', None):
+                with patch.object(oneclick_win.os, 'replace', side_effect=PermissionError(13, '拒绝访问')):   # 删不掉也挪不动：strict 照旧抛
+                    with self.assertRaises(OSError) as cm:
+                        oneclick_win.rmtree_loud(d)
+                    self.assertIn('删不掉', str(cm.exception)); self.assertIn(str(d), str(cm.exception))
                 err = io.StringIO()
                 with contextlib.redirect_stderr(err):
                     oneclick_win.rmtree_loud(d, strict=False)
-                self.assertIn('【黄】没删干净', err.getvalue())
+                self.assertIn('【黄】没删干净', err.getvalue()); self.assertTrue(d.exists())   # 非 strict 不挪
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    oneclick_win.rmtree_loud(d)   # 12-15 D-WW9W：删不掉、挪得动 → 挪到同级点名目录，不抛
+                moved = [q for q in Path(t).iterdir() if q.name.startswith('.s2a-stale-out-')]
+                self.assertFalse(d.exists()); self.assertEqual(len(moved), 1)
+                self.assertEqual((moved[0] / 'keep.bin').read_bytes(), b'k'); self.assertIn('已整个挪到', err.getvalue())
+            d.mkdir(); (d / 'keep.bin').write_bytes(b'k2')
+            with deny, patch.object(oneclick_win, 'ASIDE', Path(t) / 'aside'), contextlib.redirect_stderr(io.StringIO()):
+                oneclick_win.rmtree_loud(d)   # 作业设了挪放处：挪进 aside/out-<时间>
+            inside = list((Path(t) / 'aside').iterdir())
+            self.assertFalse(d.exists()); self.assertEqual(len(inside), 1); self.assertTrue(inside[0].name.startswith('out-'))
+            self.assertEqual((inside[0] / 'keep.bin').read_bytes(), b'k2')
+
+    def test_run_clears_aside(self):
+        """作业开头清上次挪开的目录（这次身份删得掉就删）"""
+        with tempfile.TemporaryDirectory() as t:
+            (Path(t) / '.s2a-stale/out-1').mkdir(parents=True); (Path(t) / '.s2a-stale/out-1/a.bin').write_bytes(b'a')
+            with patch.object(oneclick_win, 'ASIDE', None):
+                oneclick_win.Run(t)
+                self.assertEqual(oneclick_win.ASIDE, Path(t) / '.s2a-stale')
+            self.assertFalse((Path(t) / '.s2a-stale').exists())
 
 
 class StepRc(unittest.TestCase):
@@ -910,11 +948,23 @@ class InstallWin(unittest.TestCase):
 
     def test_signing_server_unreachable_twice_reports_code(self):
         # 期望（手写）：两次都连不上 → 以 signing_server_unreachable 失败（不再是 device_install_failed），不推包
+        #   失败后探一次（impactor.anisette_probe，不真连网）：两头都连不上 = 这台电脑的网络，仍报 signing_server_unreachable
         body = "print(%r)\nsys.exit(1)\n" % self.ANISETTE_DNS
-        with patch.object(install_win, 'RETRY_WAIT', 0):
+        with patch.object(install_win, 'RETRY_WAIT', 0), patch.object(install_win.impactor, 'anisette_probe', return_value='network'):
             e, got, _ = self.run_fake(body)
         self.assertIsInstance(e, install_win.Fail); self.assertEqual(e.err, 'signing_server_unreachable'); self.assertNotIn('push', got)
         self.assertIn('os error 11001', str(e))
+
+    def test_signing_server_down_reports_down(self):
+        # D-BA48（12-19 mac-ani.jkcoxson.com 回 502）：两次都失败、探出来服务器坏了（苹果能连上）→ 期望（手写）报 signing_server_down、不推包；
+        #   探的是报错原文里那台服务器的 client_info
+        body = "print(%r)\nsys.exit(1)\n" % self.ANISETTE_DNS
+        seen = []
+        with patch.object(install_win, 'RETRY_WAIT', 0), \
+             patch.object(install_win.impactor, 'anisette_probe', side_effect=lambda t: seen.append(t) or 'down'):
+            e, got, _ = self.run_fake(body)
+        self.assertIsInstance(e, install_win.Fail); self.assertEqual(e.err, 'signing_server_down'); self.assertNotIn('push', got)
+        self.assertEqual(len(seen), 1); self.assertIn('mac-ani.jkcoxson.com/v3/client_info', seen[0])
 
     def test_signing_server_unreachable_then_panic_keeps_code(self):
         # 诊断#3fc02b D-5A5K（Windows 0.4.0）：第一次 Anisette 连不上，重试那次 plumesign 直接 panic、输出里认不出原因。
@@ -923,7 +973,7 @@ class InstallWin(unittest.TestCase):
                 "if not os.path.exists(mark):\n    open(mark, 'w').close(); print(%r); sys.exit(1)\n"
                 "print(\"thread 'main' (6788) panicked at 3rdparty/omnisette/src/remote_anisette_v3.rs:521:21:\\nexplicit panic\\n"
                 "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\"); sys.exit(101)\n") % self.ANISETTE_DNS
-        with patch.object(install_win, 'RETRY_WAIT', 0):
+        with patch.object(install_win, 'RETRY_WAIT', 0), patch.object(install_win.impactor, 'anisette_probe', return_value='network'):
             e, got, log = self.run_fake(body)
         self.assertIsInstance(e, install_win.Fail); self.assertEqual(e.err, 'signing_server_unreachable'); self.assertNotIn('push', got)
         self.assertNotIn('RUST_BACKTRACE', str(e)); self.assertIn('os error 11001', str(e))
@@ -1314,7 +1364,7 @@ class AndroidDirect(unittest.TestCase):
         oneclick_win.stages = lambda run, game, x, src, own=False: self.cur
         def direct(run, cur, target, jobs, tid=None, name='direct'):
             self.calls.append(('direct', cur.name, target))
-            if self.fail_at == 'direct_lib': raise oneclick_win.Fail('direct_lib.log：rc=1；桩失败')
+            if self.fail_at == 'direct_lib': raise oneclick_win.Fail('direct_lib.log：rc=1；[直连库] 🔴 安卓 Vulkan 库出库失败 rc=1：dsh_vklib.py 退出码 1：dsh_vklib (vkfp 8f5f40ad9806d29f): 10723 keys, ok 0, skipped 0 (), failed 10723 ⏎ Vulkan 翻译失败 10723 键（其余照常出库，这几键运行时现编）')
             return self.t / 'dlib'
         oneclick_win.direct = direct
         def refresh_stage(run, game, name):
@@ -1349,22 +1399,25 @@ class AndroidDirect(unittest.TestCase):
         want += [('product', cur, 'dlib'), ('android', 'w')]
         self.assertEqual(rc, 0); self.assertEqual(self.calls, want)
         self.assertIn(('refresh', 'direct_profile'), self.calls)   # 配置推导在链上（Mac 原先缺它）
-    # 12-10：缺直连库出包报红（同 iOS 直连单轨与 export_s2arm）。Linux 在 WSL 挂的 Windows 盘上出 NVN 款安卓包，直连库建临时目录失败（v9fs EINVAL）被黄口径吞掉、
-    #   包照出不带库。期望手写：链里任一段失败 → 退非 0、不组包（product / android 都不调）、不打「安卓直连库没出」黄行
-    def test_chain_failure_is_red_and_stops_packing(self):
+    # 12-23 D-784W：直连链三段回到黄口径。12-10 改红后，一款 Vulkan 款 10723 键全部翻不出（dsh_vklib 退 1、自己还写着「其余照常出库」）→ 整单失败、包出不来。
+    #   直连库只为少卡顿，缺了手机首遇现编，物理上能出包就照出、只打黄。期望手写：链里一段失败 → 退 0、打「安卓直连库没出」黄行、后面几段不跑、不带库照常组包出包
+    def test_chain_failure_is_yellow_and_stops_chain(self):
         first = sorted((e for e in self.plan() if e.get('chain') and not e.get('windows')), key=lambda e: e['group'])[0]['id']
         self.fail_at = first
         rc, out = self.run_main()
-        self.assertNotEqual(rc, 0)
-        self.assertEqual(self.calls, [('refresh', first)])
-        self.assertNotIn('🟡 安卓直连库没出', out)
-    def test_direct_lib_failure_is_red(self):
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.calls, [('refresh', first), ('product', 'cur', None), ('android', 'w')])
+        self.assertIn('🟡 ' + oneclick_win.SHADERS_NONE + '安卓直连库没出（' + first, out)
+    def test_whole_library_failed_still_packs(self):
+        """D-784W 原样：直连库全部键翻不出，direct_lib 退 1 → 仍出包成功（退 0、组包不带库、安卓包照打），黄行以「这款游戏的着色器库没能编出来：」开头、带工具原话"""
         self.fail_at = 'direct_lib'
         rc, out = self.run_main()
-        self.assertNotEqual(rc, 0)
-        self.assertFalse([c for c in self.calls if c[0] in ('product', 'android')], self.calls)
-    def test_chain_stages_are_all_red_in_the_list(self):
-        self.assertEqual({e['id']: e['fail'] for e in self.plan() if e.get('chain')}, {'direct_profile': 'red', 'extract': 'red', 'direct': 'red'})
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.calls[-2:], [('product', 'cur-direct_profile', None), ('android', 'w')])
+        line = next(l for l in out.splitlines() if oneclick_win.SHADERS_NONE in l)   # 作业层按这句上完成页（direct_none）
+        self.assertIn('Vulkan 翻译失败 10723 键', line); self.assertNotIn('；运行时现编）', line)   # 12-23：不再只写安抚话
+    def test_chain_stages_fail_levels_in_the_list(self):
+        self.assertEqual({e['id']: e['fail'] for e in self.plan() if e.get('chain')}, {'direct_profile': 'yellow', 'extract': 'yellow', 'direct': 'yellow', 'direct_seed': 'red'})
     def test_light_stages_come_from_the_list(self):
         from pack.orch.stages import LIGHT_ORDER
         want = ','.join(sorted((e['id'] for e in self.plan() if not e.get('chain')), key=LIGHT_ORDER.index))
@@ -1389,15 +1442,11 @@ class AndroidDirect(unittest.TestCase):
         def prebuilt(name): raise Stop(name)
         oneclick_win.prebuilt = prebuilt
         run = oneclick_win.Run(self.t / 'o', None)
-        ios, android = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(ios):
-            self.assertIsNone(self.saved['direct'](run, self.cur, 'ios', 1, 'X'))     # 苹果目标没 Metal：不出库
-        with contextlib.redirect_stdout(android):
-            with self.assertRaises(Stop): self.saved['direct'](run, self.cur, 'android', 1, 'X')   # 安卓：过了 Metal 闸，走到取 dsx
-        # 环境检查里 Metal 只提示、不挡（winenv IPA_ONLY）：出 iPhone 包那一步照样说清缺什么、后果、怎么补；安卓一句都不提
-        self.assertIn('【黄】没找到 Metal 开发工具', ios.getvalue())
-        self.assertIn('装好 Metal 开发工具后重新出包', ios.getvalue())
-        self.assertNotIn('Metal', android.getvalue())
+        with self.assertRaises(oneclick_win.Fail) as e:
+            self.saved['direct'](run, self.cur, 'ios', 1, 'X')   # 苹果目标没 Metal：停，说去装（12-15 #3235：不再出空库 / 不带库往下走）
+        self.assertIn('需要先安装 Metal 开发工具', str(e.exception))
+        self.assertFalse((run.out / 'direct').exists())
+        with self.assertRaises(Stop): self.saved['direct'](run, self.cur, 'android', 1, 'X')   # 安卓：过了 Metal 闸，走到取 dsx
     def test_direct_enabled_reads_target_json(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location('pkg_t', R / 'pack/targets/android/package.py'); pkg = importlib.util.module_from_spec(spec); spec.loader.exec_module(pkg)

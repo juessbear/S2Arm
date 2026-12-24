@@ -47,9 +47,48 @@ final class GamePack {
     /** What the panel shows for an installed game. */
     static final class Info {
         String titleId = "", name = "", version = "";
+        String controlTitleId = "";   // ctl/control.nacp 0x3038 的应用号（旧包安装目录 / 存档迁移用）
+        final Map<String, String> names = new LinkedHashMap<>();   // control.nacp 16 个语言槽的标题（lproj 语言代码 → 名字）
         int files;
         long bytes;
         final List<String> modules = new ArrayList<>();
+
+        /** 按界面语言取标题（与电脑游戏库 pick_title、手机端 Catalogue.swift pickTitle 同一条规则）；都取不到用 name。 */
+        String title(String language) {
+            for (String code : titlePreference(language)) {
+                String title = names.get(code);
+                if (title != null && !title.isEmpty()) return title;
+            }
+            for (String title : names.values()) if (title != null && !title.isEmpty()) return title;
+            return name;
+        }
+    }
+
+    // control.nacp ApplicationTitle 语言槽 0..15 → lproj 语言代码（同 pack/display_name.py LPROJ）。
+    private static final String[] NACP_NAME_LANGUAGES = {
+        "en", "en-GB", "ja", "fr", "de", "es-419", "es", "it",
+        "nl", "fr-CA", "pt-PT", "ru", "ko", "zh-Hant", "zh-Hans", "pt-BR"};
+
+    /** 界面语言 → 依次看哪几种语言的标题（同 pack/jobs/library.py UI_PREFER、Catalogue.swift uiPrefer）。 */
+    private static String[] titlePreference(String language) {
+        switch (language == null ? "" : language) {
+            case "zh-Hant": return new String[] {"zh-Hant", "zh-Hans", "en", "en-GB"};
+            case "zh-Hans": return new String[] {"zh-Hans", "zh-Hant", "en", "en-GB"};
+            case "en": return new String[] {"en", "en-GB", "zh-Hans", "zh-Hant"};
+            case "ja": return new String[] {"ja", "zh-Hans", "zh-Hant", "en", "en-GB"};
+            case "es": return new String[] {"es", "es-419", "zh-Hans", "zh-Hant", "en", "en-GB"};
+            case "fr": return new String[] {"fr", "fr-CA", "zh-Hans", "zh-Hant", "en", "en-GB"};
+            default: return new String[] {"zh-Hans", "zh-Hant", "en", "en-GB"};
+        }
+    }
+
+    /** 进程语言 → 标题选择的界面语言键（同 Catalogue.swift uiLanguage）：繁中 / 简中 / 其它取语言码。 */
+    static String uiLanguage(Locale locale) {
+        if (locale == null) return "";
+        String tag = locale.toLanguageTag().replace('_', '-');
+        if (tag.startsWith("zh-Hant") || tag.startsWith("zh-TW") || tag.startsWith("zh-HK") || tag.startsWith("zh-MO")) return "zh-Hant";
+        if (tag.startsWith("zh")) return "zh-Hans";
+        return locale.getLanguage();
     }
 
     interface Progress { void update(long done, long total); }
@@ -188,8 +227,26 @@ final class GamePack {
         throw new BadPack(path + " was not rewritten for Android (no '# TARGET android'; rewrite with S2A_TARGET=android)");
     }
 
+    /** Program id from the package body exefs/main.npdm (ACI0); 0 when absent or not a valid META/ACI0. */
+    static long programId(byte[] npdm) {
+        if (npdm == null || npdm.length < 0x78 || npdm[0] != 'M' || npdm[1] != 'E'
+                || npdm[2] != 'T' || npdm[3] != 'A') return 0;
+        long aci = (npdm[0x70] & 0xffL) | ((npdm[0x71] & 0xffL) << 8)
+            | ((npdm[0x72] & 0xffL) << 16) | ((npdm[0x73] & 0xffL) << 24);
+        if (aci < 0 || aci + 0x18 > npdm.length || npdm[(int) aci] != 'A' || npdm[(int) aci + 1] != 'C'
+                || npdm[(int) aci + 2] != 'I' || npdm[(int) aci + 3] != '0') return 0;
+        long id = 0;
+        for (int i = 7; i >= 0; i--) id = (id << 8) | (npdm[(int) aci + 0x10 + i] & 0xffL);
+        return id;
+    }
+
     /** Title id, name and version from legacy or bounded raw-DEFLATE NACP names. */
     static void describe(Info info, byte[] nacp) throws BadPack {
+        describe(info, nacp, null);
+    }
+
+    /** Same as describe(nacp), with package identity from exefs/main.npdm when valid (same rule as make_pack, #3306). */
+    static void describe(Info info, byte[] nacp, byte[] npdm) throws BadPack {
         if (nacp.length < 0x3070) throw new BadPack("ctl/control.nacp is too short");
         byte[] names = nacp;
         int count = 16;
@@ -219,16 +276,25 @@ final class GamePack {
         }
         boolean legacyCandidate = candidate && names == nacp;
         // 名字和版本号只用来显示：解不出（不是 UTF-8、带控制字符、压缩格式认不出）不挡导入，名字退回程序号、版本留空，记日志（不堵门）
-        for (int i = 0; i < count && info.name.isEmpty(); i++) {
-            try { info.name = cString(names, i * 0x300, 0x200, legacyCandidate); }
-            catch (BadPack unreadable) { System.err.println("S2Arm: NACP name " + i + " unreadable, skipped: " + unreadable.getMessage()); }
+        for (int i = 0; i < count; i++) {
+            try {
+                String title = cString(names, i * 0x300, 0x200, legacyCandidate);
+                if (!title.isEmpty()) {
+                    if (info.name.isEmpty()) info.name = title;
+                    if (i < NACP_NAME_LANGUAGES.length) info.names.put(NACP_NAME_LANGUAGES[i], title);
+                }
+            } catch (BadPack unreadable) { System.err.println("S2Arm: NACP name " + i + " unreadable, skipped: " + unreadable.getMessage()); }
         }
         long id = 0;
         for (int i = 7; i >= 0; i--) id = (id << 8) | (nacp[0x3038 + i] & 0xff);
-        info.titleId = String.format(Locale.ROOT, "%016X", id);
+        if (id == 0) throw new BadPack("ctl/control.nacp has no application id");
+        info.controlTitleId = String.format(Locale.ROOT, "%016X", id);
+        long program = programId(npdm);
+        info.titleId = String.format(Locale.ROOT, "%016X", program != 0 ? program : id);
         try { info.version = cString(nacp, 0x3060, 0x10, false); }
         catch (BadPack unreadable) { info.version = ""; System.err.println("S2Arm: NACP version unreadable: " + unreadable.getMessage()); }
-        if (id == 0) throw new BadPack("ctl/control.nacp has no application id");
+        String localized = info.title(uiLanguage(Locale.getDefault()));
+        if (!localized.isEmpty()) info.name = localized;
         if (info.name.isEmpty()) info.name = info.titleId;
     }
 
@@ -295,7 +361,7 @@ final class GamePack {
         List<String> stray = new ArrayList<>();
         collectStray(dir, "", listed, stray);
         if (!stray.isEmpty()) throw new BadPack("files outside index.tsv: " + stray.subList(0, Math.min(3, stray.size())));
-        describe(info, read(new File(dir, "ctl/control.nacp")));
+        describe(info, read(new File(dir, "ctl/control.nacp")), read(new File(dir, "exefs/main.npdm")));
         info.files = entries.size();
         info.bytes = total;
         return info;

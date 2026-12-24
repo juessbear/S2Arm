@@ -26,7 +26,8 @@ void nvn_plat_safepoint(void){}
 // 本夹具核对快照的重拍与回收，原位只读由 t_feedback_read 单独验证。
 int nvn_plat_flag(const char *n,int d){if(!strcmp(n,"nvk_fb_read"))return 0;if(!strcmp(n,"nvk_dq"))return dq_mode;if(!strcmp(n,"nvk_fb_copy"))return copy_mode;return d;}
 static unsigned skip_logs;   // 「整池数组免拷快照」逐条日志的条数（限流：每个（管线、图）首次一行；不含「已记满」那一句）
-void nvn_plat_log(int l,const char *c,const char *s){(void)l;fprintf(stderr,"[%s] %s\n",c?c:"",s?s:"");if(s&&strstr(s,"整池数组免拷快照（"))__atomic_fetch_add(&skip_logs,1u,__ATOMIC_RELAXED);}
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
+void nvn_plat_log(int l,const char *c,const char *s){(void)l;s2a_test_logf("[%s] %s\n",c?c:"",s?s:"");if(s&&strstr(s,"整池数组免拷快照（"))__atomic_fetch_add(&skip_logs,1u,__ATOMIC_RELAXED);}
 static void done(void *u,const nvn_gpu_done *d){(void)u;REQUIRE(d->status==NVN_GPU_DONE_OK);}
 static nvn_gpu_shader shader(const char *dir,const char *name,nvn_gpu_stage stage,const nvn_gpu_layout *layout) {
     char path[1024];REQUIRE(snprintf(path,sizeof path,"%s/%s.spv",dir,name)<(int)sizeof path);
@@ -41,7 +42,7 @@ static void begin_pass(nvn_gpu_cmd c,nvn_gpu_view view,int load,unsigned size) {
     p.w=p.h=size;p.layers=1;nvn_gpu_pass_begin(c,&p);
 }
 static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
-    observer_reset();begins=0;skip_logs=0;ncases++;nvn_gpu_open_desc od={0};od.host_device=device;od.app_label="feedback-isolation";GPU(nvn_gpu_open(&od,&err));
+    observer_stop();begins=0;skip_logs=0;ncases++;nvn_gpu_open_desc od={0};od.host_device=device;od.app_label="feedback-isolation";GPU(nvn_gpu_open(&od,&err));observer_reset();
     printf("feedback begin dq=%d case=%d\n",dq_mode,which);   // 校验层的报错夹在两个 begin 之间，脚本按它归到案例（白名单按案例放行）
     nvn_gpu_layout_ent ent[2]={{0}};ent[0].cls=NVN_GPU_RES_TEX;ent[1].cls=NVN_GPU_RES_SAMP;ent[1].binding=1;
     for(unsigned i=0;i<2;i++){ent[i].access=NVN_GPU_ACC_R;ent[i].count=1;ent[i].stages=1u<<NVN_GPU_SH_FS;}
@@ -110,7 +111,7 @@ static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
         REQUIRE(observed_draws==1);REQUIRE(nvn_gpu_fence_done()==0&&nvn_gpu_fence_failed()==0);
         failures+=observed_overlap+(observed_copies!=1);
         printf("feedback abort dq=%d draws=%u live-overlap=%u copies=%u\n",dq_mode,observed_draws,observed_overlap,observed_copies);
-        nvn_gpu_buf_release(rb,NULL,NULL);nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(5000000000ull,&err));return;
+        nvn_gpu_buf_release(rb,NULL,NULL);nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));return;
     }
     if(which==18){   // 核对整池免拷的录制结果，保留中止覆盖。
         observed_aborted=1;nvn_gpu_cmd_abort(cmd);
@@ -118,7 +119,7 @@ static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
         unsigned copy_bad=observed_copies!=0,overlap_bad=observed_overlap!=4,begins_bad=begins!=3,logs_bad=skip_logs!=1;
         printf("feedback guard dq=%d case=%d draws=%u live-overlap=%u copies=%u copy-bad=%u begins=%u begins-bad=%u overlap-bad=%u skip-logs=%u logs-bad=%u\n",dq_mode,which,draws,observed_overlap,observed_copies,copy_bad,begins,begins_bad,overlap_bad,skip_logs,logs_bad);
         failures+=copy_bad+overlap_bad+begins_bad+logs_bad;
-        nvn_gpu_buf_release(rb,NULL,NULL);nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(5000000000ull,&err));return;
+        nvn_gpu_buf_release(rb,NULL,NULL);nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));return;
     }
     GPU(nvn_gpu_cmd_commit(cmd,1,done,NULL,&err));GPU(nvn_gpu_fence_wait(1,S2A_TEST_FENCE_NS,&err));
     REQUIRE(nvn_gpu_fence_failed()==0);   // 时间线没进失败终态（done 回调里另有「状态 OK」断言：没有粘滞错误）
@@ -140,11 +141,11 @@ static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
     printf("feedback dq=%d case=%d draws=%u live-overlap=%u copies=%u copy-bad=%u begins=%u begins-bad=%u overlap-bad=%u pixel-bad=%u skip-logs=%u logs-bad=%u\n",dq_mode,which,draws,observed_overlap,observed_copies,copy_bad,begins,begins_bad,overlap_bad,pixels_bad,skip_logs,logs_bad);
     failures+=overlap_bad+copy_bad+begins_bad+pixels_bad+logs_bad;
     nvn_gpu_buf_release(rb,NULL,NULL);
-    nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(5000000000ull,&err));
+    nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));
     REQUIRE(observed_early_destroy==0);
 }
 static void run_depth(struct s2a_vk_device *device,const char *dir,unsigned format,int which) {
-    observer_reset();ncases++;nvn_gpu_open_desc od={0};od.host_device=device;od.app_label="feedback-depth";GPU(nvn_gpu_open(&od,&err));
+    observer_stop();ncases++;nvn_gpu_open_desc od={0};od.host_device=device;od.app_label="feedback-depth";GPU(nvn_gpu_open(&od,&err));observer_reset();
     printf("feedback begin dq=%d case=%d\n",dq_mode,which);
     nvn_gpu_layout_ent ent[2]={{0}};
     ent[0].cls=NVN_GPU_RES_TEX;ent[1].cls=NVN_GPU_RES_SAMP;ent[1].binding=1;
@@ -179,7 +180,7 @@ static void run_depth(struct s2a_vk_device *device,const char *dir,unsigned form
     unsigned copy_bad=observed_copies!=2;
     printf("feedback dq=%d case=%d draws=2 live-overlap=%u copies=%u copy-bad=%u pixel-bad=%u\n",dq_mode,which,observed_overlap,observed_copies,copy_bad,bad);
     failures+=observed_overlap+copy_bad+bad;nvn_gpu_buf_release(rb,NULL,NULL);
-    nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(5000000000ull,&err));REQUIRE(observed_early_destroy==0);
+    nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));REQUIRE(observed_early_destroy==0);
 }
 #ifdef S2A_NVK_POOL_HOST_TEST
 // 案例 20（整池组回收）：反馈补丁必须在段完成时还原。同一局里连提两段：
@@ -187,7 +188,7 @@ static void run_depth(struct s2a_vk_device *device,const char *dir,unsigned form
 //   第 2 段 = 同一张池快照、同一个采样器，附件换成另一张图（与池里的图不重叠、不拷快照）：取回第 1 段放回的整池组，里面采样的必须是原图的视图，不能还是第 1 段已销毁的快照视图。
 // 回收读数核「第 2 段真的取回了回收组」（rec-hit = 1），免得用例空转；补丁项数 = 2 笔 × 池里 2 项 = 4。
 static void run_rec_restore(struct s2a_vk_device *device,const char *dir) {
-    observer_reset();begins=0;skip_logs=0;ncases++;nvn_gpu_open_desc od={0};od.host_device=device;od.app_label="feedback-rec-restore";GPU(nvn_gpu_open(&od,&err));
+    observer_stop();begins=0;skip_logs=0;ncases++;nvn_gpu_open_desc od={0};od.host_device=device;od.app_label="feedback-rec-restore";GPU(nvn_gpu_open(&od,&err));observer_reset();
     printf("feedback begin dq=%d case=20\n",dq_mode);
     nvn_gpu_layout_ent ent[2]={{0}};ent[0].cls=NVN_GPU_RES_TEX;ent[1].cls=NVN_GPU_RES_SAMP;ent[1].binding=1;
     for(unsigned i=0;i<2;i++){ent[i].access=NVN_GPU_ACC_R;ent[i].count=1;ent[i].stages=1u<<NVN_GPU_SH_FS;}
@@ -233,7 +234,7 @@ static void run_rec_restore(struct s2a_vk_device *device,const char *dir) {
     failures+=draws_bad+copy_bad+dead_bad+overlap_bad+hit_bad+patch_bad;
     nvn_gpu_pool_release(pool);nvn_gpu_samp_release(sampler);nvn_gpu_view_release(sample);
     for(unsigned i=0;i<2;i++){nvn_gpu_view_release(views[i]);nvn_gpu_tex_release(images[i]);}
-    nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(5000000000ull,&err));
+    nvn_gpu_shader_release(vs);nvn_gpu_shader_release(fs);GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));
     REQUIRE(observed_early_destroy==0);
 }
 #endif

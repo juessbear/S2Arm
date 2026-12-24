@@ -61,6 +61,10 @@ void s2a_hud_brief_set(int on) { (void)on; }
 // 存档原子提交判定（runtime/src/direct_prompt.c s2a_save_atomic_poll，判定本身由 runtime/tests/t_direct_prompt.c 测）：这里只给读数，测 Mac 横幅接线
 static int fake_atomic;
 int s2a_save_atomic_poll(void) { int bits = fake_atomic; fake_atomic = 0; return bits; }
+// 等手柄接回（runtime/src/direct_prompt.c s2a_pad_wait_poll / cancel，判定由 runtime/tests/t_direct_prompt.c 测）：这里给读数、记取消，测 Mac 横幅接线
+static int fake_wait_gen, fake_wait_need, fake_wait_have, fake_wait_cancelled;
+int s2a_pad_wait_poll(int *need, int *have) { if (need) *need = fake_wait_need; if (have) *have = fake_wait_have; return fake_wait_gen; }
+void s2a_pad_wait_cancel(int generation) { fake_wait_cancelled = generation; }
 
 // 鼠标左键当触屏的画面矩形（front_mac.m touch_picture）：渲染层这一帧 / 宽屏状态由单测给
 static int fake_frame_w, fake_frame_h, fake_widen_game, fake_widen_full, fake_screen_w = 1920, fake_screen_h = 1080;
@@ -95,9 +99,10 @@ static void test_cheat_shortcut(void) {
     expect(cheat_panel == opened, "repeat and key up leave the panel open");
     expect(![delegate routeCheatKey:down] && !cheat_panel, "second Option-Z closes the panel");
 }
-// 用真实 AppKit 开关与轮询视图；合成服务回写用于验证界面不会用勾选状态冒充生效。
-static BOOL wait_cheat_ui(BOOL (^ready)(void)) {
-    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:2];
+// 跑 runloop 直到条件成立：判的是条件，30 秒只是兜底（原先 2 秒，负载高的门禁机上 runloop 一轮就可能被拖过去，到点没成立就误报红）。
+//   用真实 AppKit 开关与轮询视图；合成服务回写用于验证界面不会用勾选状态冒充生效。
+static BOOL run_until(BOOL (^ready)(void)) {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:30];
     while (!ready() && deadline.timeIntervalSinceNow > 0)
         [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
     return ready();
@@ -134,22 +139,22 @@ static void test_cheat_files(void) {
     expect(table.selectedRow == 1 && [switchAt(1).title isEqual:@"Guest register"] && switchAt(1).enabled,
            "library entry matches the first 16 build ID digits regardless of case or suffix");
     [panel toggleSelection];
-    expect(wait_cheat_ui(^BOOL{ return [enabled() isEqual:[activeKey stringByAppendingString:@"\n"]]; }), "game toggle writes the shared enabled.txt");
+    expect(run_until(^BOOL{ return [enabled() isEqual:[activeKey stringByAppendingString:@"\n"]]; }), "game toggle writes the shared enabled.txt");
     NSTextField *(^statusAt)(NSInteger) = ^NSTextField *(NSInteger row) {
         return (NSTextField *)[table viewAtColumn:1 row:row makeIfNecessary:YES];
     };
     expect([statusAt(1).stringValue isEqual:@"Waiting to take effect…"], "checked without engine acknowledgement stays pending");
     expect(write(@"status.txt", [activeKey stringByAppendingString:@"\t生效中\n"]), "simulate engine acknowledgement");
-    expect(wait_cheat_ui(^BOOL{ return [statusAt(1).stringValue isEqual:@"Active"]; }), "UI shows real status after the engine file changes");
+    expect(run_until(^BOOL{ return [statusAt(1).stringValue isEqual:@"Active"]; }), "UI shows real status after the engine file changes");
     // 启动器保留本条并另开一条；窗口一直开着，界面必须读到新的第二个开关。
     expect(write(@"enabled.txt", [NSString stringWithFormat:@"%@\n%@\n", activeKey, otherKey]), "simulate launcher adding another entry");
-    expect(wait_cheat_ui(^BOOL{
+    expect(run_until(^BOOL{
         return switchAt(2).state == NSControlStateValueOn;
     }), "open game panel reflects launcher changes");
     [panel toggleSelection];
-    expect(wait_cheat_ui(^BOOL{ return [enabled() isEqual:[otherKey stringByAppendingString:@"\n"]]; }), "disabling one item preserves launcher selection");
+    expect(run_until(^BOOL{ return [enabled() isEqual:[otherKey stringByAppendingString:@"\n"]]; }), "disabling one item preserves launcher selection");
     expect(write(@"status.txt", [activeKey stringByAppendingString:@"\t关\n"]), "simulate engine off acknowledgement");
-    expect(wait_cheat_ui(^BOOL{ return [statusAt(1).stringValue isEqual:@"Off"]; }), "off acknowledgement is rendered");
+    expect(run_until(^BOOL{ return [statusAt(1).stringValue isEqual:@"Off"]; }), "off acknowledgement is rendered");
     [table selectRowIndexes:[NSIndexSet indexSetWithIndex:4] byExtendingSelection:NO];
     [panel toggleSelection];
     expect([switchAt(4).title isEqual:@"Wrong version"] && !switchAt(4).enabled &&
@@ -275,6 +280,56 @@ static void test_key_repeat(void) {
     puts("Mac keyboard: four arrows x 1200 repeats and polls, lost keyUp, chords and focus passed");
 }
 // 审计 P2-13 界面半边：判定（只提示一次）挪到 runtime/src/direct_prompt.c 与 iOS 共用（P2-45）；这里测生产 pollPrompt 拿到非 0 就亮横幅、为 0 不亮。期望手算
+// #3180 等手柄接回的 Mac 横幅（期望手算）：服务层在等 → 单按钮条（没有「否」）、正文带「要 2 只、连着 1 只」；人数变了只改正文；
+//   点「取消」→ 按这次的代号取消；服务层不等了（接回）→ 横幅收起
+static void test_pad_wait_banner(void) {
+    S2AMacDelegate *delegate = [S2AMacDelegate new]; S2APromptBanner *banner = [S2APromptBanner new]; delegate.banner = banner; banner.hidden = YES;
+    NSString *(^body)(void) = ^{ return [(NSTextField *)[banner valueForKey:@"_body"] stringValue]; };
+    fake_wait_gen = 7; fake_wait_need = 2; fake_wait_have = 1; fake_wait_cancelled = 0;
+    [delegate pollPrompt];
+    expect(!banner.hidden, "pad wait shows banner");
+    expect(((NSButton *)[banner valueForKey:@"_decline"]).hidden, "pad wait banner has one button");
+    expect([body() containsString:@"2"] && [body() containsString:@"1"], "pad wait banner names need and have");
+    fake_wait_have = 0; [delegate pollPrompt];
+    expect(!banner.hidden && [body() containsString:@"0"], "pad wait banner updates count in place");
+    [banner acceptTapped];
+    expect(fake_wait_cancelled == 7, "cancel cancels this wait");
+    fake_wait_gen = 9; fake_wait_have = 1; [delegate pollPrompt]; expect(!banner.hidden, "next wait shows banner again");
+    fake_wait_gen = 0; [delegate pollPrompt]; expect(banner.hidden, "reconnect hides banner");
+    puts("Mac pad wait: banner shows, cancels by generation, hides on reconnect passed");
+}
+// #3180 诊断手柄（S2A_DIAG_PAD_FILE，期望手算）：没开开关不生效；文件写 2 → 玩家位图 0b11、写 1 → 0b01（二号断开）、写回 2 → 0b11（接回）
+static void test_diag_pads(void) {
+    char tmpl[] = "/tmp/s2a_diag_pad_XXXXXX"; int fd = mkstemp(tmpl); expect(fd >= 0, "diag pad temp file"); close(fd);
+    const char *path = tmpl;
+    void (^put)(const char *) = ^(const char *v) { FILE *f = fopen(path, "w"); fputs(v, f); fclose(f); diag_pad_poll(); sample_input(); };
+    unsetenv("S2A_DIAG_PAD_FILE"); put("2"); expect(s2a_vpad_player_mask() == 1, "diag pads off without the switch");
+    setenv("S2A_DIAG_PAD_FILE", path, 1);
+    put("2"); expect(s2a_vpad_player_mask() == 3, "two diag pads fill players 1 and 2");
+    put("1"); expect(s2a_vpad_player_mask() == 1, "drop player 2");
+    put("2"); expect(s2a_vpad_player_mask() == 3, "player 2 back");
+    put("0"); unsetenv("S2A_DIAG_PAD_FILE"); unlink(path); sample_input();
+    expect(s2a_vpad_player_mask() == 1, "diag pads cleared");
+    puts("Mac diag pads: drop / reconnect player 2 through the slot table passed");
+}
+// #3180 诊断手柄文件写「1 c」= 替玩家点一次横幅「取消」（期望手算）：没开开关不点；开着、横幅为第 11 次等待亮着 → 按代号 11 取消，
+//   文件不变再轮询不再点；c 去掉再写回 → 第 12 次等待又点一次；没在等手柄时写 c 不点
+static void test_diag_pad_cancel(void) {
+    char tmpl[] = "/tmp/s2a_diag_cancel_XXXXXX"; int fd = mkstemp(tmpl); expect(fd >= 0, "diag cancel temp file"); close(fd);
+    const char *path = tmpl;
+    S2AMacDelegate *delegate = [S2AMacDelegate new]; S2APromptBanner *banner = [S2APromptBanner new]; delegate.banner = banner; banner.hidden = YES;
+    void (^put)(const char *) = ^(const char *v) { FILE *f = fopen(path, "w"); fputs(v, f); fclose(f); [delegate pollPrompt]; };
+    fake_wait_gen = 11; fake_wait_need = 2; fake_wait_have = 1; fake_wait_cancelled = 0;
+    unsetenv("S2A_DIAG_PAD_FILE"); put("1 c"); expect(fake_wait_cancelled == 0, "diag cancel off without the switch");
+    setenv("S2A_DIAG_PAD_FILE", path, 1);
+    put("1"); expect(!banner.hidden && fake_wait_cancelled == 0, "wait banner up, nothing clicked");
+    put("1 c"); expect(fake_wait_cancelled == 11, "diag c clicks cancel for this wait");
+    fake_wait_cancelled = 0; put("1 c"); expect(fake_wait_cancelled == 0, "unchanged c does not click again");
+    fake_wait_gen = 12; put("1"); put("1 c"); expect(fake_wait_cancelled == 12, "c written again clicks the next wait");
+    fake_wait_gen = 0; fake_wait_cancelled = 0; put("1"); put("1 c"); expect(fake_wait_cancelled == 0, "no wait, c does not click");
+    put("0"); unsetenv("S2A_DIAG_PAD_FILE"); unlink(path); [delegate pollPrompt]; sample_input();
+    puts("Mac diag pads: c clicks the wait banner cancel once per write passed");
+}
 static void test_save_atomic_warning(void) {
     S2AMacDelegate *delegate = [S2AMacDelegate new]; S2APromptBanner *banner = [S2APromptBanner new]; delegate.banner = banner;
     fake_atomic = 0; [delegate pollPrompt]; expect(banner.hidden, "atomic saves do not warn");
@@ -610,11 +665,13 @@ static void test_fullscreen_esc(void) {
     reset_input(); fake_fullscreen = YES; fake_toggles = 0;
     physical_keys[53] = YES; [view keyDown:capture_key_event(NSEventTypeKeyDown, 53, NO)];
     expect(s2a_vpad_read(sticks) == (1u << 10) && fake_toggles == 0, "mapped Esc short press sends PLUS and stays full screen");
-    run_loop_for(0.4); physical_keys[53] = NO; [view keyUp:capture_key_event(NSEventTypeKeyUp, 53, NO)];
-    run_loop_for(0.9);
+    // 1 秒定时器只在 runloop 里触发：按下与松开之间不跑 runloop，松开时它必然还没触发（短按与墙钟无关，负载再高也一样）
+    physical_keys[53] = NO; [view keyUp:capture_key_event(NSEventTypeKeyUp, 53, NO)];
+    run_loop_for(1.2);
     expect(fake_toggles == 0 && fake_fullscreen && s2a_vpad_read(sticks) == 0, "released before 1 s: no full-screen change");
     physical_keys[53] = YES; [view keyDown:capture_key_event(NSEventTypeKeyDown, 53, NO)];
-    run_loop_for(1.2);
+    run_until(^BOOL{ return fake_toggles > 0; });   // 等它触发（判条件，不按 1.2 秒到点判）
+    run_loop_for(0.1);   // 已触发：再跑一轮确认只切一次
     expect(fake_toggles == 1 && !fake_fullscreen && s2a_vpad_read(sticks) == 0, "mapped Esc held 1 s leaves full screen once and releases PLUS");
     physical_keys[53] = NO; [view keyUp:capture_key_event(NSEventTypeKeyUp, 53, NO)];
     window_fullscreen = window_fullscreen_now; fullscreen_toggle = window_fullscreen_toggle;
@@ -755,6 +812,7 @@ static int fake_any_read(s2a_pad_motion *out_l, s2a_pad_motion *out_r) {
     return 0;
 }
 static int fake_any_burst(int side, s2a_pad_motion *out, int max) {
+    if (g_fake_jc_pair && max > 0) { out[0] = (s2a_pad_motion){.host_timestamp_us = 20003, .acceleration_z = 1.0f, .gyro_x = side == 0 ? 5.0f : 6.0f}; return 1; }
     if (side != 1 || max <= 0) return -1;
     if (g_fake_pro_live[1]) { out[0] = fake_pro_sample(1); return 1; }
     if (g_fake_pro_live[2]) { out[0] = fake_pro_sample(2); return 1; }
@@ -887,6 +945,12 @@ static void test_multi_pro_hid_motion_routing(void) {
     int n = s2a_pad_read_motion_pair(pair);
     expect(gk == 2 && n == 2 && fabsf(pair[0].gyro_x - 5.0f) < 1e-3f && fabsf(pair[1].gyro_x - 6.0f) < 1e-3f,
            "Joy-Con pair with a calibrated system sample: pair reader still gives HID left (5) and right (6) separately");
+    pthread_mutex_lock(&g_motion_mu); g_motion_known = 1; pthread_mutex_unlock(&g_motion_mu);   // 实机：系统给一对的样本没有分离重力 → 走补满采样
+    (void)s2a_pad_read_motion_burst(0, 0, buf, 4); (void)s2a_pad_read_motion_burst(0, 1, buf, 4);   // 换手柄那一拍：两路各先回 -1 清姿态
+    int bl = s2a_pad_read_motion_burst(0, 0, buf, 4); float gl = buf[0].gyro_x;
+    int br = s2a_pad_read_motion_burst(0, 1, buf, 4); float gr = buf[0].gyro_x;
+    expect(bl == 1 && fabsf(gl - 5.0f) < 1e-3f && br == 1 && fabsf(gr - 6.0f) < 1e-3f,
+           "system Joy-Con pair burst: side 0 = left (5), side 1 = right (6), never right on both");
     g_fake_jc_pair = 0;
 
     atomic_store(&g_motion_wanted, 0);
@@ -1341,15 +1405,15 @@ static void test_pad_fast_path(void) {
     [pad1.extendedGamepad.buttonB setValue:1];
     read_ex(&snap); uint64_t seq1 = snap.notification_seq;
     dispatch_async(pad1.handlerQueue, ^{ pad1.extendedGamepad.valueChangedHandler(pad1.extendedGamepad, pad1.extendedGamepad.buttonB); });
-    run_loop_for(0.05);   // 改前排主队列：跑 runloop 才执行（红）；改后排专用队列：早执行完
+    int32_t ps[4];
+    run_until(^BOOL{ int32_t p[4]; return s2a_vpad_read_pad(1, p) == 2; });   // 等派发块执行完（判条件；原先固定等 0.05 秒，负载下块还没跑就判）
     read_ex(&snap);
     expect(snap.buttons == 0, "player 2 events do not leak into the player 1 snapshot");
-    int32_t ps[4];
     expect(s2a_vpad_read_pad(1, ps) == 2, "player 2 slot atomics carry the pad B bit");
     expect(snap.notification_seq != seq1, "player 2 event wakes the HID pump");
     [pad1.extendedGamepad.buttonB setValue:0];
     dispatch_async(pad1.handlerQueue, ^{ pad1.extendedGamepad.valueChangedHandler(pad1.extendedGamepad, pad1.extendedGamepad.buttonB); });
-    run_loop_for(0.05);
+    run_until(^BOOL{ int32_t p[4]; return s2a_vpad_read_pad(1, p) == 0; });   // 松开落地再往下（不按 0.05 秒到点算）
 
     // ⑤ 失焦静音：快速路径发零
     focused = NO; input_mute_refresh(); sample_input(); slot_fake_pad(0, pad0);
@@ -2179,6 +2243,9 @@ int main(int argc, const char **argv) {
     test_controller_face_overlay();
         test_per_player_config();
         test_save_atomic_warning();
+        test_pad_wait_banner();
+        test_diag_pads();
+    test_diag_pad_cancel();
         test_lan_warning();
         test_focus_suspend();
         test_untrusted_key_state();

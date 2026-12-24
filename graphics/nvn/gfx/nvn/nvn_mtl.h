@@ -14,15 +14,17 @@ void nvn_be_set_present_lower_left(int on);   // the presented window's origin a
 void bf_want_note(const char *key);
 
 // Memory pool: [mem, mem+size) is expanded outward to page boundaries to build a zero-copy buffer; look up the buffer and offset by GPU address (= CPU address)
-void nvn_be_pool_add(const void *mem, uint64_t size);
-void nvn_be_pool_cover(const void *mem, uint64_t size, uint64_t need);   // 池上伸出池尾的缓冲对象：池在 Metal 侧的覆盖扩到 [mem, mem + need)（D-6VG6）
+void nvn_be_pool_add(const void *mem, uint64_t size);            // 宿主自己登记的池（虚拟池段、视频池、帧录、地址兜底）：按起点注销
+void nvn_be_pool_add_obj(const void *obj, const void *mem, uint64_t size);   // 游戏的池：按池对象 obj 登记，nvn_be_pool_del_obj 按对象注销（同起点的别的池不动）
+void nvn_be_pool_cover(const void *obj, const void *mem, uint64_t size, uint64_t need);   // 池上伸出池尾的缓冲对象：池对象 obj 在后端的覆盖扩到 [mem, mem + need)（D-6VG6）
 void nvn_be_pool_del(const void *mem);
+void nvn_be_pool_del_obj(const void *obj, const void *mem);
 // 安卓直连：宿主已建立可读写别名；phys 为 0 时只撤掉该虚拟区间。
 int rp_buf_alias_set(uint64_t at, uint64_t len, uint64_t phys);
 // 虚拟池（hle_nvn.c，苹果宿主）：[at, at+len) 是虚拟池地址（不是宿主内存）。alias：登记成物理内存 phys 所在那条池的别名（同一个 Metal 缓冲、同一批字节，不另占内存）；
 //   phys 不整段落在一条已登记的池里 → 0。add_at：一段宿主内存 host（页对齐，hlen 字节）登记在 at，缓冲释放时 munmap 它（失败时当场 munmap）；key 是注销用的键（nvn_be_pool_del）。都按 key 注销
 int nvn_be_pool_alias(uint64_t at, uint64_t len, uint64_t phys);
-int nvn_be_pool_add_at(uint64_t at, uint64_t len, void *host, uint64_t hlen, const void *key);
+int nvn_be_pool_add_at(uint64_t at, uint64_t len, void *host, uint64_t hlen, uint64_t skew, const void *key);
 int nvn_be_pool_addressed(const void *mem, uint64_t size);   // nonzero if this entire pool range is covered for raw global memory (nvn_mtl.m gmem_map)
 // memory pool Finalize: evict the textures built on this pool (pool object address) from the storage-sharing table
 void nvn_be_alias_drop_pool(const void *pool);
@@ -53,16 +55,19 @@ uint64_t nvn_be_sub_commit(void);
 //   信号回放后再接着回放；其余按 sub_begin → sub_index → exec → sub_commit。每段回放前调 nvn_hle_queue_enter(q)、sub_begin 后调 nvn_hle_piece_begun()（hle 实现）
 void nvn_be_submit(void *q, const uint64_t *h, int n);
 void nvn_be_xq_flush(void *q, const char *why);                // CPU 要这条队列的工作（QueueFinish / 上屏）：停住的部分立刻放行回放
+void nvn_be_xq_sync_forget(const void *sync);                   // nvnSyncFinalize：从欠表撤掉（同址再初始化后等待不认旧欠账）
 int nvn_be_xq_fence(void *q, void *sync);                       // QueueFenceSync：q 有停住的工作 → 回 1，这个栅栏欠着，那部分回放提交时再发布
 int nvn_be_xq_owed(const void *sync, void **q);                 // 这个同步对象的栅栏是否欠着（q = 欠它的队列）
 int nvn_be_xq_owed_wait(const void *sync, uint64_t ns);         // 等欠着的栅栏发布，最多 ns 纳秒；1 = 已发布
 void nvn_be_xq_wait_queue(void *q, void *owner);                // QueueWaitSync(q, 欠在 owner 上的栅栏)：q 之后的提交排在 owner 停住的工作后面
+int nvn_be_xq_any(void);                                        // 有没有停住 / 排着的队列（任意线程；nvnEventSignal 先看它，免得每次都取提交锁）
+void nvn_be_xq_resume_ready(void);                              // nvnEventSignal 之后（调用方持提交锁）：停在 CPU 写的事件上、现在满足了的队列接着回放
 
 #define NVN_FENCE_SOLO (1ull << 62)   // XQ2: a sync fence taken on an NVN queue that replays onto the second Metal queue; reached when that queue's work is (not everything before it)
 uint64_t nvn_be_queue_fence(void *q);                   // QueueFenceSync's value for queue q: the last fence, NVN_FENCE_SOLO-tagged when q's work is on the second Metal queue
 void nvn_be_xq2_queue_wait_sync(void *q, uint64_t fence);   // QueueWaitSync: queue q's later work waits for that fence on the GPU (XQ2: only the second Metal queue needs it)
 uint64_t nvn_be_last_fence(void);                       // Fence value of the most recent submit (0 = never submitted)
-int nvn_be_wait(uint64_t fence, uint64_t timeout_ns);   // Returns 1 when the GPU has completed up to fence, 0 on timeout
+int nvn_be_wait(uint64_t fence, uint64_t timeout_ns);   // Returns 1 when the GPU has completed up to fence, 0 on timeout, -1 when it never will (the replay backend's timeline failed: callers must not treat it as done or loop on it)
 void nvn_be_finish(void);                               // Wait for all submitted commands to complete
 uint64_t nvn_be_finish_publish(void);                   // nvnQueueFinish under the submit lock: flush this thread's upload batch, return the fence to wait for
 void nvn_be_finish_wait(uint64_t fence);                // ... then, without the lock: wait for that fence and the pending uploads

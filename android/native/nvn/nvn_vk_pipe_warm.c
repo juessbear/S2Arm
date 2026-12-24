@@ -23,7 +23,7 @@
 #include <unistd.h>
 
 #include "nvn_vk_warm_options.h"
-#include "nvn_vattr_i2f.h"   // nvn_vattr_is_i2f（旧配方含需 CPU 解码的顶点格式时跳过）；不含 Vulkan 头，宿主单测照常编
+#include "nvn_vattr_i2f.h"   // nvn_vattr_is_i2f（无 nvn_vk_format.c 强符号时的静态兜底）；不含 Vulkan 头，宿主单测照常编
 #include "nvn_plat.h"     // nvn_plat_flag / nvn_plat_log
 #include "nvn_fmt_info.h"
 #include "rp_shader.h"    // struct rp_prog / rp_shader_prog_identity
@@ -33,6 +33,8 @@
 const char *nvk_session_cache_dir(void) __attribute__((weak));
 // 后端协作（backend_vulkan.c）。宿主单测不链后端：缺了就跳过打标 / 计数，其余照做。
 void nvn_gpu_pipe_warm_scope(int on) __attribute__((weak));
+// 与首遇推演共用后端认领。只链接清单的宿主单测不带 Vulkan 后端。
+void nvn_gpu_cpipe_prepare_dirty(nvn_gpu_pipe p) __attribute__((weak));
 uint64_t nvn_gpu_pipe_warm_hits(void) __attribute__((weak));
 uint64_t nvn_gpu_pipe_warm_created(void) __attribute__((weak));
 uint64_t nvn_gpu_pipe_warm_tag(nvn_gpu_pipe p) __attribute__((weak));
@@ -40,6 +42,9 @@ void nvn_gpu_pipe_warm_tag_set(nvn_gpu_pipe p, uint64_t tag) __attribute__((weak
 // 程序清单（nvn_vk_prog_warm.c）：随包种子的状态与「这个身份在不在程序清单里」。宿主单测只链本模块时没有它们 = 不读管线种子。
 int nvk_prog_warm_seed_dir(char *out, size_t n) __attribute__((weak));
 int nvk_prog_warm_contains(const uint8_t identity[32]) __attribute__((weak));
+// 顶点属性 CPU 解码唯一判定来源：生产链 nvn_vk_format.c 的强定义（结合启动行为探针掩码）；
+// 同 rp_draw.c:130/2878 风格弱声明 + 判 NULL，未链 nvn_vk_format.c 的独立单测退回 nvn_vattr_is_i2f。
+int nvn_vattr_must_cpu_decode(uint32_t nvn_format) __attribute__((weak));
 // 程序清单载入时按本局翻译器改算了身份：本清单引用的旧身份经它换成本局身份（-1 = 程序清单还没定）。
 int nvk_prog_warm_remap(const uint8_t old_id[32], uint8_t new_id[32]) __attribute__((weak));
 
@@ -868,6 +873,8 @@ int nvk_pipe_warm_build(const struct nvk_pipe_rec *rec) {
         nvn_gpu_pipe pipe = NULL; nvn_gpu_err err = {0};
         if (nvn_gpu_pipe_warm_scope) nvn_gpu_pipe_warm_scope(1);
         nvn_gpu_rc r = nvn_gpu_cpipe_get(&cs, NVN_GPU_PIPE_SYNC, &pipe, &err);
+        // 借用和预热归因一直保持到变体准备结束。变体不可用时基础管线仍可整段回写。
+        if (nvn_gpu_ok(r) && pipe && nvn_gpu_cpipe_prepare_dirty) nvn_gpu_cpipe_prepare_dirty(pipe);
         if (nvn_gpu_pipe_warm_scope) nvn_gpu_pipe_warm_scope(0);
         if (!nvn_gpu_ok(r) || !pipe) {
             __atomic_fetch_add(&g.st.failed, 1, __ATOMIC_RELAXED);
@@ -905,12 +912,15 @@ int nvk_pipe_warm_build(const struct nvk_pipe_rec *rec) {
         goto out;
     }
     for (int st = 0; st < RP_PROG_STAGES; st++) pd.st[st].sh = prog->sh[st];
-    // 旧配方（本修复之前落盘的）顶点格式还是原始 UI2F/I2F：后端不再受理未解码的这类格式。
-    // 整条跳过即可——回放层首用时会走 CPU 解码现编并重新记一条新配方，不必为旧配方报红。
-    for (int i = 0; i < (int)(sizeof pd.attr / sizeof pd.attr[0]); i++) if (pd.attr[i].fmt && nvn_vattr_is_i2f(pd.attr[i].fmt)) {
-        __atomic_fetch_add(&g.st.failed, 1, __ATOMIC_RELAXED);
-        pw_log(0, "管线预热：旧配方含需 CPU 解码的顶点格式 %#x，整条跳过（首用时现编）", (unsigned)pd.attr[i].fmt);
-        goto out;
+    // 配方里若含本局仍需 CPU 解码的顶点格式（如 32 位 UI2F/I2F 或探针未通过的 8/16 位 UI2F/I2F），
+    // 后端不再受理未解码的这类格式：整条跳过，回放层首用时走 CPU 解码现编并重记新配方，不必为旧配方报红。
+    for (int i = 0; i < (int)(sizeof pd.attr / sizeof pd.attr[0]); i++) {
+        const uint32_t afmt = pd.attr[i].fmt;
+        if (afmt && (nvn_vattr_must_cpu_decode ? nvn_vattr_must_cpu_decode(afmt) : nvn_vattr_is_i2f(afmt))) {
+            __atomic_fetch_add(&g.st.failed, 1, __ATOMIC_RELAXED);
+            pw_log(0, "管线预热：配方含需 CPU 解码的顶点格式 %#x，整条跳过（首用时现编）", (unsigned)afmt);
+            goto out;
+        }
     }
     if (nvn_gpu_pipe_warm_scope) nvn_gpu_pipe_warm_scope(1);
     nvn_gpu_pipe pipe = NULL;

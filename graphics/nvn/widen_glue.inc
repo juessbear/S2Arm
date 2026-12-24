@@ -174,6 +174,13 @@ static uint32_t wd_flat_flags(uint64_t ser) {   // 交给核心的贴图标志
     return (v & WD_FLAT_DONE) ? (uint32_t)(v & 0x3e) : 0;
 }
 static int wd_rt_seen(uint64_t ser);   // 持 g_wd_mu：这张贴图当过渲染目标（宽屏登记表里有）
+// 量测用的内容哈希（磁盘缓存键）：只读宿主能读的那段（tex_rd_size，截到池尾，#819）。存储越过所属普通池末尾的随包贴图，按 L.size 全长读会读进
+//   池后没映射的页：诊断#dc0920（iOS 0.8.2 / 0.8.3，4 台 iPhone，一款 2D 平台游戏第 174–511 帧，ser=5671 2348x1080 越过池尾 660480 字节）SIGBUS 在这里
+static uint64_t wd_flat_hash(const tex_t *t, int pkg, int sparse) {
+//   不在池里的存储还要整段可读（mem_readable，#b5a081）：读不全就不算内容哈希（照常量，不进磁盘缓存）
+    uint64_t n = pkg && !sparse && t->mem ? tex_rd_size(t) : 0;
+    return n && n <= (16u << 20) && mem_readable(t->mem, n) >= n ? full_hash(t->mem, n) ^ ((uint64_t)t->d.width << 40 ^ (uint64_t)t->d.height << 20 ^ t->d.format) : 0;
+}
 static void wd_flat_want(const tex_t *t) {   // 提交线程、持 g_wd_mu：核心点名这张
     uint64_t ser = t->serial;
     if (wd_flat_get(ser)) return;
@@ -190,7 +197,7 @@ static void wd_flat_want(const tex_t *t) {   // 提交线程、持 g_wd_mu：核
     //   虚拟池（稀疏）贴图不算内容哈希：它只能按页表读（hle_nvn.c nvn_sparse_copy），池自己的地址段只有对齐主机页的映射才真挂上，直接读没挂的页 SIGBUS
     //   （11-05 旷野之息开局动画后闪退 3/3，地址落在虚拟池 0x126c00000+0x7300000 里；渲染器自己的整张哈希一向跳过 pk->sparse）。照常量，只是不进磁盘缓存
     int sparse = t->pool && nvn_sparse_pool(t->pool);
-    uint64_t h = pkg && !sparse && t->mem && t->L.size && t->L.size <= (16u << 20) ? full_hash(t->mem, t->L.size) ^ ((uint64_t)t->d.width << 40 ^ (uint64_t)t->d.height << 20 ^ t->d.format) : 0;
+    uint64_t h = wd_flat_hash(t, pkg, sparse);
     uintptr_t hv = h ? (uintptr_t)nvn_hm_get(&g_wd_flat_hash, &h) : 0;
     if (hv) { wd_flat_set(ser, hv); g_wd_flat_hits++; pthread_mutex_unlock(&g_wd_flat_mu); return; }   // 磁盘缓存命中：下一笔起就是结论
     pthread_mutex_unlock(&g_wd_flat_mu);   // tex_mtl 自己要拿别的锁，不持量测表锁调
@@ -214,9 +221,10 @@ static void wd_flat_written(uint64_t ser) {
     static _Thread_local uint64_t last; if (ser == last) return; last = ser;   // 同一张连续绑定（每笔都绑）只记一次
     pthread_mutex_lock(&g_wd_flat_mu); wd_flat_set(ser, WD_FLAT_NO); pthread_mutex_unlock(&g_wd_flat_mu);
 }
+S2A_HELPER(h_wd_flat, "wd_flat", k_wd_flat_msl);   // registered helper (nvn_helper.h)
 static id<MTLComputePipelineState> wd_flat_pso(void) {
     static id<MTLComputePipelineState> ps; static int failed;
-    if (!ps && !failed) { NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(k_wd_flat_msl) options:nil error:&e]; id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"wd_flat"] : nil;
+    if (!ps && !failed) { NSError *e = nil; id<MTLLibrary> lib = s2a_helper_lib(&h_wd_flat, g_dev, &e); id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"wd_flat"] : nil;
         ps = fn ? [g_dev newComputePipelineStateWithFunction:fn error:&e] : nil;
         if (!ps) { failed = 1; MLOG("【红】 宽屏·按内容判横向细节：计算管线建不出（%s），照尺寸规则", e.localizedDescription.UTF8String); } }
     return ps;
@@ -403,8 +411,9 @@ static uint32_t wd_tex_h(const tex_t *t) {
 //   原先只在画第一笔时登记、存储一直是游戏的宽：核心按放宽给视口，全屏处理每一遍把画面横向拉 k 倍、右边被裁（10-26 马车8 直连宽屏标题视频右移）。只出界面层的 UI 模式核心不放宽，一次判断就返回
 // 运行中换屏（10-27 Duo 合上切外屏 1.455、展开回内屏 1.422；维护者：宽屏坚持原生满屏，换了屏按新比例出图、不留边不裁边）：原生层屏幕宽 / 高变了（s2a_screen_gen）
 //   就在这里（开渲染遍前、没有开着的遍）换核心比例——核心换一份帧状态（贴图登记全清、K / Ky 重定），这里清掉登记表与出数 / 绑定缓存；之后每个渲染目标用到时按新尺寸
-//   重新登记，把新请求交给 tex_widen；现有存储只增容量，不随较小请求缩容（尺寸契约分别保留请求和实际容量）。
-//   新比例不用放宽时（换到 16:9 屏）仍交原游戏尺寸请求（g_wd_restore），不改变只增容量策略。S2A_REASPECT_AT=<上屏帧>:<宽>x<高>[,…]：Mac 上到这一帧模拟换屏（测试用）
+//   重新登记，换过屏的存储按新请求精确适配（tex_resize exact，可缩）：核心只按请求画、只按请求映射视口，拷贝 / 采样却铺满整个存储，
+//   留着旧比例多出来的容量就是旧画面（D-Z5RG #3241 / #2953 ②：竖屏 1280×1210 转横屏请求 1564×720，存储留成 1564×1210，横屏读到竖屏的旧行——发白、横向撕裂；
+//   转回竖屏多出 284 列，马赛克不恢复）。没换过屏的会话照旧只增容量。新比例不用放宽时（换到 16:9 屏）交原游戏尺寸（g_wd_restore），同样精确适配。S2A_REASPECT_AT=<上屏帧>:<宽>x<高>[,…]：Mac 上到这一帧模拟换屏（测试用）
 static unsigned g_wd_gen; static int g_wd_restore; static uint64_t g_wd_reaspects;
 int s2a_nvn_reaspect_ok(void) { return g_wd >= 0; }   // graphics/nvn/host_adapt.m：NVN 直连的宽屏核心已起会话（Vulkan / GL 直连从不走这里，换屏时它们不改比例）
 static void wd_reaspect_sim(void) {
@@ -413,25 +422,29 @@ static void wd_reaspect_sim(void) {
         while (e && *e && n < 8) { unsigned long long f; int w, h, k = 0; if (sscanf(e, "%llu:%dx%d%n", &f, &w, &h, &k) != 3) break; at[n].f = f; at[n].w = w; at[n].h = h; n++; e += k; if (*e == ',') e++; } }
     for (int i = 0; i < n; i++) if (at[i].f && g_wd_frame >= at[i].f) { s2a_screen_switch(at[i].w, at[i].h); at[i].f = 0; }
 }
-static void wd_reaspect(void) {
-    wd_reaspect_sim();
-    unsigned gen = s2a_screen_gen(); if (gen == g_wd_gen || g_wd < 0) return;
+// 换到 sw × sh（单测直接调，同生产 wd_reaspect）
+static void wd_reaspect_to(int sw, int sh) {
     pthread_mutex_lock(&g_wd_mu);
-    int was = g_wd, m = s2a_widen_reaspect(s2a_screen_w(), s2a_screen_h());
+    int was = g_wd, m = s2a_widen_reaspect(sw, sh);
     memset(g_wd_t, 0, sizeof g_wd_t); g_wd_nt = 0;
     memset(g_wd_last, 0, sizeof g_wd_last); memset(g_wd_b, 0, sizeof g_wd_b); memset(g_wd_bound, 0, sizeof g_wd_bound); memset(g_wd_had, 1, sizeof g_wd_had);
     g_wd_c0 = 0; g_wd_d0 = ~0ull;
     if (m != S2A_WIDEN_OFF && !g_wd_sh) { g_wd_sh = s2a_widen_shader(0, NULL, 0); g_wd_sh_push = s2a_widen_shader(0, NULL, S2A_WIDEN_SH_PUSH); }
-    g_wd = m == S2A_WIDEN_OFF ? 0 : m; g_wd_restore = was > 0 && g_wd == 0;
+    g_wd = m == S2A_WIDEN_OFF ? 0 : m; g_wd_restore = (was > 0 || g_wd_restore) && g_wd == 0;
     pthread_mutex_unlock(&g_wd_mu);
-    g_wd_gen = gen; g_wd_reaspects++; g_args_dirty[0] = g_args_dirty[1] = 1;
-    MLOG("S2Arm widen: screen changed to %dx%d at present %llu: core mode %d → %d, k %.4f ky %.4f; widened render targets are rebuilt at the new size as they are next used",
-         s2a_screen_w(), s2a_screen_h(), (unsigned long long)g_wd_frame, was, m, s2a_widen_k(), s2a_widen_ky());
+    g_wd_reaspects++; g_args_dirty[0] = g_args_dirty[1] = 1;
+    MLOG("S2Arm widen: screen changed to %dx%d at present %llu: core mode %d → %d, k %.4f ky %.4f; render targets are refitted to the new size as they are next used",
+         sw, sh, (unsigned long long)g_wd_frame, was, m, s2a_widen_k(), s2a_widen_ky());
+}
+static void wd_reaspect(void) {
+    wd_reaspect_sim();
+    unsigned gen = s2a_screen_gen(); if (gen == g_wd_gen || g_wd < 0) return;
+    wd_reaspect_to(s2a_screen_w(), s2a_screen_h()); g_wd_gen = gen;
 }
 static void wd_widen_rts(void) {
     wd_reaspect();
     if (g_wd <= 0) {
-        if (g_wd_restore) for (int i = -1; i < R.rt.n && i < 8; i++) { const tex_t *t = i < 0 ? R.rt.depth : R.rt.color[i]; if (t) tex_widen(t, t->d.width, t->d.height); }   // 换到 16:9 屏：交原尺寸请求，保留容量
+        if (g_wd_restore) for (int i = -1; i < R.rt.n && i < 8; i++) { const tex_t *t = i < 0 ? R.rt.depth : R.rt.color[i]; if (t) tex_resize(t, t->d.width, t->d.height, 1); }   // 换到 16:9 屏：回原尺寸（精确适配，见上）
         return;
     }
     for (int i = -1; i < R.rt.n && i < 8; i++) {
@@ -440,7 +453,7 @@ static void wd_widen_rts(void) {
         id<MTLTexture> mt = g_wd_reaspects ? tex_mtl(t) : nil;   // 换过屏才查：把当前请求交给既有只增容量策略
         if (r > t->d.width || rh > t->d.height || (mt && (rs_cw(mt) != t->d.width || rs_ch(mt) != t->d.height))) {
             id<MTLTexture> was = tex_mtl(t);
-            if (tex_widen(t, r, rh) && tex_mtl(t) != was) wd_pclr_apply(t);   // 这次刚换成放宽存储：本帧放宽前那次整张清除在新存储上再清一遍（右侧放宽条带也是清除值，见 nvn_mtl.m wd_pclr_note）
+            if (tex_resize(t, r, rh, g_wd_reaspects != 0) && tex_mtl(t) != was) wd_pclr_apply(t);   // 这次刚换成放宽存储：本帧放宽前那次整张清除在新存储上再清一遍（右侧放宽条带也是清除值，见 nvn_mtl.m wd_pclr_note）
         }
     }
 }
@@ -450,19 +463,25 @@ static void wd_widen_rts(void) {
 //   放宽的存储（tex_widen，同 wd_widen_rts），之后照常整张解析。游戏尺寸不同但宽高比相同（缩放解析，11-02 数码宝贝物语 时空异客 1920x1080 4 样本 → 1280x720）同理：
 //   整张源铺到整张目标，目标不随源放宽就把放宽的画面横向压进游戏宽。宽高比不同的不管。
 //   同一游戏尺寸、源矩形与目标矩形相同的普通贴图拷贝也走这里（11-02 马里奥和索尼克东京2020：每帧把放宽的 1920x1080 画布拷进没放宽的交换链，两边按各自存储换算成了压缩拷贝、上屏 16:9）
+// 换过屏（wd_reaspect_to）的会话：目的按这次的请求精确适配（可缩）——源放宽 / 加高时取核心给目的的宽高，没放宽时回游戏尺寸；
+//   原先只增，转屏后目的留着旧比例的宽 / 高，同尺寸整张拷贝按各自存储换算，把源存储里旧比例的行 / 列也压了进来（D-Z5RG #3241）
 static void wd_widen_resolve_dst(const tex_t *src, const tex_t *dst) {
-    if (g_wd <= 0 || (uint64_t)src->d.width * dst->d.height != (uint64_t)dst->d.width * src->d.height || src->d.depth > 1 || dst->d.depth > 1) return;
+    int ex = g_wd_reaspects != 0;
+    if ((g_wd <= 0 && !ex) || (uint64_t)src->d.width * dst->d.height != (uint64_t)dst->d.width * src->d.height || src->d.depth > 1 || dst->d.depth > 1) return;
     // 源没放宽也没加高才不管：原先只看宽，窄屏加高（k 1）下源从不变宽，加高的多重采样目标解析进的单样本贴图不登记、不加高——11-05 哆啦A梦牧场 Duo 标题：
     //   54（1280×720 两样本，加高到 900）解析进 55（1280×720），55 没登记，上屏那笔把它当 16:9 图片居中原尺寸盖在中间（CenterNative），
     //   上下条带露出底下拉满的场景，第 90 / 810 行两条接缝。加高与放宽同一口径（同 ⑪ 同尺寸拷贝目的随源放宽）
-    id<MTLTexture> s = tex_mtl(src); if (!s || (rs_cw(s) <= src->d.width && rs_ch(s) <= src->d.height)) return;   // the source is neither widened nor made taller
-    pthread_mutex_lock(&g_wd_mu); g_wd_src = 1; uint32_t r = wd_tex(dst, 0, 0), rh = wd_tex_h(dst); g_wd_src = 0; pthread_mutex_unlock(&g_wd_mu);
-    if (r <= dst->d.width && rh <= dst->d.height) return;
-    id<MTLTexture> d = tex_mtl(dst); if (d && rs_cw(d) >= r && rs_ch(d) >= rh) return;
-    rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }   // tex_widen swaps the storage: no pass or blit may still hold the old one
-    static uint64_t n; int ok = tex_widen(dst, r, rh);
-    if (n++ < 4) MLOG("S2Arm widen: copy / Downsample destination ser=%llu %ux%u %s %ux%u (its source ser=%llu is widened)", (unsigned long long)dst->serial, dst->d.width, dst->d.height,
-                      ok ? "widened to" : "could not be widened to", r, rh, (unsigned long long)src->serial);
+    id<MTLTexture> s = tex_mtl(src); if (!s) return;
+    uint32_t r = dst->d.width, rh = dst->d.height;
+    if (g_wd > 0 && (rs_cw(s) > src->d.width || rs_ch(s) > src->d.height)) {
+        pthread_mutex_lock(&g_wd_mu); g_wd_src = 1; r = wd_tex(dst, 0, 0); rh = wd_tex_h(dst); g_wd_src = 0; pthread_mutex_unlock(&g_wd_mu);
+        if (!ex && r <= dst->d.width && rh <= dst->d.height) return;
+    } else if (!ex) return;   // the source is neither widened nor made taller
+    id<MTLTexture> d = tex_mtl(dst); if (d && (ex ? rs_cw(d) == r && rs_ch(d) == rh : rs_cw(d) >= r && rs_ch(d) >= rh)) return;
+    rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }   // tex_resize swaps the storage: no pass or blit may still hold the old one
+    static uint64_t n; int ok = tex_resize(dst, r, rh, ex);
+    if (n++ < 4) MLOG("S2Arm widen: copy / Downsample destination ser=%llu %ux%u %s %ux%u (its source ser=%llu)", (unsigned long long)dst->serial, dst->d.width, dst->d.height,
+                      ok ? (ex ? "fitted to" : "widened to") : "could not be resized to", r, rh, (unsigned long long)src->serial);
 }
 static void wd_release_now(uint64_t ser) {   // 持 g_wd_mu 调。开放寻址删除：后面同簇的项往回挪
     wd_s3d_set(ser, 0);
@@ -741,7 +760,8 @@ static int wd_tex_scales_locked(const NvShader *fs, float tk, uint8_t *ix, float
         { void *tv = NULL; if (tid > 0 && tid < g_ntreg && g_treg[tid].ok) tex_fast_rid(tid, &tv);
           if (tv && ((__bridge id<MTLTexture>)tv).textureType == MTLTextureTypeTextureBuffer) { g_wd_ts_tbuf++;
               if ((r != 1.0f || ry != 1.0f) && g_wd_ts_tbuf_scaled++ < 8) MLOG("【红】 scaled fetch on a texture buffer: shader slot %u, texture ID %d, scale %g x %g", reg, tid, r, ry); } }
-        ix[n] = fs->ts[i].idx; vy[n] = ry == 1.0f ? 1.0f : ry == tky ? -ry : ry; v[n++] = r == 1.0f ? 1.0f : r == tk ? -r : r;
+        // 「与目标同比例」按相对 1e-6 认：内部分辨率下目标比例是 rs_xy 的双精度（存储 ÷ 画布）转单精度，这里是单精度相除，同一个比例可能差末位（#2560）
+        ix[n] = fs->ts[i].idx; vy[n] = ry == 1.0f ? 1.0f : fabsf(ry - tky) <= 1e-6f * tky ? -ry : ry; v[n++] = r == 1.0f ? 1.0f : fabsf(r - tk) <= 1e-6f * tk ? -r : r;
     }
     return n;
 }
@@ -754,19 +774,26 @@ static int wd_tex_scales(const NvShader *fs, float tk, uint8_t *ix, float *v, fl
 //   ② 写了放宽图像、派发按像素铺：X 组数补到放宽宽度（s2a_widen_groups_x）；不按像素铺的照原样派、计数
 //   ③ 计算阶段常量槽交给核心（同绘制 ②），s2a_widen_dispatch 定改写，出数进 g_wd_gpu[5]（encode_args 绑改写副本）
 static void wd_dispatch(NvShader *cs, uint32_t *gx, uint32_t *gy, int indirect) {   // gy：窄屏加高的图像同样补 Y 组数
-    if (wd_on() <= 0 || !cs) return;
+    if (!cs) return;
+    int wd = wd_on();
+    if (wd <= 0 && !g_wd_restore) return;
     tex_t im[8]; int nim = 0;
     rmu_lock();
     for (int i = 0; i < cs->rf.nb && nim < 8; i++) { const nvn_rbind *b = &cs->rf.b[i]; if (b->kind != NVN_RB_IMG || b->reg >= 32) continue;
         int tid = (int)(S.img[5][b->reg] & 0xfffff);
         if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].t.serial) im[nim++] = g_treg[tid].t; }
     rmu_unlock();
+    if (wd <= 0) {   // 换回 16:9（g_wd_restore）：纯计算写的存储图像同样按原尺寸精确适配（同 wd_widen_rts / wd_widen_resolve_dst）
+        for (int i = 0; i < nim; i++) { id<MTLTexture> mt = tex_mtl(&im[i]); if (mt && (rs_cw(mt) != im[i].d.width || rs_ch(mt) != im[i].d.height)) tex_resize(&im[i], im[i].d.width, im[i].d.height, 1); }
+        return;
+    }
     int on_wide = 0, nx = -1, ny = -1;
     uint32_t wide_ser[8]; int nwide = 0;
     for (int i = 0; i < nim; i++) {
         pthread_mutex_lock(&g_wd_mu); g_wd_src = 2; uint32_t r = wd_tex(&im[i], 0, 0), rh = wd_tex_h(&im[i]); g_wd_src = 0;
         if (r <= im[i].d.width && rh <= im[i].d.height) s2a_widen_gpu_wrote((uint32_t)im[i].serial, 0);   // 放不宽 / 不放宽的也是 GPU 写的，不是 CPU 供图（原比例页的来源只认 CPU 供图）
         pthread_mutex_unlock(&g_wd_mu);
+        if (g_wd_reaspects) { id<MTLTexture> mt = tex_mtl(&im[i]); if (mt && (rs_cw(mt) != r || rs_ch(mt) != rh)) tex_resize(&im[i], r, rh, 1); }   // 换过屏：按这次的请求精确适配（同 wd_widen_rts，D-Z5RG）
         if ((r <= im[i].d.width && rh <= im[i].d.height) || !tex_widen(&im[i], r, rh)) continue;
         on_wide = 1; if (r > im[i].d.width || rh > im[i].d.height) wide_ser[nwide++] = (uint32_t)im[i].serial;
         if (nx < 0 && !indirect && r > im[i].d.width) nx = s2a_widen_groups_x((int)*gx, (int)*gy, (int)im[i].d.width, (int)r, (int)im[i].d.height);
@@ -966,9 +993,10 @@ static uint64_t uvx_fill(NvShader *sh, int nvn_stage) {
 static void wd_present(const tex_t *t, int crop[4]) {   // 上屏：核心定下一帧的出图目标；裁剪按放宽换算（UI 模式不放宽，原样）
     atomic_store(&g_fit_pillar, 0);   // 满屏判据（nvn_mtl.m fit_*）的免判种类，同通用模式 nxgal_present_pillar：1 = 核心说这帧是 16:9 原比例页；2 = 核心说上屏贴图两侧是放宽内容画的（黑是游戏画的）；4 = 游戏自己出宽图（UI 模式）、这一帧全是 2D 合成（排版归游戏）
     if (wd_on() <= 0 || !t) return;
+    id<MTLTexture> pmt = tex_mtl(t);   // 锁外取（tex_mtl 拿 g_rmu）：3D 帧没放哨兵时原比例回退按它只采两侧颜色
     pthread_mutex_lock(&g_wd_mu);
     wd_flat_flush();   // 本帧核心点名的贴图一起量（按内容判横向细节）
-    if (t) wd_fb_present_tex(t->serial, t->d.width, t->d.height);
+    wd_fb_present_tex(t->serial, t->d.width, t->d.height, pmt, crop);   // crop = 游戏给的上屏范围（客体，宽高 0 = 整张）
     wd_p2_present();   // 原比例回退：交上次两侧覆盖样本、起这一帧的采样
     s2a_widen_crop c = {0, 0, 0, 0, 16, 9};
     if (crop[2] || crop[3]) { c.left = crop[0]; c.right = crop[0] + crop[2]; c.top = crop[1]; c.bottom = crop[1] + crop[3]; }

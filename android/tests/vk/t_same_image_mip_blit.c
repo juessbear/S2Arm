@@ -21,6 +21,7 @@ static uint8_t storage[4 * POOL_STRIDE];
 static pool_t pool = {.mem = storage, .size = sizeof storage, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED};
 
 void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
+int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）
 uint64_t rp_seg_serial(void) { return fence_signal + 1; }
 uint64_t rp_sub_serial(void) { return fence_signal + 1; }
 uint64_t rp_sub_fence(void) { return fence_signal + 1; }
@@ -149,7 +150,7 @@ int main(int argc, char **argv) {
     }
     rp_res_reset();
     nvn_gpu_err error = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &error)), "close: %s", error.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &error)), "close: %s", error.why);
     CHECK(!s2a_vk_device_destroy(&g_dev, 1), "destroy device");
     printf("same-image-mip-blit: failures=%d\n", g_fail);
     return g_fail ? 1 : 0;

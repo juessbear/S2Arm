@@ -32,6 +32,7 @@ Switch 2 游戏现在拿到手的形态是主机上导出的松散目录（11-04
 import ctypes
 import hashlib
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -39,6 +40,7 @@ import sys
 
 NACP_SIZE = 0x4000
 SKIP = {'.listing'}
+NUP_SRC_DIR = '.nup_source'   # 同 pack/ns2_nup.SRC_DIR
 FOREIGN_LINE = '跳过不属于游戏的文件：'   # 后接个数；作业层按这行给出包结果加一句（pack/jobs/build.py extract_folder）
 SHORTCUT_EXT = ('.url', '.webloc', '.lnk')   # 系统快捷方式：Switch 游戏的 romfs 里没有这类文件
 FOREIGN_MAX = 64 << 10   # 外来说明文件都很小；大文件不参与判定，也就不必读它的内容
@@ -117,7 +119,7 @@ def walk(root):
     """相对路径 → 绝对路径（只文件，跳过 .listing）。"""
     out = {}
     for dp, dns, fns in os.walk(root):
-        dns.sort()
+        dns[:] = sorted(x for x in dns if x != NUP_SRC_DIR)   # pack/ns2_nup.py 放的容器硬链接（12-19）：不是游戏文件，不进键、不搬进解包目录
         for f in sorted(fns):
             if f in SKIP:
                 continue
@@ -305,7 +307,26 @@ def save_kinds(exefs):
     return fields, notes
 
 
-def synth_nacp(tid, name, saves=()):
+FOLDER_TAG = re.compile(r'\[([^\]]*)\]|【([^】]*)】|\(([^)]*)\)|（([^）]*)）')
+FOLDER_VER = re.compile(r'[vV]?(\d+(?:\.\d+){1,3})')
+
+
+def folder_title(folder, tid):
+    """导出目录名 → (标题, 显示版本)。没带控制分区时的唯一来源（维护者 11-04：导不出控制分区就用文件夹名）。
+    导出工具常把目录起成「[v1.1.1][04007EF01F8AE000][简繁中文]」「名字 [程序号][v1.0.2]」：括号里的程序号 / 版本号是标签不是名字
+    （#3346：原样当标题，游戏库显示一串括号、版本「-」）。版本取第一个形如 v1.1.1 的括号标签；标题取括号外的文字；
+    括号外没有文字时用程序号（括号里剩的语言 / 地区标签不是名字），版本标签也没有时显示版本留空（照旧）。"""
+    ver = ''
+    for m in FOLDER_TAG.finditer(folder):
+        tag = next(g for g in m.groups() if g is not None).strip()
+        v = FOLDER_VER.fullmatch(tag)
+        if v and not ver:
+            ver = v.group(1)
+    plain = ' '.join(FOLDER_TAG.sub(' ', folder).replace('_', ' ').split()).strip(' -')
+    return (plain or f'{tid:016X}'), ver
+
+
+def synth_nacp(tid, name, saves=(), display_version=''):
     n = bytearray(NACP_SIZE)
     t = name.encode('utf-8')[:0x1ff]
     for i in range(16):   # ApplicationTitle[16]：名字 0x200 + 发行商 0x100
@@ -315,7 +336,8 @@ def synth_nacp(tid, name, saves=()):
     #   游戏不认（#401：系统简体中文 → 游戏判无效语言、去读不存在的语言库、一直黑屏）；声明了英语，系统语言不在表里时就退到英语。
     #   不按资源目录猜语言：各款语言资源的组织方式不同，没有通用判据
     struct.pack_into('<I', n, 0x302C, 1)
-    n[0x3060:0x3061] = b'?'                         # DisplayVersion 未知
+    dv = (display_version or '?').encode('ascii', 'replace')[:0xf]
+    n[0x3060:0x3060 + len(dv)] = dv                 # DisplayVersion：目录名带版本标签就用它（folder_title），否则「?」= 未知
     struct.pack_into('<Q', n, 0x3038, tid)          # PresenceGroupId = 程序号（常规 NACP 的应用号；安卓出包 / 装机 / 启动都按 0x3038 认游戏，留 0 则出包末步停在「has no application id」）
     struct.pack_into('<Q', n, 0x3078, tid)          # SaveDataOwnerId = 程序号（错了开存档 2002-6400，11-03 火纹）
     struct.pack_into('<q', n, 0x3080, 0x08000000)   # UserAccountSaveDataSize 128 MB
@@ -578,16 +600,18 @@ def convert(dump, out, name=None, base=None, consume=False):
             f.write(nacp)
         if icons:
             clone(icons[0], os.path.join(tmp, 'icon.jpg'))
-        nm, nzh, dver = nacp_title(nacp, 0) or '', nacp_title(nacp, 14) or nacp_title(nacp, 13) or '', nacp[0x3060:0x3070].split(b'\0')[0].decode('ascii', 'replace')
+        first = next((t for t in (nacp_title(nacp, i) for i in range(16)) if t), '')   # 都没有英 / 中文名时退到第一个非空语言（同 nx_unpack Names，#3309）
+        nm, nzh, dver = nacp_title(nacp, 0) or '', nacp_title(nacp, 14) or nacp_title(nacp, 13) or nacp_title(nacp, 0) or first, nacp[0x3060:0x3070].split(b'\0')[0].decode('ascii', 'replace')
         nm = nm or nzh or name or os.path.basename(os.path.normpath(dump))
         ctl_note = '控制分区用原件' + ('（原件固定段全零，补了存档字段）' if filled else '')
     else:   # 没带：合成。README.synth 只标明来源（标题取导出目录名；维护者 11-04：导不出控制分区就用文件夹名，取名函数照读）
-        nm, nzh, dver = name or os.path.basename(os.path.normpath(dump)), '', ''
+        ftitle, fver = folder_title(os.path.basename(os.path.normpath(dump)), tid)
+        nm, nzh, dver = name or ftitle, '', fver
         saves, snotes = save_kinds(os.path.join(tmp, 'exefs'))
         with open(os.path.join(tmp, 'ctl', 'control.nacp'), 'wb') as f:
-            f.write(synth_nacp(tid, nm, saves))
+            f.write(synth_nacp(tid, nm, saves, dver))
         with open(os.path.join(tmp, 'ctl', 'README.synth'), 'w', encoding='utf-8', newline='\n') as f:
-            f.write(f'# pack/ns2_dump.py 合成（Switch 2 导出目录没有控制分区）：非游戏原件。程序号 {tid:016x}，标题「{nm}」取自导出目录名，不是游戏自带信息\n')
+            f.write(f'# pack/ns2_dump.py 合成（Switch 2 导出目录没有控制分区）：非游戏原件。程序号 {tid:016x}，标题「{nm}」与显示版本「{dver or '?'}」取自导出目录名，不是游戏自带信息\n')
         ctl_note = 'control.nacp 合成（导出没带控制分区；另建 ' + ('、'.join(snotes) or '无') + '）'
     with open(os.path.join(tmp, 'unpack.tsv'), 'w', encoding='utf-8', newline='\n') as f:   # Windows 上缺省写 CRLF：Mac 读回程序号带 \r（11-05 金刚Windows 出包机产物根拉回 Mac，direct_lib 找不到配置档）
         f.write(f'title_id\t{tid:016x}\nname\t{nm}\nname_zh\t{nzh}\ndisplay_version\t{dver}\n'

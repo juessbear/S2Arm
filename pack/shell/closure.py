@@ -16,6 +16,15 @@ make ios 由 clang / dotnet / Python / cp 等多种进程组成，阶段键的 P
   closure.py csiblings [<仓库根>]          不出壳的静态核对（11-10 v0.2.3 出壳红：单只 Joy-Con 2 新增 runtime/ns2pro/NS2JoyCon.c 没登记，列车没有出壳这一步）：
                                          表里逐文件登记过的目录下，git 跟踪的 C 系文件（.c .m .mm .cpp .h .hpp .inc）必须是「入」「外」或「不」（不编进壳）之一；
                                          没登记的点名、退 1。「不」行只给本核对用，出壳闭包与壳编号都不认它
+  closure.py cincludes [<仓库根>]          不出壳的静态核对（12-17：fix/android-rewrite-gen 让「入」的 runtime/src/pack_apply.c 新 #include "../rewriter/rewrite_gen.h"、没登记，
+                                         入车两层都不出壳，到门禁「iOS 全量编译」才被出壳闭包拦红退回）：从「入」的 C 系文件起，顺着 #include / #import "…"（引号式，
+                                         先按本文件目录、再按仓库根解析到 git 跟踪文件）递归，被引用到、表里没覆盖的点名、退 1。只看出壳（iOS）这一侧会编到的分支：
+                                         #if 里只认表 SHELL_MACROS 的宏（平台宏 + 出壳不定义的单测 / 三方开关），其余宏一律当「可能」两边都算（宁宽不漏）
+  closure.py mkwild [<仓库根>]            不出壳的静态核对（12-21：graphics/gles-entry 新建 graphics/nvn/gfx/gles/gles_entry.c，「入」的 runtime/build.mk 里
+                                         S2A_DECL_SRCS := $(wildcard … graphics/nvn/gfx/*/*.c …) 把它收进来、pack/pkg_srcs.py 逐个读它的声明行，没登记；
+                                         上面三道核对都看不到 make 通配，到合入后的「iOS 全量编译」才红）：表里「入」的 Makefile / *.mk 里的 $(wildcard …)，
+                                         已经匹配到「入」文件的通配就是出壳输入通配，它匹配到的每个 git 跟踪文件都要登记（「入」「外」或「不」）；
+                                         一个「入」文件都没匹配到的通配（单测目标 runtime/tests/t_*.c 这类）不是出壳输入，不管。带变量的通配解析不了，跳过
   closure.py suggest [<仓库根>]           冷出壳后：把被读过的文件收成表行（目录里跟踪文件被读 ≥ 80% 的整目录收成一行，多收只会多重出壳、不会漏）
 
 新依赖只能经由已登记文件的改动引入（加 #include、加源文件都要改已登记的源码 / 构建脚本），而改动必然让那部分重编、新文件被读到，
@@ -23,6 +32,7 @@ make ios 由 clang / dotnet / Python / cp 等多种进程组成，阶段键的 P
 """
 import hashlib
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -186,6 +196,143 @@ def msbuild_implicit(repo, rows):
     return sorted(f for f in hit if not covered(f, rows))
 
 
+# 出壳（iOS，clang）这一侧的宏：值 0 = 没定义，非 0 = 定义成该值。不在表里的宏 → 条件判不了、两边都算（宁宽不漏）
+#   平台宏；S2A_CV_NO_VT 只在单测 runtime/tests/mk/nvn2_codec_avc.mk 里 -D；SPIRV_CROSS_C_API_* 只有 graphics/dsx/Makefile 给 MSL / GLSL 两档
+#   表若与真出壳不符，门禁「iOS 全量编译」的出壳闭包（check）照样兜住，只是晚一步
+SHELL_MACROS = {'__APPLE__': 1, '__ANDROID__': 0, '__OHOS__': 0, '_WIN32': 0, '_MSC_VER': 0, '__linux__': 0, 'S2A_CV_NO_VT': 0,
+                'SPIRV_CROSS_C_API_MSL': 1, 'SPIRV_CROSS_C_API_GLSL': 1, 'SPIRV_CROSS_C_API_HLSL': 0, 'SPIRV_CROSS_C_API_CPP': 0, 'SPIRV_CROSS_C_API_REFLECT': 0}
+
+
+def pp_value(expr):
+    """#if / #elif 条件 → True / False / None（判不了）。认 defined(宏) / defined 宏、表里的宏、数字、&& || ! == != 与括号；别的宏或写法一律判不了"""
+    import re
+    e = re.sub(r'/\*.*?\*/|//.*$', '', expr).strip()
+    if not e: return None
+    bad = []
+    def known(name):
+        if name not in SHELL_MACROS: bad.append(name); return '0'
+        return name
+    e = re.sub(r'\bdefined\s*(?:\(\s*(\w+)\s*\)|\s(\w+))', lambda m: str(int(SHELL_MACROS.get(known(m.group(1) or m.group(2)), 0) != 0)), e)
+    e = re.sub(r'\b[A-Za-z_]\w*\b', lambda m: str(SHELL_MACROS[m.group(0)]) if known(m.group(0)) != '0' else '0', e)
+    if bad or re.search(r'[^0-9\s()!&|=]', e): return None
+    e = re.sub(r'!(?!=)', ' not ', e.replace('&&', ' and ').replace('||', ' or '))
+    try: return bool(eval(e, {'__builtins__': {}}, {}))
+    except Exception: return None
+
+
+def active_includes(text):
+    """引号式 #include / #import 里、出壳（iOS）这一侧可能编到的（条件判不了的两边都算）"""
+    import re
+    out, st = [], []   # st 每层：[父层是否可能活, 本层已有分支确定为真, 本层已有分支判不了, 当前分支可能活]
+    live = True
+    for line in text.splitlines():
+        m = re.match(r'\s*#\s*(\w+)\s*(.*)', line)
+        if not m: continue
+        k, rest = m.group(1), m.group(2)
+        if k in ('if', 'ifdef', 'ifndef'):
+            w = rest.split()[:1]
+            v = pp_value(rest) if k == 'if' else (None if not w or w[0] not in SHELL_MACROS else (SHELL_MACROS[w[0]] != 0) ^ (k == 'ifndef'))
+            st.append([live, v is True, v is None, v is not False]); live = live and v is not False
+        elif k == 'elif' and st:
+            f = st[-1]; v = False if f[1] else pp_value(rest)
+            f[1] |= v is True; f[2] |= v is None; f[3] = v is not False; live = f[0] and f[3]
+        elif k == 'else' and st:
+            f = st[-1]; v = False if f[1] else (None if f[2] else True)
+            f[3] = v is not False; live = f[0] and f[3]
+        elif k == 'endif' and st:
+            live = st.pop()[0]
+        elif k in ('include', 'import') and live:
+            q = re.match(r'"([^"]+)"', rest)
+            if q: out.append(q.group(1))
+    return out
+
+
+def c_includes(repo, rows):
+    """→ {被引用到、表里没覆盖的仓库文件: 引用它的文件}。起点 = 表里「入」的 C 系文件（含「入」目录下的），顺着引号式 include 递归（被引用到的已覆盖文件也接着往下看）"""
+    files = set(tracked(repo))
+    todo = sorted(f for f in files if f.endswith(C_FAMILY) and any(k == '入' and (f == p or f.startswith(p + '/')) for k, p in rows))
+    seen, miss = set(todo), {}
+    while todo:
+        f = todo.pop()
+        try:
+            with open(os.path.join(repo, f), encoding='utf-8', errors='replace') as h: text = h.read()
+        except OSError: continue
+        for inc in active_includes(text):
+            for c in (os.path.normpath(os.path.join(os.path.dirname(f), inc)), os.path.normpath(inc)):
+                if c not in files: continue
+                if c not in seen: seen.add(c); todo.append(c)
+                if not covered(c, rows): miss.setdefault(c, f)
+                break
+    return miss
+
+
+MK_WILD = re.compile(r'\$\(wildcard\s+([^()$]*)\)')
+
+
+def mk_wild(repo, rows):
+    """→ {没登记的文件: (构建文件, 通配)}。只看「入」的 Makefile / *.mk；顶层 include 的 *.mk 相对仓根，子目录 Makefile（make -C 进去跑）相对自己的目录。
+    make 的 * 不跨目录：按层数相同再 fnmatch。「不」行算已登记（同 csiblings）"""
+    import fnmatch
+    files = tracked(repo)
+    no = set()
+    with open(os.path.join(repo, TABLE), encoding='utf-8') as t:
+        for line in t:
+            parts = line.rstrip('\n').split('\t')
+            if len(parts) >= 2 and parts[0] == '不': no.add(parts[1].rstrip('/'))
+    inn = [(k, p) for k, p in rows if k == '入']
+    mks = sorted(f for f in files if (f == 'Makefile' or f.endswith(('.mk', '/Makefile'))) and covered(f, inn))
+    miss = {}
+    for mk in mks:
+        try:
+            with open(os.path.join(repo, mk), encoding='utf-8', errors='replace') as h: text = h.read().replace('\\\n', ' ')
+        except OSError: continue
+        base = os.path.dirname(mk) + '/' if mk.endswith('/Makefile') else ''
+        for m in MK_WILD.finditer(text):
+            for pat in m.group(1).split():
+                full = base + pat; n = full.count('/')
+                hits = [f for f in files if f.count('/') == n and fnmatch.fnmatchcase(f, full)]
+                if not any(covered(f, inn) for f in hits): continue   # 一个「入」都不匹配：不是出壳输入通配
+                for f in hits:
+                    if not covered(f, rows) and f not in no: miss.setdefault(f, (mk, pat))
+    return miss
+
+
+MSBUILD_LINK = re.compile(r'<(?:Compile|None|Content|EmbeddedResource|AdditionalFiles|ProjectReference)\b[^>]*?\bInclude="([^"]+)"|<Import\b[^>]*?\bProject="([^"]+)"')
+CS_ENTRY = re.compile(r'publish\s+"\$ROOT/([^"]+\.csproj)"')   # 出壳编进 C# 的入口工程：照 services/nxaot.sh 的 dotnet publish 行读，不另抄
+
+
+def msbuild_links(repo, rows):
+    """出壳编的 .NET 工程闭包里按路径点名的仓库文件：从 services/nxaot.sh 发布的入口工程起，顺 ProjectReference 走到底，
+    每份工程（及它 Import 的 .props / .targets）里 Compile / None / Content / EmbeddedResource / AdditionalFiles 的 Include、Import 的 Project，
+    相对该文件目录解析（$(RepoRoot) 按仓库根、$(MSBuildThisFileDirectory) 按该文件目录展开），是仓库里的文件就要在表里。其余带通配或 MSBuild 属性（* ? $( @( %(）的不解析（出壳闭包核对兜底）。
+    只走真编进壳的工程：表里整目录登记的 compat 下还有壳不编的工程（如 Ryujinx.Graphics.Vulkan），按目录扫会误报。
+    → 表里没覆盖的（排序）。起因 12-20：graphics/tools/direct/dsh/S2A.Dsh.csproj 11-29 起 Compile Include="../compiler/DeviceQuirks.cs"，
+    表只登记了 dsh 目录和 compiler/Sha256.cs，列车不出壳，夜间发版构建出壳才被闭包核对拦红"""
+    files = set(tracked(repo))
+    try:
+        with open(os.path.join(repo, 'services/nxaot.sh'), encoding='utf-8') as fh: todo = [e for e in CS_ENTRY.findall(fh.read()) if e in files]
+    except OSError: todo = []
+    seen, miss = set(), set()
+    while todo:
+        pj = todo.pop()
+        if pj in seen: continue
+        seen.add(pj)
+        try:
+            with open(os.path.join(repo, pj), encoding='utf-8', errors='replace') as fh: text = fh.read()
+        except OSError: continue
+        for m in MSBUILD_LINK.finditer(text):
+            for ref in (m.group(1) or m.group(2)).split(';'):
+                ref, base = ref.strip().replace('\\', '/'), os.path.dirname(pj)
+                if ref.startswith('$(RepoRoot)'): ref, base = ref[len('$(RepoRoot)'):], ''   # 各工程的 RepoRoot 都定义成仓库根
+                elif ref.startswith('$(MSBuildThisFileDirectory)'): ref = ref[len('$(MSBuildThisFileDirectory)'):]
+                if not ref or any(c in ref for c in '*?') or any(t in ref for t in ('$(', '@(', '%(')): continue
+                f = os.path.normpath(os.path.join(base, ref)).replace(os.sep, '/')
+                if f not in files: continue
+                if f.endswith(('.csproj', '.props', '.targets')): todo.append(f)
+                if not covered(f, rows): miss.add(f)
+    return sorted(miss)
+
+
 def suggest(repo, seen, frac=0.8):
     files = tracked(repo); seen = set(seen)
     total, hit = {}, {}
@@ -206,7 +353,7 @@ def suggest(repo, seen, frac=0.8):
 
 
 def main(a):
-    if not a or a[0] not in ('mark', 'observed', 'check', 'suggest', 'pyimports', 'csiblings'): print(__doc__, file=sys.stderr); return 2
+    if not a or a[0] not in ('mark', 'observed', 'check', 'suggest', 'pyimports', 'csiblings', 'cincludes', 'mkwild'): print(__doc__, file=sys.stderr); return 2
     repo = os.path.abspath(a[1]) if len(a) > 1 else R0
     if a[0] == 'csiblings':
         repo = a[1] if len(a) > 1 else '.'
@@ -214,16 +361,32 @@ def main(a):
         for f in miss: print(f'【红】{f}：和表里逐文件登记的源码同目录，却没登记（编进壳记「入」，只读不影响产物记「外」，不编进壳记「不」）')
         print(f"壳输入表同目录 C 系核对：{'漏登记 ' + str(len(miss)) + ' 个' if miss else '0 个漏登记'}")
         return 1 if miss else 0
+    if a[0] == 'cincludes':
+        miss = c_includes(repo, table(repo))
+        for f, by in sorted(miss.items()):
+            print(f'【红】{f}：被「入」的 {by} #include 到（出壳会读），输入表 {TABLE} 却没登记（编进壳记「入」，只读不影响产物记「外」；和加 include 的改动同一笔登记）')
+        print(f"壳输入表 C include 闭包核对：{'漏登记 ' + str(len(miss)) + ' 个' if miss else '0 个漏登记'}")
+        return 1 if miss else 0
+    if a[0] == 'mkwild':
+        miss = mk_wild(repo, table(repo))
+        for f, (mk, pat) in sorted(miss.items()):
+            print(f'【红】{f}：被「入」的 {mk} 里 $(wildcard {pat}) 收进来（这条通配已收了登记过的壳源码，出壳会读），输入表 {TABLE} 却没登记'
+                  '（编进壳记「入」，只读不影响产物记「外」，不编进壳记「不」；和加文件的改动同一笔登记）')
+        print(f"壳输入表 make 通配核对：{'漏登记 ' + str(len(miss)) + ' 个' if miss else '0 个漏登记'}")
+        return 1 if miss else 0
     if a[0] == 'pyimports':   # 列车上的静态核对（不出壳）：Python 顶层 import 闭包 + MSBuild 隐式读的 Directory.Build.* 两类漏登记
-        rows = table(repo); miss = py_imports(repo, rows); implicit = msbuild_implicit(repo, rows)
+        rows = table(repo); miss = py_imports(repo, rows); implicit = msbuild_implicit(repo, rows); links = msbuild_links(repo, rows)
         if miss:
             print(f'【红】壳输入表 {TABLE} 里「入」的 Python 会 import 到 {len(miss)} 个没登记的仓库文件（出壳会读，壳编号算不到）：' + ' '.join(miss), file=sys.stderr)
             print('  影响壳内容的记「入」，只读不影响产物的记「外」；和 import 它的改动同一笔登记', file=sys.stderr)
         if implicit:
             print(f'【红】壳输入表 {TABLE} 里「入」的 .NET 工程会被 MSBuild 隐式读到 {len(implicit)} 个没登记的文件（出壳会读，壳编号算不到）：' + ' '.join(implicit), file=sys.stderr)
             print('  记「入」（改它会改编译参数）；和加这份文件的改动同一笔登记', file=sys.stderr)
-        if miss or implicit: return 1
-        print('壳输入表 Python import 闭包与 MSBuild 隐式文件：全在表里'); return 0
+        if links:
+            print(f'【红】壳输入表 {TABLE} 里「入」的 .NET 工程按路径点名了 {len(links)} 个没登记的仓库文件（Compile / ProjectReference / Import 等，出壳会读，壳编号算不到）：' + ' '.join(links), file=sys.stderr)
+            print('  编进壳的记「入」；和加这条引用的改动同一笔登记', file=sys.stderr)
+        if miss or implicit or links: return 1
+        print('壳输入表 Python import 闭包、MSBuild 隐式文件与工程点名文件：全在表里'); return 0
     if a[0] == 'mark':
         lf = os.path.abspath(a[a.index('--list-from') + 1]) if '--list-from' in a else None
         print(f'壳输入闭包：{mark(repo, lf)} 个仓库文件访问时间已设旧'); return 0

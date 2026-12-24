@@ -96,16 +96,18 @@ final class GameSession implements AutoCloseable {
             if (!gameRoot.equals(expected) || Files.isSymbolicLink(expected.toPath()))
                 throw new IOException("game root is outside the private game library");
             phase = GameFingerprint.Timing.start(timing);
-            BootContract.Game game = BootContract.open(gameRoot);
-            if (saves != null) saves.beforeStart(game);
+            BootContract.Game root = BootContract.open(gameRoot);
+            // 多程序合集：起序号 n 那一支（模块 / npdm / 图形库在 programs/<n>/）；版本身份（artifact、索引、文件数）仍按根核
+            BootContract.Game game = spec.program == 0 ? root : BootContract.openProgram(gameRoot, root, spec.program);
+            if (saves != null) saves.beforeStart(root);
             GameFingerprint.Timing.end(timing, "session_open", phase);
-            if (game.apk != null)
-                BootContract.requireTestApkPermission(game.titleId, game.apk.packageName,
+            if (root.apk != null)
+                BootContract.requireTestApkPermission(root.titleId, root.apk.packageName,
                     installed == null ? "" : installed.packageName, debuggable, debugEntriesOpen);
             phase = GameFingerprint.Timing.start(timing);
             File revision = BootContract.under(gameRoot, game.revisionDir, "revision");
             Map<String, Object> artifact = Json.object(Json.parse(new String(Files.readAllBytes(
-                BootContract.under(revision, game.artifact, "artifact").toPath()), java.nio.charset.StandardCharsets.UTF_8)), "artifact");
+                BootContract.under(revision, root.artifact, "artifact").toPath()), java.nio.charset.StandardCharsets.UTF_8)), "artifact");
             Map<String, Object> toolchain = Json.object(artifact.get("toolchain"), "toolchain");
             // 改写 ABI 已在 BootContract（artifact rewriteAbi + 每个模块 fixups 头）核过；这里的工具链标签和运行时版本号只是标签，
             // 不同只记日志、不挡起局（不堵门）
@@ -149,7 +151,7 @@ final class GameSession implements AutoCloseable {
                     if (entry.path.startsWith("exefs/") && entry.path.endsWith(".npdm")) executables.putIfAbsent(entry.path, "npdm");
             }
             GameFingerprint.Verification checked = GameFingerprint.verify(revision, content, entries, indexSha, fingerprint, timing,
-                game.artifact, executables);
+                root.artifact, executables);
             long resourceNanos = System.nanoTime() - resourceStart;
             GameFingerprint.replayStats(timing);
             phase = GameFingerprint.Timing.start(timing);
@@ -168,7 +170,7 @@ final class GameSession implements AutoCloseable {
             String[] imageRow = BootContract.imageRow(new java.io.ByteArrayInputStream(index));
             long files = entries.size() + (imageRow == null ? 0 : 1);
             if (imageRow != null) bytes += Long.parseLong(imageRow[0]);
-            if (files != game.packageFiles || bytes != game.packageBytes)
+            if (files != root.packageFiles || bytes != root.packageBytes)
                 throw new IOException("artifact package counts differ from index");
             // Metadata is allowed only as metadata; runtime data must belong to this contentRoot.
             for (String path : new String[]{game.npdm, game.control})
@@ -177,7 +179,7 @@ final class GameSession implements AutoCloseable {
             if (Files.exists(need.toPath(), LinkOption.NOFOLLOW_LINKS)
                     && !admitted.containsKey(need.toPath().toAbsolutePath().normalize().toString()))
                 throw new IOException("addr_need.tsv is outside the content index");
-            if (game.artifact.contains("/")) throw new IOException("artifact metadata must be at the revision root");
+            if (root.artifact.contains("/")) throw new IOException("artifact metadata must be at the revision root");
             GameFingerprint.Timing.end(timing, "admitted_maps_checks", phase);
 
             Map<String, String> modules = new LinkedHashMap<>();
@@ -376,6 +378,7 @@ final class GameSession implements AutoCloseable {
         final String bootJson, sessionId, titleId, language, region, timezone;
         final String assetRoot, revisionDir, npdmPath, stateDir;
         final long programId;
+        final int program;   // 多程序合集这局跑哪一支（BootSpec.program）
         final BootSpec.ConsoleMode consoleMode;
         final int modePreference;      // 0 auto / 1 generic / 2 direct；与 native s2a_direct_mode_preference 一致
         final byte[] graphicsDescriptor; // null = 包没有 org.s2arm.graphics.v1
@@ -395,6 +398,7 @@ final class GameSession implements AutoCloseable {
             npdmPath = new File(revisionDir, spec.game.npdm).getPath();
             this.stateDir = stateDir;
             programId = Long.parseUnsignedLong(titleId, 16);
+            program = spec.program;
             this.modePreference = modePreference;
             graphicsDescriptor = spec.game.graphics == null ? null : spec.game.graphics.descriptor;
             modules = Collections.unmodifiableList(new ArrayList<>(spec.game.modules));
@@ -516,6 +520,12 @@ final class GameSession implements AutoCloseable {
         return new File(saveRoot(privateRoot, titleId), STATE_DIR);
     }
 
+    /** 安卓：其他模拟器 / 工具存档导入的待读目录（state 目录的同级 SaveData；保存后起局读入，见 SaveFolder.ReadPendingImport）。 */
+    static final String SAVE_FOLDER = "SaveData";
+    static File saveFolder(File privateRoot, String titleId) {
+        return new File(saveRoot(privateRoot, titleId), SAVE_FOLDER);
+    }
+
     /** Ryujinx 使用自己的持久目录；不把用户 saveRoot 当作导入种子，也不迁移或覆盖旧布局。 */
     static File prepareState(File privateRoot, File userRoot, File saveRoot) throws IOException {
         Path app = privateRoot.toPath().toAbsolutePath().normalize();
@@ -537,8 +547,10 @@ final class GameSession implements AutoCloseable {
         File[] old = save.toFile().listFiles();
         if (old == null) throw new IOException("cannot inspect save root");
         // 存档根目录里的其他东西（玩家放进来的原生格式存档、旧版布局）不挡起局：原样留着、不迁移不覆盖，只记日志（不堵门）
+        //   SaveData 是其他模拟器存档导入的待读目录（SaveFolder.ReadPendingImport），不是旧布局残留，不记这行
         for (File entry : old)
-            if (!entry.getName().equals(STATE_DIR))
+            if (!entry.getName().equals(STATE_DIR)
+                    && !(entry.getName().equals(SAVE_FOLDER) && entry.isDirectory() && !Files.isSymbolicLink(entry.toPath())))
                 System.err.println("S2Arm: save root keeps an existing entry untouched (no migration): " + entry.getName());
         Path state = save.resolve(STATE_DIR);
         if (Files.isSymbolicLink(state) || (Files.exists(state, LinkOption.NOFOLLOW_LINKS)

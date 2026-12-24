@@ -943,7 +943,9 @@ class Profiles(unittest.TestCase):
         for filename in ("roots.sh", "direct_profile_stage.py", "stage_keyfiles.sh", "decoder_need.sh"):   # stage_keyfiles：各阶段实际读入进键（10-30）；decoder_need：只剩直连快路后刷新必 source 它（11-08）
             (pack / filename).symlink_to(REPO / "pack" / filename)
         (sandbox / "tools").symlink_to(REPO / "tools")
-        (pack / "orch").symlink_to(REPO / "pack/orch")   # roots.sh 写现行指针（pack/orch/current.py）
+        (pack / "orch").symlink_to(REPO / "pack/orch"); (pack / "jobs").symlink_to(REPO / "pack/jobs")   # 产物根实现（pack/roots.sh 转调 pack/roots_cli.py → pack/orch/roots.py）
+        for filename in ("roots_cli.py", "share_std.py"):
+            (pack / filename).symlink_to(REPO / "pack" / filename)
         (sandbox / "graphics/nvn/tools").mkdir(parents=True); shutil.copyfile(REPO / "graphics/nvn/tools/gfx_api.py", sandbox / "graphics/nvn/tools/gfx_api.py")   # 出包分流判法
         # romfs_list.py：判法扫 RomFS 经它（仓库里唯一的 RomFS 遍历）
         for _f in ("nso_syms.py", "nso_image.py", "lz4blk.py", "romfs_list.py"): shutil.copyfile(REPO / "graphics/nvn/tools" / _f, sandbox / "graphics/nvn/tools" / _f)   # 判法读 NSO 导入表要它们
@@ -1094,6 +1096,7 @@ class Profiles(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("note: built with this Mac's compilers (synthetic)", result.stderr)
         self.assertIn("跑局知识快照：来源 0 份", result.stdout, "玩家机缺省读了 ~/Documents")
+        self.assertIn(f"【黄】{TID} 种子来源 0 份，开局预热无料", result.stdout, "来源 0 份出了只有表头的种子表却不说（12-16 安卓包种子表一直空、没人看见）")
         self.assertEqual((Path(generated["profile"]) / "game.tsv").read_bytes(),
                          (output / "game.tsv").read_bytes())
         self.assertEqual((output / "keys.tsv").read_text(), "aaaaaaaaaaaaaaaa\n")

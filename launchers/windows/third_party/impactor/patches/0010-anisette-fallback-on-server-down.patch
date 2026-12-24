@@ -1,0 +1,128 @@
+diff --git a/3rdparty/omnisette/src/lib.rs b/3rdparty/omnisette/src/lib.rs
+index 29f5ff5..59a34fb 100755
+--- a/3rdparty/omnisette/src/lib.rs
++++ b/3rdparty/omnisette/src/lib.rs
+@@ -55,6 +55,32 @@ pub enum AnisetteError {
+     Anyhow(#[from] anyhow::Error),
+ }
+ 
++impl AnisetteError {
++    /// S2Arm: true when the error means the anisette v3 server itself could not serve us — its provisioning socket failed
++    /// (WsError), an HTTP request to it failed or answered 5xx (ReqwestError), or its reply was not the JSON we expected
++    /// (SerdeError). These are the single-point failures a different server might recover from (see plume_core
++    /// login_with_anisette_fallback). It deliberately excludes a rejected account, Apple's own provisioning error page
++    /// (InvalidArgument — omnisette already retries that against Apple), and local ADI / library problems.
++    pub fn is_server_unreachable(&self) -> bool {
++        match self {
++            AnisetteError::ReqwestError(_) => true,
++            #[cfg(feature = "remote-anisette-v3")]
++            AnisetteError::WsError(_) => true,
++            #[cfg(feature = "remote-anisette-v3")]
++            AnisetteError::SerdeError(_) => true,
++            _ => false,
++        }
++    }
++
++    /// S2Arm: an instance that is_server_unreachable(), for the patch control-flow check (patches/check/login_fallback_check.rs),
++    /// which cannot build reqwest::Error itself. Not used in production.
++    #[cfg(feature = "remote-anisette-v3")]
++    #[doc(hidden)]
++    pub fn server_unreachable_for_test(msg: &str) -> Self {
++        AnisetteError::WsError(tokio_tungstenite::tungstenite::error::Error::Io(std::io::Error::other(msg.to_string())))
++    }
++}
++
+ pub const DEFAULT_ANISETTE_URL: &str = "https://ani.f1sh.me/";
+ 
+ pub const DEFAULT_ANISETTE_URL_V3: &str = "https://mac-ani.jkcoxson.com";
+@@ -141,6 +167,15 @@ impl AnisetteConfiguration {
+         std::fs::write(self.configuration_path.join(V3_URL_FILE), FALLBACK_ANISETTE_URL_V3).is_ok()
+     }
+ 
++    /// S2Arm: use this v3 server for one login only, without writing V3_URL_FILE — so the choice is NOT remembered and the
++    /// next login starts from the default server again. (effective_anisette_url_v3 reads V3_URL_FILE first, so this takes
++    /// effect only when no file was written, i.e. the account was not permanently moved by switch_to_fallback_v3.) Used to
++    /// try a fallback server once when the default one is merely having a transient outage.
++    pub fn with_anisette_url_v3(mut self, anisette_url_v3: String) -> AnisetteConfiguration {
++        self.anisette_url_v3 = anisette_url_v3;
++        self
++    }
++
+     pub fn set_configuration_path(mut self, configuration_path: PathBuf) -> AnisetteConfiguration {
+         self.configuration_path = configuration_path;
+         self
+diff --git a/3rdparty/omnisette/src/remote_anisette_v3.rs b/3rdparty/omnisette/src/remote_anisette_v3.rs
+index bf10c6f..392482b 100755
+--- a/3rdparty/omnisette/src/remote_anisette_v3.rs
++++ b/3rdparty/omnisette/src/remote_anisette_v3.rs
+@@ -215,6 +215,9 @@ pub fn apple_step_fields(step: &str, status: u16, body: &str, paths: &[&[&str]])
+ fn make_reqwest() -> Result<Client, AnisetteError> {
+     Ok(ClientBuilder::new()
+         .http1_title_case_headers()
++        // S2Arm: fail fast on a dead / unreachable anisette server so the login can move on to the next server (plume_core
++        // login_with_anisette_fallback) instead of hanging; this is the "short per-server timeout" of the fallback order.
++        .connect_timeout(std::time::Duration::from_secs(5))
+         .danger_accept_invalid_certs(true) // TODO: pin the apple certificate
+         .build()?)
+ }
+diff --git a/crates/plume_core/src/auth/account/login.rs b/crates/plume_core/src/auth/account/login.rs
+index 110859a..7c27ba0 100644
+--- a/crates/plume_core/src/auth/account/login.rs
++++ b/crates/plume_core/src/auth/account/login.rs
+@@ -238,9 +238,29 @@ impl Account {
+     }
+ }
+ 
+-/// S2Arm: log in on the data folder's anisette v3 server; "-23782 A Mac with macOS 10.13 or later is required" there →
+-/// remember the fallback server for this data folder (omnisette FALLBACK_ANISETTE_URL_V3), log one line, retry once on it.
+-/// `attempt` logs in once with the given configuration (tests pass a fake).
++/// S2Arm: an error that means the data folder's anisette v3 server itself could not serve the request — its provisioning
++/// socket failed (WsError), an HTTP request to it failed or answered 5xx (ReqwestError), or its reply was not the JSON we
++/// expected (SerdeError). This is the single-point failure we recover from by switching servers. It deliberately excludes:
++///   - AuthSrpWithMessage(..)   the server worked, the account was rejected (handled by its own -23782 arm);
++///   - AnisetteError::InvalidArgument  Apple answered a provisioning step with an error page — omnisette already retries that
++///                                     against Apple (0009), and it is not the anisette server's fault, so we must not move off it;
++///   - AnisetteError::ADIError / MissingLibraries / UnsupportedDevice  a local problem a different server would not fix.
++fn anisette_server_unreachable(e: &Error) -> bool {
++    matches!(e, Error::Anisette(a) if a.is_server_unreachable())
++}
++
++/// S2Arm: log in on the data folder's anisette v3 server, and when the default server cannot serve this login, try the
++/// fallback server (omnisette FALLBACK_ANISETTE_URL_V3) once more:
++///   - the account is rejected on it with SRP -23782 ("A Mac with macOS 10.13 or later is required") — a persistent
++///     rejection of this account, so the fallback is remembered for this data folder (switch_to_fallback_v3); or
++///   - the anisette server itself is unreachable / answers 5xx (anisette_server_unreachable) — a transient outage, so the
++///     fallback is tried for THIS login only (with_anisette_url_v3, not written to V3_URL_FILE): once the default server
++///     recovers the next login starts from it again, and provisioning state is kept per server so neither try pollutes the other.
++/// We do NOT probe the fallback before trying it — our own network reaching a server says nothing about the player's, so each
++/// server is simply tried in turn (the try IS the probe), with a short connect timeout set in omnisette (make_reqwest) so a
++/// dead server fails fast. If the fallback also fails we return its error and log BOTH servers' own failure reasons, never a
++/// false recovery. Remote anisette servers are a single point we do not own; the real fix is generating anisette locally.
++/// `attempt` performs one login with the given configuration (tests pass a fake).
+ pub async fn login_with_anisette_fallback<T, A, Fut>(
+     config: AnisetteConfiguration,
+     who: impl Fn() -> String,
+@@ -259,6 +279,23 @@ where
+             );
+             attempt(config).await
+         }
++        Err(e) if anisette_server_unreachable(&e) && from.as_str() == omnisette::DEFAULT_ANISETTE_URL_V3 => {
++            log::warn!(
++                "S2Arm anisette fallback: server {} unreachable ({}); trying fallback {} for this login only",
++                from, e, omnisette::FALLBACK_ANISETTE_URL_V3
++            );
++            let fb = config.with_anisette_url_v3(omnisette::FALLBACK_ANISETTE_URL_V3.to_string());
++            match attempt(fb).await {
++                Ok(v) => Ok(v),
++                Err(e2) => {
++                    log::error!(
++                        "S2Arm anisette fallback: every v3 server failed this login — {}: {}; {}: {}",
++                        from, e, omnisette::FALLBACK_ANISETTE_URL_V3, e2
++                    );
++                    Err(e2)
++                }
++            }
++        }
+         r => r,
+     }
+ }

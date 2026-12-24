@@ -50,6 +50,7 @@ int s2a_android_fault_redirect_call(void *context, void (*callback)(void *), voi
 // Android full readback always passes skip=0: an address-only skip cannot prove
 // that a later GPU write to the same page belongs to the just-completed callback.
 int s2a_android_fault_handle(int signal, void *address, void *context, int is_guest_pc);
+int s2a_android_fault_dfsc(const void *context, unsigned *dfsc);   // 数据中止的故障状态码（ESR 低 6 位）：0x04–0x07 转换故障、0x0C–0x0F 权限故障
 int s2a_android_fault_ec(const void *context, unsigned *ec);   // ESR 异常类别（esr_context 记录在才返回 1）
 
 // Run on each actual guest pthread after managed signal installation/attachment,
@@ -100,6 +101,8 @@ const _Atomic unsigned *s2a_android_guest_host_safepoint_epoch_ptr(void);
 //   读客体内存前 busy（有事务就停到结束）、包边界 safepoint（有事务就确认并停驻）、读完 idle。卡住不确认时停世界按预算超时报红。
 struct s2a_host_participant { int busy; unsigned ack; const char *name; };   // busy / ack 只经 __atomic_*（seq_cst）读写；本头文件 C++ 也包含，不用 _Atomic
 int s2a_android_host_participant_register(struct s2a_host_participant *p);
+// 分配并登记一个参与者（不完整类型的使用方用，见 thread_android.inc）；失败 NULL
+struct s2a_host_participant *s2a_android_host_participant_new(const char *name);
 void s2a_android_host_participant_unregister(struct s2a_host_participant *p);
 void s2a_android_host_participant_busy(struct s2a_host_participant *p);
 void s2a_android_host_participant_safepoint(struct s2a_host_participant *p);

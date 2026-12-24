@@ -194,22 +194,11 @@ public final class S2ArmShellHostModel {
             let ctl = pack.appendingPathComponent("ctl")
             let icon = ["SimplifiedChinese", "AmericanEnglish"].lazy.compactMap { try? Data(contentsOf: ctl.appendingPathComponent("icon_\($0).dat")) }.first
             NSLog("S2Arm 游戏库：%@ 在机上、不在这个 App 的清单里（别的电脑装的），显示需要重装", id)
-            return GameTile(id: id, title: nacpTitle(try? Data(contentsOf: ctl.appendingPathComponent("control.nacp"))) ?? id,
+            return GameTile(id: id, title: Catalogue.nacpTitle(ctl.appendingPathComponent("control.nacp")) ?? id,
                             icon: icon.flatMap { Artwork(id: id + ".icon", data: $0) },
                             state: .broken(reason: shellText("Reinstall from the original computer"),
                                            detail: shellText("This game was installed from another computer. Its saves and game data are still on this iPhone; in S2Arm on that computer, click “Export…” for this game, tick this iPhone and start to bring it back.")))
         }
-    }
-
-    /// NACP 标题：16 种语言各 0x300 字节（名字占前 0x200）；中文界面先取简体中文（14）再英文（0），否则反过来
-    static func nacpTitle(_ data: Data?) -> String? {
-        guard let data, data.count >= 16 * 0x300 else { return nil }
-        let order = Locale.preferredLanguages.first?.hasPrefix("zh") == true ? [14, 0] : [0, 14]
-        for i in order {
-            let start = data.startIndex + i * 0x300
-            if let t = String(data: data[start ..< start + 0x200].prefix { $0 != 0 }, encoding: .utf8), !t.isEmpty { return t }
-        }
-        return nil
     }
 
     /// 重判各款装机阶段（建好、回前台、解完、宿主说明里「重新检查」后，库开着时每秒一次）：
@@ -275,8 +264,9 @@ public final class S2ArmShellHostModel {
             //   手机分不出是哪种，所以只说「电脑上出现『更新这款』时再更新、导出」，不叫玩家无条件回电脑（#2152：照做后电脑说不用更新）
             //   （电脑上「更新这款」只重做电脑上那份，要到手机还得「导出…」勾上这台：启动器 update.hint.sendAgain 同一流程）
             //   直连库只有别的翻译链版本（旧版出的包，宿主读不了、照样退回现编）同一个事实、同一句（12-08：不并进「需要在电脑上更新」，那个状态打不开）
+            //   手机上出的包也会空（抽着色器失败、这款要 GLSLC 等，出包日志有具名原因）：手机上没有「更新这款」，清单也没有可靠的出包来源标记（起局重签把电脑包也写成 -phone 目录），所以同一句里两种来源各说一句
             let notice = want == .playable && (Self.emptyDirectLibrary(packDir(id)) || directStale(id))
-                ? shellText("No prebuilt shaders—new scenes stutter the first time. If your computer offers “Update this game”, update, then “Export…” here.") : nil
+                ? shellText("No prebuilt shaders—new scenes stutter the first time. Packed on a computer: when it offers “Update this game”, update, then “Export…” here. Packed on this iPhone: use “Report a problem” so we can see why.") : nil
             if allGames[i].game.libraryNotice != notice { allGames[i].game.libraryNotice = notice }
             if allGames[i].game.state != want {
                 if want.installPhase != allGames[i].game.state.installPhase { NSLog("S2Arm 游戏库：%@ → %@", id, String(describing: want)) }
@@ -600,6 +590,17 @@ public final class S2ArmShellHostModel {
         //   封面上正显示的名字（这台手机上改过的名 → 清单里的名）交给宿主，ios/loadpage_title.h 优先用它
         setenv("S2A_GAME_NAME", g.game.title, 1)
         play(id)
+    }
+
+    /// 测试开关 S2A_LIBRARY_AUTOPLAY（ios/app.m）替玩家点开始：走玩家同一道门（这款判成 playable 才 requestPlay），但不弹「需要游戏数据」说明。
+    ///   12-15 测试链首次部署的款：原先库挂上 2 秒就直接起局，程序包清单还没导完、库里这款还不可玩，起局被拒「不在本包游戏清单」，重跑才过。
+    ///   这款还不在列表 → 先重读一次清单（新导入的款）；放行返回 nil，没放行返回这款此刻的状态（调用方记日志、过一会儿再问）
+    public func autoPlay(_ id: String) -> String? {
+        if allGames.contains(where: { $0.id == id }) { refreshGameData() } else { reloadListing() }
+        guard let g = allGames.first(where: { $0.id == id }) else { return "not in library" }   // host log only (ios/app.m), not shown to players
+        guard g.game.state == .playable else { return String(describing: g.game.state) }
+        requestPlay(id)
+        return nil
     }
 
     /// 存档在这款数据根下的 S2A/（Ryujinx 数据根 <文档根>/S2A/ryujinx，存档 bis/user/save，同 pack/jobs/install.py SAVE_REL）

@@ -4,6 +4,7 @@
 钩子 services/gate.sh	.NET 10 SDK
 单测 csproj_closure_test	.NET 10 SDK
 单测 multirange_test	.NET 10 SDK
+单测 ns2_bare_parity_test	.NET 10 SDK
 单测 services_lifecycle_test	.NET 10 SDK
 单测 libhac_horizon_dispose_test	.NET 10 SDK
 单测 macrogen_synthetic_test	.NET 10 SDK
@@ -27,6 +28,7 @@ iOS 全量编译	Xcode
 单测 direct_resolution_assets_test	.NET 10 SDK,Xcode
 单测 maxwell_prmt_ir_test	.NET 10 SDK
 单测 maxwell_atomcas_ir_test	.NET 10 SDK
+单测 u64_atomic_ir_test	.NET 10 SDK
 单测 macos_native_input_test	Xcode
 单测 macos_web_page_test	Xcode
 单测 macos_pro_motion_test	Xcode
@@ -63,6 +65,7 @@ iOS 全量编译	Xcode
 单测 cpatch_test	Python 包
 单测 cpatch_twopath_test	Python 包
 单测 cpatch_literal_pool_test	Python 包
+单测 cpatch_memw_test	Python 包
 单测 widen_aspcap_test	Python 包
 单测 macos_swift_build_test	Xcode
 单测 android_runtime_build_test	Android NDK

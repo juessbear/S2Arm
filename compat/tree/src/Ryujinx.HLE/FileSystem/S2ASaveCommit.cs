@@ -45,6 +45,50 @@ namespace Ryujinx.HLE.FileSystem
             _baseDir = baseDir;
         }
 
+        // 起服前删掉孤儿存档元数据：bis/<分区>/saveMeta/<存档号> 在、bis/<分区>/save/<存档号> 不在。
+        //   LibHac 删存档时元数据一起删（DeleteSaveDataFileSystemCore → DeleteAllSaveDataMetas），两者只会被宿主侧整树替换拆开：
+        //   存档恢复 / 导入（SaveTransfer 只换 save 树与索引，saveMeta 留着）、手动拷存档目录。索引回到旧版后发号会重用这些号，
+        //   新存档建元数据撞上旧文件回 PathAlreadyExists → LibHac 撤掉刚发的索引项，而上层 EnsureApplicationSaveData 把 PathAlreadyExists
+        //   当「已存在」报成功：游戏随后按程序号挂存档拿到 2002-1002（ResultFsTargetNotFound）退出（12-18 安卓起局复现，D-4FA9 同签名）。
+        //   元数据只经存档号找到，存档不在它就再也用不上，删掉不丢任何可达数据。返回删掉的个数
+        internal static int SweepOrphanSaveMeta(string baseDir)
+        {
+            int removed = 0;
+
+            foreach (string partition in new[] { "user", "system" })
+            {
+                string metaRoot = System.IO.Path.Combine(baseDir, "bis", partition, "saveMeta"), saveRoot = System.IO.Path.Combine(baseDir, "bis", partition, "save");
+
+                if (!Directory.Exists(metaRoot))
+                {
+                    continue;
+                }
+
+                foreach (string meta in Directory.EnumerateDirectories(metaRoot))
+                {
+                    string id = System.IO.Path.GetFileName(meta);
+
+                    if (id.Length != 16 || !ulong.TryParse(id, System.Globalization.NumberStyles.AllowHexSpecifier, null, out _) || Directory.Exists(System.IO.Path.Combine(saveRoot, id)))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        Directory.Delete(meta, true);
+                        removed++;
+                        Logger.Warning?.Print(LogClass.ServiceFs, $"存档元数据：bis/{partition}/saveMeta/{id} 没有对应存档（恢复 / 导入存档时留下的），已删，免得新存档重用这个号时建不出");
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    {
+                        S2ASaveTransaction.Red($"存档元数据：删孤儿 bis/{partition}/saveMeta/{id} 失败（{e.Message}），重用这个号的新存档会建不出");
+                    }
+                }
+            }
+
+            return removed;
+        }
+
         // Host directory of a save, as LibHac's emulated built-in storage lays it out (<base>/bis/<partition>/save/<id>); null when not a host directory
         internal static string HostDir(string baseDir, SaveDataSpaceId spaceId, ulong saveDataId)
         {
@@ -985,7 +1029,7 @@ namespace Ryujinx.HLE.FileSystem
             //   原先写盘读一次、记录再读一次，两次读到的不一样：真机上记成「游戏写的是 0000」而盘上是 7B7D（"{}"），提交核对两头对不上。
             //   这里先拷一份，写盘和记录都用这一份；超过 4 MB 的大写入不拷（iPhone 低区内存紧），记录在写盘之前取头部
             private const int CopyMax = 4 << 20;
-            protected override Result DoWrite(long offset, ReadOnlySpan<byte> source, in WriteOption option)
+            protected override unsafe Result DoWrite(long offset, ReadOnlySpan<byte> source, in WriteOption option)
             {
                 if (!Usable()) return Stale();
                 if (source.Length > CopyMax)
@@ -996,11 +1040,13 @@ namespace Ryujinx.HLE.FileSystem
                     return big;
                 }
 
-                byte[] buf = System.Buffers.ArrayPool<byte>.Shared.Rent(Math.Max(source.Length, 1));
+                // 副本放原生内存、写完即放（12-17 真机拆账：原 ArrayPool.Shared.Rent，1.29 MB 的写入租到 2 MiB 数组；池子在 GC 时把闲置的大数组
+                //   修剪掉，游戏隔十几秒存一次档每次都重新分配，一次 1–2 MB 进托管堆，占分配闸门窗口 57%）。原生内存不进 GC 堆，也不常驻
+                byte* buf = (byte*)System.Runtime.InteropServices.NativeMemory.Alloc((nuint)Math.Max(source.Length, 1));
                 try
                 {
-                    ReadOnlySpan<byte> data = buf.AsSpan(0, source.Length);
-                    source.CopyTo(buf);
+                    ReadOnlySpan<byte> data = new(buf, source.Length);
+                    source.CopyTo(new Span<byte>(buf, source.Length));
                     Result result = _file.Get.Write(offset, data, in option);
                     if (result.IsSuccess()) _txn.NoteWrite(_path, offset, data);
                     int k = Math.Min(source.Length, WriteHead);
@@ -1012,7 +1058,7 @@ namespace Ryujinx.HLE.FileSystem
                 }
                 finally
                 {
-                    System.Buffers.ArrayPool<byte>.Shared.Return(buf);
+                    System.Runtime.InteropServices.NativeMemory.Free(buf);
                 }
             }
             protected override Result DoFlush() => Usable() ? _file.Get.Flush() : Stale();

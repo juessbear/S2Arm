@@ -464,6 +464,19 @@ class JobsTests(unittest.TestCase):
             build.ensure_extract(self.c, game, [base, dlc], {}, logs)
             self.assertEqual([y for y in self.c.job["diagnostics"] if y["code"] == "aoc_missing"], [])
 
+    def test_aoc_missing_note_names_what_is_missing(self):
+        # DLC-NODATA：完成页黄字逐份说清缺什么（维护者 12-18：哪份 DLC、缺票据还是缺哪代主密钥；出包照常完成、不拦）。期望手写：
+        #   -2 带 why → 原话；-1 带 why → 原话 + 「游戏里当没装」；旧版清单没有 why 列 → 按文件数补默认说法；有数据的行不提；超过 5 份写余数
+        import build
+        head = "idx\ttitle_id\tversion\tfiles\tbytes\twhy"
+        rows = [head, "1\ta1\t0\t3\t30\t", "2\ta2\t0\t-2\t0\t缺票据：rights id 01 的标题密钥", "3\ta3\t0\t-1\t0\t数据内容不在给的文件里", "4\ta4\t0\t-2\t0"]
+        self.assertEqual(build.aoc_missing_note(rows),
+                         "追加内容 3 份没解出数据，包里不含（a2：缺票据：rights id 01 的标题密钥；a3：数据内容不在给的文件里，游戏里当没装；a4：数据在原件里、解不开）")
+        self.assertEqual(build.aoc_missing_note(["idx\ttid\tver\tfiles\tbytes", "1\tb1\t0\t-1\t0"]), "追加内容 1 份没解出数据，包里不含（b1：选的文件里没有它的数据，游戏里当没装）")
+        many = [head] + ["%d\tc%d\t0\t-1\t0\tx" % (i, i) for i in range(6)]
+        self.assertTrue(build.aoc_missing_note(many).endswith("c4：x，游戏里当没装；另 1 份）"))
+        self.assertEqual(build.aoc_missing_note([head, "1\ta1\t0\t3\t30\t"]), "")
+
     def test_seed_from_sibling_clones_current_root_and_names_commit(self):
         # 11-02：本平台还没现行根、别的平台有 → 克隆它的现行根起步（不从解包目录重新播种），复用行带被复用根的提交号；没有兄弟根 → False；
         #   克隆失败（盘满 / 权限等）→ 黄字 sibling_clone_failed、False（调用方从解包目录播种）；exFAT 上 clonedir 走普通拷贝应成功
@@ -530,7 +543,7 @@ class JobsTests(unittest.TestCase):
         import unittest.mock as um
         keys = self.root / "prod.keys"; keys.write_text("header_key = " + "0" * 64 + "\n")
         def fake(msg):
-            def run(args, log=None, env=None, cwd=None, on_line=None):
+            def run(args, log=None, env=None, cwd=None, on_line=None, ok_codes=(0,)):
                 on_line(msg); raise Failure("S2Arm 工具退出，当前阶段未完成。")
             return run
         with um.patch.object(library.toolchain, "reader", return_value="nx_unpack.dll"):
@@ -540,7 +553,7 @@ class JobsTests(unittest.TestCase):
             # #1008：读取器给了确定原因（哈希校验不过）→ 照原话报，不落三选一猜测。期望手写：原话前加「无法读取游戏内容：」、码 content_unreadable
             hash_line = "【原因 hash_mismatch】源文件数据哈希校验不过（ResultFsNonRealDataVerificationFailed (2002-4604): Hash error!）：文件被改过（如合进改版资源的整合版）或损坏，换一份原版完整的文件"
             def fake2(*msgs):
-                def run(args, log=None, env=None, cwd=None, on_line=None):
+                def run(args, log=None, env=None, cwd=None, on_line=None, ok_codes=(0,)):
                     for m in msgs: on_line(m)
                     raise Failure("S2Arm 工具退出，当前阶段未完成。")
                 return run
@@ -558,7 +571,7 @@ class JobsTests(unittest.TestCase):
         keys = self.root / "prod.keys"; keys.write_text("header_key = " + "0" * 64 + "\n")
         pkg = '{"schema": 1, "packages": [{"titleId": "0100000000010000", "baseId": "0100000000010000", "type": "base", "version": 0}]}'
         def fake(*msgs):
-            def run(args, log=None, env=None, cwd=None, on_line=None):
+            def run(args, log=None, env=None, cwd=None, on_line=None, ok_codes=(0,)):
                 for m in msgs: on_line(m)
             return run
         for skipped in (True, False):
@@ -764,7 +777,7 @@ class JobsTests(unittest.TestCase):
             with self.assertRaises(Failure) as e: ipa.build(self.c)
             self.assertIn("一键安装", str(e.exception))
         seen = {}
-        def run(args, log=None, env=None, cwd=None, on_line=None):
+        def run(args, log=None, env=None, cwd=None, on_line=None, ok_codes=(0,)):
             if img_step(args, cwd, env): return
             seen.update(args=[str(a) for a in args], env=env)
             out = Path(args[args.index("--out") + 1]); (out / "x.ipa").write_bytes(b"ipa")
@@ -825,10 +838,17 @@ class JobsTests(unittest.TestCase):
         import unittest.mock as um, ipa
         notes = []
         with um.patch.object(library, "prune_build", side_effect=PermissionError(13, "Access is denied", "x.bin")), \
-             um.patch.object(self.c, "diagnostic", lambda msg, **k: notes.append((msg, k.get("severity")))):
+             um.patch.object(self.c, "diagnostic", lambda msg, **k: notes.append((msg, k.get("severity"), k.get("code")))):
             pruned = ipa.prune_unless_follow_up(self.c, "0100000000000000")
         self.assertFalse(pruned)
         self.assertEqual(len(notes), 1); self.assertIn("清理中间产物没有完成", notes[0][0]); self.assertEqual(notes[0][1], "warning")
+        # #3311：不能记成 job_failed——启动器按代码显示「任务失败 / 任务中途失败」，包明明出好了；专用代码在体验表与恢复建议里都要有
+        self.assertEqual(notes[0][2], "cleanup_deferred")
+        exp = json.loads((Path(__file__).resolve().parents[3] / "launchers/shared/experience.v1.json").read_text(encoding="utf-8"))
+        codes = {e["code"]: e for e in exp["errors"]["items"]}
+        self.assertIn("cleanup_deferred", codes); self.assertNotEqual(codes["cleanup_deferred"]["severity"], "error")
+        import errors
+        self.assertIn("cleanup_deferred", errors.RECOVERY)
 
     @shared_extract
     @unittest.mock.patch("ipa.LINUX", False)   # 测 Mac 发版应用这支（随包壳 + 应用自带读取器）；Linux 出包机走预编壳那支，另测
@@ -854,7 +874,7 @@ class JobsTests(unittest.TestCase):
             path.write_bytes(b'synthetic direct')
         import cache_retention
         lines = {}
-        def run(args, log=None, env=None, cwd=None, on_line=None):
+        def run(args, log=None, env=None, cwd=None, on_line=None, ok_codes=(0,)):
             if img_step(args, cwd, env): return
             o = Path(args[args.index("--out") + 1]); (o / "current-title.ipa").write_bytes(b"new")
             if lines.get("done", True):
@@ -973,9 +993,11 @@ class JobsTests(unittest.TestCase):
                 if Path(f"/proc/{p.pid}/stat").read_bytes().rpartition(b")")[2].split()[:1] == [b"Z"]:
                     break
                 time.sleep(0.01)
-            t0 = time.monotonic()
-            self.assertEqual(core.reap_session(p.pid), [])
-            self.assertLess(time.monotonic() - t0, 1.0)
+            # 不白等 = 一个信号都没发、一次都没睡（12-17：原判「< 1 秒」，负载高时会误红）
+            from unittest import mock
+            with mock.patch.object(core.os, "kill") as kill, mock.patch.object(core.time, "sleep") as nap:
+                self.assertEqual(core.reap_session(p.pid), [])
+            self.assertEqual((kill.call_count, nap.call_count), (0, 0))
         finally:
             p.wait()
 
@@ -989,7 +1011,7 @@ class JobsTests(unittest.TestCase):
         self.c.r.update(gameId="0100000000000000", target={"gpuArch": "applegpu_g18p", "os": 27})
         res = self.root / "res"; (res / "Fonts").mkdir(parents=True); (res / "Fonts/a.bfttf").write_bytes(b"f")
         miss = {"v": ["DLC 套装 A.nsp", "dlc_b.nsp"]}
-        def run(args, log=None, env=None, cwd=None, on_line=None):
+        def run(args, log=None, env=None, cwd=None, on_line=None, ok_codes=(0,)):
             if img_step(args, cwd, env): return
             o = Path(args[args.index("--out") + 1]); (o / "g.ipa").write_bytes(b"new")
             oneclick_done(args, o / "g.ipa", graphics_mode="direct", aoc_missing=miss["v"])
@@ -1038,7 +1060,7 @@ class JobsTests(unittest.TestCase):
                 return sp.CompletedProcess(args, 0, "HTTP/2 200\r\ncontent-length: 3000\r\n", "")
             raise AssertionError(args)
         seen = []
-        def fake_run(args, log=None, env=None, cwd=None, on_line=None):
+        def fake_run(args, log=None, env=None, cwd=None, on_line=None, ok_codes=(0,)):
             if args[0] == "curl":
                 return
             zp = Path(env["zip_path"])
@@ -1107,7 +1129,7 @@ class JobsTests(unittest.TestCase):
         self.c.r.update(gameId="0100000000000000", target={"gpuArch": "applegpu_g18p", "os": 27})
         fonts = self.root / "fonts"; fonts.mkdir()
         seen = {}
-        def run(args, log=None, env=None, cwd=None, on_line=None):
+        def run(args, log=None, env=None, cwd=None, on_line=None, ok_codes=(0,)):
             if img_step(args, cwd, env): return
             seen.update(env=env)
             out = Path(args[args.index("--out") + 1]); (out / "synthetic.ipa").write_bytes(b"synthetic IPA fixture")
@@ -1268,6 +1290,30 @@ class JobsTests(unittest.TestCase):
         d = self.c.job["diagnostics"]
         self.assertEqual([x["code"] for x in d], ["direct_kept_previous"])
         self.assertIn("沿用手机上已有的", str(d[0]))
+
+    def test_offline_empty_keeps_direct_logs(self):
+        # #3315：出空库时这款直连缓存 logs/ 里抽取各步的日志取尾部拷进本任务的 logs/<任务>-stages/direct_<名>（诊断包随任务收）。期望手写：
+        #   没有 runtime_only.txt 不拷；小份原样；大份 300000 字节（每行 10 字节）只留尾部 256 KiB = 262144 字节，起点 37856 落在第 3785 行中间，
+        #   从下一整行 37860（第 3786 行）起，开头写「（前 37860 字节略）」；不是 .log 的不拷
+        import build, library
+        gid = "0400C460219B2000"
+        self.c.r["gameId"] = gid
+        logs = library.direct_cache_dir(self.c, gid) / "logs"
+        logs.mkdir(parents=True)
+        (logs / "split.log").write_text("[RED] <产物根>/romfs/a.bin: container left out (bad magic)\n", encoding="utf-8")
+        big = b"".join(b"%09d\n" % i for i in range(30000))
+        (logs / "s2x.log").write_bytes(big)
+        (logs / "notes.txt").write_text("x", encoding="utf-8")
+        stages = self.c.logs / (self.c.task + "-stages")
+        root = self.root / "r3315"; (root / "shaders/direct").mkdir(parents=True)
+        build.warn_offline_empty(self.c, root)
+        self.assertFalse(stages.exists())
+        (root / "shaders/direct/runtime_only.txt").write_text("本款离线直连库为空\n直连库失败：直连抽取失败\n", encoding="utf-8")
+        build.warn_offline_empty(self.c, root)
+        self.assertEqual(sorted(p.name for p in stages.iterdir()), ["direct_s2x.log", "direct_split.log"])
+        self.assertEqual((stages / "direct_split.log").read_bytes(), (logs / "split.log").read_bytes())
+        self.assertEqual((stages / "direct_s2x.log").read_bytes(), "（前 37860 字节略）\n".encode() + big[37860:])
+        self.assertEqual(big[37860:37870], b"000003786\n")
 
     def test_degrade_notes_and_log(self):
         # v0.3.1 降级继续（开发丙线约定）：产物根 degrade.<阶段>.tsv，五列 阶段 / 类别 / 处数 / 玩家提示 / 说明，# 开头是表头。
@@ -2124,6 +2170,25 @@ class JobsTests(unittest.TestCase):
             self.assertEqual(seen, [stale])
             self.assertFalse(stale.exists())
 
+    def test_launch_stamps_start_time_and_version_into_game_log(self):
+        # 12-18 D-V4D3：旧局日志随新报修上传、分不出新旧。期望手写：宿主起来时本局日志第一行已是
+        #   「[s2a] 本局开始 <本机时刻 带时区> · S2Arm <版本> · 程序号 <大写>」，宿主输出接在后面（c.run 追加写）
+        game = self.game(); self.catalogue([game]); self.c.r["gameId"] = game["id"]
+        self.fake_host(game["id"])
+        seen = []
+        def run(command, log, env, **kwargs):
+            seen.append(Path(log).read_text(encoding="utf-8"))
+            with Path(log).open("a", encoding="utf-8") as f:
+                f.write("宿主输出\n")
+        with patch.object(build, "runtime_manifest", return_value={"gameId": game["id"], "memoryRequirementsVersion": 2}), \
+             patch.object(build, "display_version", return_value="v9.8.7"), \
+             patch.object(build.time, "time", return_value=1797650367.0), \
+             patch.object(self.c, "run", side_effect=run):
+            build.launch(self.c)
+        want = "[s2a] 本局开始 %s · S2Arm v9.8.7 · 程序号 %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(1797650367.0)), game["id"].upper())
+        self.assertEqual(seen, [want])
+        self.assertEqual((self.c.logs / (self.c.task + "-game.log")).read_text(encoding="utf-8"), want + "宿主输出\n")
+
     def test_launch_forgets_host_registrations_after_normal_exit_and_crash(self):
         # #1126：每局结束（正常退出、游戏崩溃都算）注销系统应用登记里的 S2ArmGame，启动台不再出灰色图标
         import host_update
@@ -2458,6 +2523,38 @@ class JobsTests(unittest.TestCase):
         with patch.object(library, "_disk_free", lambda p: 0):
             self.assertEqual(library.evict_extracts(self.c, skip=ids[0]), [ids[1]])
         self.assertTrue((old / "extract").exists()); self.assertFalse((new / "extract").exists())
+
+    def test_evict_extracts_drops_roots_linked_to_it(self):
+        # 12-15：存放位置不能克隆时产物根的 romfs.std 软链到共用解包。腾掉解包 → 软链到它的产物根一起删；产物根里是真文件（克隆来的）的不动
+        gid = "0100000000000303"; build = self._kept_game(gid, age=300)
+        (build / "extract/romfs.std").write_bytes(b"r" * 64)
+        linked, own = build / "k1/roots/g@v1", build / "k2/roots/g@v1"
+        linked.mkdir(parents=True); own.mkdir(parents=True)
+        os.symlink(os.path.realpath(build / "extract/romfs.std"), linked / "romfs.std"); (own / "romfs.std").write_bytes(b"r" * 64)
+        with patch.object(library, "_disk_free", lambda p: 0):
+            self.assertEqual(library.evict_extracts(self.c), [gid])
+        self.assertFalse((build / "extract").exists())
+        self.assertFalse((build / "k1/roots").exists(), "软链到被删解包的产物根要一起删")
+        self.assertTrue((own / "romfs.std").is_file(), "自带真文件的产物根不动")
+
+    def test_reusable_root_drops_linked_roots_when_extract_invalid(self):
+        # 12-15 二审：同键、解包还在但校验不过（接着要删掉重解）→ romfs.std 软链过去的产物根丢掉按冷出；解包校验过 / 产物根是真文件 → 复用
+        import build as b
+        with tempfile.TemporaryDirectory() as d:
+            ext = Path(d) / "extract"; ext.mkdir(); (ext / "romfs.std").write_bytes(b"r" * 64)
+            for linked, unpack_ok, want in ((True, True, True), (True, False, False), (False, False, True)):
+                roots = Path(d) / "roots"; v = roots / "g@v1"; v.mkdir(parents=True)
+                if linked:
+                    with patch.object(layout.share_std(self.c), "_clone", lambda s_, t_: False):
+                        layout.share_std(self.c).share(str(ext / "romfs.std"), str(v / "romfs.std"))
+                else:
+                    (v / "romfs.std").write_bytes(b"r")
+                with patch.object(layout, "current_root", lambda c, p: v if v.is_dir() else None):
+                    got = b.reusable_root(self.c, roots, "g", unpack_ok)
+                self.assertEqual(got is not None, want, (linked, unpack_ok))
+                self.assertEqual(roots.exists(), want, (linked, unpack_ok))
+                if roots.exists():
+                    layout.remove_tree(roots)
 
     def test_kept_room_counts_the_image_still_to_be_written(self):
         # 剩 30 GB、这款 9 GB：写完剩 21 ≥ 20 → 不边写边删；11 GB：写完剩 19 → 照旧边写边删；量不出 → 照旧
@@ -3621,6 +3718,52 @@ class JobsTests(unittest.TestCase):
                 self.customize_game(**fields)
         custom = library.game_custom(self.c, "0100000000010000")
         self.assertEqual((custom["name"], custom["cover"]), ("好名字", None))
+
+    @staticmethod
+    def nacp_bytes(names):
+        """{语言槽: 名字} → 0x4000 字节旧格式 control.nacp（每项 0x300，名字在前 0x200）"""
+        out = bytearray(0x4000)
+        for i, n in names.items():
+            b = n.encode("utf-8"); out[i * 0x300:i * 0x300 + len(b)] = b
+        return bytes(out)
+
+    def test_ui_title_follows_interface_language(self):
+        """#2560：游戏库显示名跟界面语言；期望按夹具手写（13 繁「繁名」、14 简「简名」）"""
+        gid = "0100000000010000"
+        atomic(self.c.library / "catalog.json", dict(schema=1, games=[dict(id=gid, name="简名", display="", packages=[], hidden=False,
+                                                                            names={"zh-Hans": "简名", "zh-Hant": "繁名"})]))
+        game = self.c.catalog()["games"][0]
+        title = lambda lang: library.ui_title(Context(dict(self.request, **({"uiLanguage": lang} if lang else {}))), game)
+        self.assertEqual(title("zh-Hant"), "繁名")
+        self.assertEqual(title("zh-Hans"), "简名")
+        self.assertEqual(title("en"), "简名")   # 没有英文标题：用库里原来的名字
+        self.assertEqual(title(None), "简名")   # 旧客户端不带界面语言：同上
+        self.customize_game(name="我改的")
+        self.assertEqual(title("zh-Hant"), "我改的")   # 玩家改过名：不随界面语言换
+        self.assertEqual(library.pick_title({"zh-Hans": "简名"}, "zh-Hant"), "简名")   # 只有简体标题：繁体界面退到简体
+        self.assertEqual(library.pick_title({"zh-Hant": "繁名", "en": "Name"}, "ja"), "繁名")   # 没有日文标题：按简→繁→英
+        self.assertEqual(library.pick_title({"de": "Name DE"}, "zh-Hant"), "")   # 都不在规则里：空串，调用方用原名
+
+    def test_shell_title_rule_matches_jobs(self):
+        """手机 App 游戏库的取标题规则（Catalogue.swift）与作业层 pick_title 同一张表（#2560：三处同一规则）"""
+        import re
+        src = (Path(__file__).resolve().parents[3] / "shell/Sources/S2ArmShellHost/Catalogue.swift").read_text(encoding="utf-8")
+        body = src[src.index("static let uiPrefer"):src.index("static let nacpSlot")]
+        swift = {k: tuple(re.findall(r'"([^"]+)"', v)) for k, v in re.findall(r'"([^"]+)": \[([^\]]*)\]', body)}
+        self.assertEqual(swift, library.UI_PREFER)
+        fb = re.search(r"static let titleFallback = \[([^\]]*)\]", src).group(1)
+        self.assertEqual(tuple(re.findall(r'"([^"]+)"', fb)), library.TITLE_FALLBACK)
+
+    def test_heal_title_names_backfills_from_built_nacp(self):
+        """旧库只记了简中名：从已有产物的 control.nacp 补各语言标题，补过的不再动"""
+        gid = "0100000000010000"
+        atomic(self.c.library / "catalog.json", dict(schema=1, games=[dict(id=gid, name="简名", display="", packages=[], hidden=False)]))
+        self.assertEqual(layout.heal_title_names(self.c), 0)   # 还没出过包、没有 control.nacp：不补
+        nacp = self.c.library / "games" / gid / "current" / "ctl" / "control.nacp"
+        nacp.parent.mkdir(parents=True); nacp.write_bytes(self.nacp_bytes({13: "繁名", 14: "简名", 0: "Name"}))
+        self.assertEqual(layout.heal_title_names(self.c), 1)
+        self.assertEqual(self.c.catalog()["games"][0]["names"], {"en": "Name", "zh-Hant": "繁名", "zh-Hans": "简名"})
+        self.assertEqual(layout.heal_title_names(self.c), 0)
 
     def test_container_custom_lists_custom_and_default_entries(self):
         import ipa

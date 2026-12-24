@@ -4,7 +4,7 @@
 #pragma once
 #include "nvn_backend.h"
 
-enum { RP_PROG_STAGES = 5, RP_PROG_INLINE_STAGES = 3, RP_PROG_ENT_MAX = 128 };   // 0 顶点 1 片元 2 几何 3 细分控制 4 细分求值
+enum { RP_PROG_STAGES = 5, RP_PROG_INLINE_STAGES = 3, RP_PROG_ENT_MAX = 128, RP_BIND_MAX = 512 };   // 0 顶点 1 片元 2 几何 3 细分控制 4 细分求值
 // 句柄放在游戏用户常量缓冲里的绑定（NVN_RB_TEXU / NVN_RB_TBUFU，语义照 iOS nvn_refl.h / nvn_mtl.m ubo_packed）的来源。
 //   一个字：用户常量槽 reg 的字节 off 处的 32 位字；sid = 它是采样器号（读出后左移 20）；pair = 同一 Ryujinx 句柄的另一半
 //   （pair_reg / pair_off 处的字，pair_sid 时左移 20），两半相或 = 打包句柄：低 20 位纹理号、高 12 位采样器号。
@@ -29,6 +29,15 @@ struct rp_tess_layout {
     nvn_gpu_layout_ent ent[RP_PROG_ENT_MAX];
     uint8_t dtt[RP_PROG_ENT_MAX], dcls[RP_PROG_ENT_MAX], difmt[RP_PROG_ENT_MAX];
 };
+// 每阶段两字，words 的第 w 位标出非空字。按低位到高位遍历即原布局顺序。
+struct rp_draw_slots {
+    uint64_t bits[RP_PROG_STAGES * 2];
+    unsigned words;
+};
+struct rp_draw_plan {
+    struct rp_draw_slots sb, ub, indirect, texture, temporary;
+    uint8_t has_img_write, complex_texture;
+};
 struct rp_prog {
     nvn_gpu_shader sh[RP_PROG_STAGES];                        // 0 顶点 1 片元 2 几何 3 细分控制 4 细分求值
     nvn_gpu_layout_ent ent[RP_PROG_INLINE_STAGES][RP_PROG_ENT_MAX];  // 与交给后端装载的布局同一份：核心按 src_kind / src_reg 逐项绑定
@@ -37,10 +46,10 @@ struct rp_prog {
     uint8_t difmt[RP_PROG_INLINE_STAGES][RP_PROG_ENT_MAX];           // 存储图像声明的 SPIR-V Image Format（0 = Unknown；计算阶段与图形阶段的 imageBuffer 填，见 nvk_shader.c sampled_decl）
     uint8_t sampler_unused[RP_PROG_INLINE_STAGES][RP_PROG_ENT_MAX];   // 已从 SPIR-V 证明该组合描述符不读取采样器
     struct rp_tess_layout *tess;   // 仅有 TCS/TES 的程序持有两阶段的绑定表
-    // rs_norm / rs_si 按内联阶段数开（同 ent / dtt）：只有片元阶段（1）会写、会读；按 5 阶段开每份程序白多 512 字节
-    uint8_t rs_norm[RP_PROG_INLINE_STAGES][RP_PROG_ENT_MAX];         // 内部分辨率（rp_rscale.h）：这一项读缩放的贴图读得对的证明。1 = 只按归一化坐标采样（没有取纹素、尺寸查询）；
+    // 取图倍率证明只供片元阶段读写，按片元布局下标存一份。
+    uint8_t rs_norm[RP_PROG_ENT_MAX];         // 内部分辨率（rp_rscale.h）：这一项读缩放的贴图读得对的证明。1 = 只按归一化坐标采样（没有取纹素、尺寸查询）；
                                                               //   2 = 取纹素 / 查尺寸都经过 Ryujinx 的倍率辅助函数，倍率槽见 rs_si。只在内部分辨率开着时给片元阶段填；0 = 没证明，被它读就退回原尺寸
-    uint8_t rs_si[RP_PROG_INLINE_STAGES][RP_PROG_ENT_MAX];           // rs_norm == 2 时：支持缓冲 render_scale / render_scale_y 的下标（1..72），回放按所绑贴图的存储比例写
+    uint8_t rs_si[RP_PROG_ENT_MAX];           // rs_norm == 2 时：支持缓冲 render_scale / render_scale_y 的下标（1..72），回放按所绑贴图的存储比例写
     uint32_t nent[RP_PROG_STAGES];
     uint32_t support_bytes;                                   // NVN_RB_SUPPORT 那一项的缓冲长度
     uint32_t attr_mask;                                       // 顶点着色器实际读的属性位
@@ -71,8 +80,9 @@ struct rp_prog {
     uint8_t warm_identity[32];
     const struct rp_cold_proof *cold;
     const struct rp_vac *vac;                                 // 顶点存储拆分（编译结果 vertexCompute）：这笔绘制之前派发的计算版；NULL = 没有。来源持有，随程序释放
+    struct rp_draw_plan draw;
     uint64_t read_mask[RP_PROG_STAGES][2];                    // 位 i = 布局项 i 参与「计算写之后逐项找读」的扫描：有读访问位或常量缓冲项
-    uint8_t read_mask_ready;                                  // 1 = 位图与存储访问事实已按最终布局算好
+    uint8_t read_mask_ready;                                  // 1 = 绘制分组、读位图与存储访问事实已按最终布局算好
     uint16_t sbo_ssbo_mask[RP_PROG_STAGES], sbo_ssbo_prew[RP_PROG_STAGES];
     uint8_t sbo_ssbo_stages, sbo_wany, shader_writes;
     uint8_t sbo_ordered;                                      // 每阶段的有效 SSBO 槽严格升序，可按位图保留登记顺序
@@ -118,7 +128,16 @@ int rp_shader_peek(const struct rp_state *S, const struct rp_shader_req *q, cons
 //   不现编），建好按身份发布，再在那条后台线程上调 done(ctx, 程序)（取不到 / 换代给 NULL）。done 期间程序有借用，回调返回后不许再用它。
 //   0 = 已交后台（done 一定会被调且只调一次）；非 0 = 没交（已发布 / 在途 / 算不出身份 / 队列满），done 不会被调。线程：[提交]
 int rp_shader_peek_fetch(const struct rp_state *S, const struct rp_shader_req *q, void (*done)(void *ctx, const struct rp_prog *p), void *ctx);
+int rp_shader_peek_fetch_busy(void);   // 仍有待取或待通知任务；不计已出队的回调
 void rp_shader_peek_fetch_stats(uint64_t *got, uint64_t *miss, uint64_t *full);   // 读数：后台取到 / 取不到 / 队列满没交的次数（累计）
+// 推演（计算）：状态 S 下这次派发会取到的计算程序（在手的、不在手的都交推演取库线程；不在手的按预热取法取库、取不到就地现编（nvk_peek_live）后发布），
+//   取到后在那条线程上借给 done（NULL = 取不到）。只读回放状态。0 = 交上，-1 = 没交。安卓 / 鸿蒙实现（nvk_shader.c）
+// claim 在提交线程拿到与取库相同的完整身份后、入队前调用。返回 0 不入队。
+// 未入队时 ctx 仍归调用方；入队后交给 done，回调可能早于本函数返回。
+typedef int (*rp_cs_claim_fn)(void *ctx, const uint8_t identity[32]);
+int rp_shader_peek_compute(const struct rp_state *S, void (*done)(void *ctx, const struct rp_prog *p), void *ctx,
+                           rp_cs_claim_fn claim);
+void rp_shader_peek_compute_stats(uint64_t *got, uint64_t *miss, uint64_t *full);   // 读数：计算推演 取到 / 取不到 / 队列满没交（累计）
 // 取当前回放状态下计算阶段（NVN 阶段 5）绑着的程序。返回值同上。
 int rp_shader_resolve_compute(const struct rp_prog **out);
 // 张量核超分网络顶替（rp_tensor.inc）的两件来源侧零件，都不现编、不装着色器、不建管线（安卓实现在 nvk_shader.c；回放核心按弱符号调，缺实现 = 不顶替）：

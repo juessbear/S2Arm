@@ -96,12 +96,20 @@ struct s2a_libpack_color_outputs {
     uint32_t write_components;   // 四位一槽，仅包括实绑附件和打开的颜色通道
     uint8_t uint_locations, sint_locations, unknown_locations;
 };
+// 与编译请求同坐标，已排除同坐标多义的事实。仅普通整数贴图、纹素缓冲参与适配。
+struct s2a_libpack_sampled_numeric {
+    uint32_t handle;      // 32 位字偏移
+    int16_t cbuf_slot;    // -1 组合表，2 分离表，3..18 用户常量缓冲
+    uint8_t stage, cls;   // NVN 阶段号；2 Uint / 3 Sint
+};
 // LibPack 合成所需的本局事实。旧对齐库可省略设备事实，几何库还需要拓扑和 profile。
 //   topology：绘制图元名，与现编请求 graphicsState.topology 同源（nvk_input_topology：Points / Lines / Triangles / …Adjacency）；
 //   profile_json：本局 effective profile（s2a_direct_compile_context.profile_json），取 capabilities.supportsGeometryShader，
 //   与现编 profile.Caps.SupportsGeometryShader 同一判据：没开 = miss。
 struct s2a_libpack_gfx {
     const char *topology;
+    uint64_t attr_types;         // 每位置 2 位：0 Float / 1 Uint / 2 Sint / 3 未知（不检查）；attr_types_valid 为 1 时校验顶点段输入数值类
+    int attr_types_valid;        // 1 = attr_types 来自本笔真实顶点属性格式（顶点格式与着色器输入类型不匹配是 Vulkan 未定义行为）
     const char *profile_json;
     size_t profile_bytes;
     uint32_t storage_alignment;   // 后端实际的 minStorageBufferOffsetAlignment
@@ -112,6 +120,11 @@ struct s2a_libpack_gfx {
     int static_c0_reads;          // 从图形库模块提取静态驱动常量读集（会话开关）
     int reflect_only;             // 只要绑定表、模块不执行（张量核网络顶替，nvk_shader.c rp_shader_reflect_compute）：不核「能不能在本设备上跑」的三道闸——
                                   //   存储窗口变体（require_ssbo_window 也不看）、SPIR-V 能力核、计算共享内存上限；绑定表的合成与核对照旧
+    // 编译请求里已冻结的两种池长。预热时若没有来源，整池程序留给首次绘制解析。
+    uint32_t texture_array_length, sampler_array_length;
+    const struct s2a_libpack_sampled_numeric *sampled_numeric; // 借用至合成结束，预热无事实传 NULL
+    unsigned sampled_numeric_count;
+    int *uses_pool_arrays;         // 可选输出，仅在图形库件命中时使用，供缓存核对池长
 };
 uint64_t s2a_libpack_vs_depth_patches(void);
 int s2a_libpack_profile_geometry_shader(const char *profile_json, size_t profile_bytes);

@@ -39,7 +39,7 @@ USAGE = """s2armctl —— 让 AI 助手操作 S2Arm（每条命令 = 玩家点�
   selfsign <游戏号>                  导出自签包（同游戏库按钮）：能直接导出的直接导出；没出过 / 旧格式的先打 iPhone 包再导出
   build <游戏号> [ios|mac|android|harmony] [--space-override] [--serial <安卓序列号>]   出包，按目标：ios = iPhone / iPad（缺省）、mac = Mac；
       android 在开关后（缺省开，S2A_ANDROID_EXPORT=0 关、关着回「即将上线」），--serial 出好接着装到那台手机，不给就只出 APK 不装；鸿蒙即将上线
-  batch <游戏号>[:mac,iphone] … [--location 文件夹]
+  batch <游戏号>[:mac,iphone,android] … [--location 文件夹]
                                     批量出包：几款一起，每款可指定平台（缺省 iphone；同一款先 Mac 后 iPhone，解包只做一次）、一批共用一个存放位置；
                                     一款接一款地出，失败不挡后面、磁盘满暂停；等到出完，打印每款结果和汇总，有失败退出码 1
   install-check <游戏号> [--device UDID或设备名] [--json]    装到 iPhone 前的清单（--device：查哪一台，同 install --device；s2armctl targets 列设备号）：iPhone 版做好没有、在 S2Arm 里登录 Apple ID、连上、信任、开发者模式；没好的写谁做什么
@@ -155,7 +155,11 @@ def launch_args(app, root=None, custom=None):
     root, custom = (ROOT if root is None else root), (CUSTOM_ROOT if custom is None else custom)
     if WINDOWS or LINUX: return [app, '--control'] + ([f'--data-root={root}'] if custom else [])
     # open -g：开在后台、不抢焦点（App 是普通 App，open 默认会把它带到前台）
-    return ['open', '-g', app, '--args', '--control'] + ([f'--data-root={root}'] if custom else [])
+    # 重活锁的持锁标记 HEAVY_HELD_BY（持锁者 pid）用 open --env 带进 App：经 LaunchServices 起的 App 不继承本命令的环境、也不在持锁进程树里，
+    #   开发机的占用巡查靠这个标记认出它和它起的游戏宿主是持锁作业的一部分。只认纯数字，没有就不带
+    held = os.environ.get('HEAVY_HELD_BY', '')
+    env = ['--env', f'HEAVY_HELD_BY={held}'] if held.isdigit() else []
+    return ['open', '-g', *env, app, '--args', '--control'] + ([f'--data-root={root}'] if custom else [])
 
 def start_failure(path, since):
     # App 起不来控制口时把原因写在这里；只认这次启动之后写的
@@ -257,6 +261,7 @@ AI_NEXT = {
     'bundle_id_switched': ('auto', '（警告）原包名被别的签名占用，已自动换新包名装好；告诉玩家手机上可能有两个 S2Arm，旧的不需要可删（先导出存档）'),
     'team_changed': ('human', '这个 Apple ID 进不去手机上原来那个 S2Arm 的团队，继续会多装一个 S2Arm、旧存档留在原来那个里；问玩家要不要继续（带 acceptTeamChange 重发），或换回当初的 Apple ID'),
     'signing_server_unreachable': ('human', '这台电脑连不上 Impactor 签名要用的服务器 mac-ani.jkcoxson.com（DNS / 连接失败，已自动重试一次）：请玩家检查网络、换 DNS 或开关代理（AI 不改玩家网络设置），然后 s2armctl install <游戏号>'),
+    'signing_server_down': ('human', '签名用的第三方 anisette 服务器故障（S2Arm 探过：回错误 / 不回应，苹果可达），不是玩家网络：告诉玩家等它恢复后再推，不要让玩家换网络 / DNS'),
     'apple_session_expired': ('human', 'Apple ID 登录过期（Apple 1100）：请玩家在 Impactor「设置」里移除账号、再添加账号重新登录（要输密码，AI 不代做），然后 s2armctl install <游戏号>'),
     'apple_team_not_chosen': ('human', 'Apple ID 在多个团队里、没定下用哪个：和登录过期无关，重新登录没用；请玩家更新到最新版 S2Arm，Windows 上在 Impactor「设置」里给账号选一次团队，仍这样交错误摘要'),
     'apple_no_team': ('human', '这个 Apple ID 在苹果那边没有签名团队：重新登录没用；请玩家在 developer.apple.com/account 用它登录一次、同意开发者协议（免费）再装，或换一个 Apple ID'),
@@ -628,7 +633,7 @@ def show_task(t, t0, last):
     return last
 
 def batch(rest, limit=7200):
-    """批量出包（POST /batch）：<游戏号>[:mac,iphone] …；发起后每 5 秒看一次 GET /state 的 batch，出完 / 暂停就打印每款结果与汇总"""
+    """批量出包（POST /batch）：<游戏号>[:mac,iphone,android] …；发起后每 5 秒看一次 GET /state 的 batch，出完 / 暂停就打印每款结果与汇总"""
     games, location, i = [], None, 0
     while i < len(rest):
         if rest[i] == '--location' and i + 1 < len(rest):
@@ -636,7 +641,7 @@ def batch(rest, limit=7200):
         gid, _, ps = rest[i].partition(':')
         games.append({'gameId': gid.upper(), 'platforms': [p.strip() for p in ps.split(',') if p.strip()] or ['iphone']}); i += 1
     if not games:
-        sys.exit('用法：s2armctl batch <游戏号>[:mac,iphone] … [--location 文件夹]')
+        sys.exit('用法：s2armctl batch <游戏号>[:mac,iphone,android] … [--location 文件夹]')
     body = {'games': games}
     if location: body['location'] = location
     r = call('POST', '/batch', body) or {}   # 409（一款都不能出 / 建批次失败 / 上一批没出完，审计 P1-166）在 call 里带原因退出非 0

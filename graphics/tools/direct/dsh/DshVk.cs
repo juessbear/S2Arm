@@ -121,7 +121,8 @@ namespace S2A.Dsh
             var words = ty != 0 ? new[] { o0, o1 } : new[] { o0 };
             if (image) return (words.Select(w => ImgBase <= w * 4 && w * 4 < TexBase ? SlotOf(w, ImgBase, tb) : null).FirstOrDefault(s => s != null), null, ty);
             int? t = null;
-            foreach (uint w in words)
+            // 两半不在同一个缓冲时（#3457），第二个字属于采样器缓冲，不当贴图字（同 Dsh.cs DecodeTex）
+            foreach (uint w in sb != tb ? new[] { o0 } : words)
             {
                 int? s = SlotOf(w, TexBase, tb);
                 if (s != null && w * 4 < SampBase) { t = s; break; }
@@ -415,13 +416,14 @@ namespace S2A.Dsh
         static (byte[] Spv, JsonObject Res) VulkanSpv(string key, string stage, byte[] code, byte[] ctl, ISpvCross xc, string tablesDir, bool imgLoadRaw, string workRoot, bool storageWindow)
         {
             string w = Path.Combine(workRoot ?? Path.GetTempPath(), "dshvkb_" + key + "_" + Guid.NewGuid().ToString("N")[..8]);
-            var c = new DshCompiler.Ctx { Key = key, Out = w, W = w, Xc = xc, T = DshTables.Get(tablesDir), ImageLoadRaw = imgLoadRaw };
+            var c = new DshCompiler.Ctx { Key = key, Out = w, W = w, Xc = xc, T = DshTables.Get(tablesDir), ImageLoadRaw = imgLoadRaw, VulkanSpv = true };
             var mem0 = XIo.Mem; XIo.Mem = new Dictionary<string, byte[]>();
             try
             {
                 var (j, _) = c.JobFor(stage, code, ctl);
                 if (stage == "cs") j["ordered_hmma"] = true;
                 if (storageWindow) j["storage_window_mask"] = true;
+                j["pool_mark"] = true;   // 整池读记已读标记（dmsh_xlate Accessor.CreateS2APoolMarkBinding）：回放按它只建读到的贴图（rp_res.c 读到才建）、判副本闲置
                 c.TranslateFirst(j);
                 string spv = Path.Combine(w, key + ".spv");
                 if (stage == "vs")
@@ -609,7 +611,7 @@ namespace S2A.Dsh
         static (byte[] Spv, JsonObject Res) GeometryXlate(string key, byte[] code, byte[] ctl, int topology, ISpvCross xc, string tablesDir, bool imgLoadRaw, string workRoot, bool storageWindow)
         {
             string w = Path.Combine(workRoot ?? Path.GetTempPath(), "dshvkg_" + key + "_" + Guid.NewGuid().ToString("N")[..8]);
-            var c = new DshCompiler.Ctx { Key = key, Out = w, W = w, Xc = xc, T = DshTables.Get(tablesDir), ImageLoadRaw = imgLoadRaw };
+            var c = new DshCompiler.Ctx { Key = key, Out = w, W = w, Xc = xc, T = DshTables.Get(tablesDir), ImageLoadRaw = imgLoadRaw, VulkanSpv = true };
             var mem0 = XIo.Mem; XIo.Mem = new Dictionary<string, byte[]>();
             try
             {

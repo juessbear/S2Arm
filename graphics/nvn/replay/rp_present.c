@@ -2,13 +2,16 @@
 // 现在的做法：游戏调上屏时在调用线程上直接取一张交换链图、把游戏的贴图按比例贴上去、呈现。
 // 还没接：独立的上屏线程与显示节拍（按住 N 拍、选帧、虚拟拍）、实际上屏时刻（后端没有这项能力时按交给呈现引擎的时刻记）、后处理与抗锯齿缩放。
 #include <dlfcn.h>
+#include <assert.h>
+#include <errno.h>
+#include <poll.h>
+#include <unistd.h>
 #include <time.h>
 #include <stdatomic.h>
 #include "rp_exec.h"
 #include "rp_shader.h"
 #include "rp_fps_seg.h"
 #include "rp_res.h"
-// 弱链接[replay]：rp_tex_afbc_take
 #pragma weak rp_tex_afbc_take
 #include "nvn_unimpl.h"
 #include "nvn_plat.h"
@@ -20,22 +23,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-// 弱链接[replay]：rp_shader_live_compile_take
+#if defined(__ANDROID__) || defined(__OHOS__)
+// android/native/present_fps.c：上屏帧率行（三条呈现路径同一函数、同一格式；1 = S2A_PRESENT_NVN）。OHOS 为空桩；Mac 本机单测不链它
+void s2a_present_fps_note(int path);
+#define S2A_PRESENT_NVN 1
+#endif
 #pragma weak rp_shader_live_compile_take
-// 弱链接[replay]：nvn_dirty_mp_breakdown_stats
 #pragma weak nvn_dirty_mp_breakdown_stats
-// 弱链接[replay]：nvn_gpu_seg_cost_take
 void nvn_gpu_seg_cost_take(uint64_t out[8]) __attribute__((weak));   // 后端命令段成本读数（安卓 Vulkan 后端提供；没有就全 0）
-// 弱链接[replay]：nvn_vk_diag_report_window
 void nvn_vk_diag_report_window(void) __attribute__((weak));
 
-// 弱链接登记（tools/weak_link_decl.py，场合 replay = 回放核心宿主单测）：后端 / 首用模块的可选件，缺实现时地址为空、走不到调用
-// 弱链接[replay]：s2a_direct_diag_frame
+// 弱引用：后端 / 首用模块的可选件，缺实现时地址为空、走不到调用（macOS 宿主单测的放行参数由 tools/weak_link_decl.py 按这些声明推出）
 __attribute__((weak)) void s2a_direct_diag_frame(void);
-// 弱链接[replay]：rp_shader_tally_window
 __attribute__((weak)) void rp_shader_tally_window(void);
-// 弱链接[replay]：nvn_gpu_stats
-// 弱链接[replay]：s2a_cpatch_present_aspect（runtime/src/cpatch.c：社区满屏补丁开着时游戏按这个画幅画世界、出 16:9 尺寸的图，上屏拉满到它；没开 0。回放核心宿主单测不链运行时）
+// 弱引用 s2a_cpatch_present_aspect（runtime/src/cpatch.c：社区满屏补丁开着时游戏按这个画幅画世界、出 16:9 尺寸的图，上屏拉满到它；没开 0。回放核心宿主单测不链运行时）
 __attribute__((weak)) double s2a_cpatch_present_aspect(void);
 
 enum { PT_RING = 256 };
@@ -46,9 +47,9 @@ static pthread_mutex_t g_tc_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t g_tc_tid; static int g_tc_have;
 static uint64_t g_tc_wall0, g_tc_cpu0;                           // 上一次上屏时的墙钟 / 线程 CPU（纳秒）
 static uint64_t g_tc_wall, g_tc_cpu, g_tc_n, g_tc_cross;          // 窗口累计：同线程样本的墙钟、CPU、样本数；跨线程样本数
-// 弱链接[replay]：nvn_gpu_gputime_win_take（后端调试读数 nvk_diag 的 GPUTIME 位 的窗口累计：GPU 段内纳秒 / 段间空着纳秒 / 段数，取走清零）
+// 弱引用 nvn_gpu_gputime_win_take（后端调试读数 nvk_diag 的 GPUTIME 位 的窗口累计：GPU 段内纳秒 / 段间空着纳秒 / 段数，取走清零）
 void nvn_gpu_gputime_win_take(uint64_t out[3]) __attribute__((weak));
-// 弱链接[replay]：nvn_gpu_hitch_dq_take（长帧绑定/DQ 伴随行：仅 nvk_hitch_log=1 时每帧取走后端 DQ/staging 增量并清零，format=1 格式化输出）
+// 弱引用 nvn_gpu_hitch_dq_take（长帧绑定/DQ 伴随行：仅 nvk_hitch_log=1 时每帧取走后端 DQ/staging 增量并清零，format=1 格式化输出）
 int nvn_gpu_hitch_dq_take(char *out, size_t cap, uint64_t ubf_steal_n, uint64_t ubf_steal_b, int format) __attribute__((weak));
 static uint64_t tc_thread_cpu_ns(void) { struct timespec t; return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) ? 0 : (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static pthread_mutex_t g_pmu = PTHREAD_MUTEX_INITIALIZER;
@@ -68,7 +69,6 @@ static uint64_t g_gap_over33;   // 超过 33 毫秒的帧数（精确按纳秒�
 // 这里按弱引用处理（同 rp_entry.c 的 nvn_ft_written）：没有实现时这一项显示 0，不改变既有日志与回放语义。
 // 只在上屏线程、只在长帧日志打开时查（nvn_gpu_stats 要锁后端、走一遍统计表）。
 extern void nvn_gpu_stats(nvn_gpu_stat_fn fn, void *user, int take) __attribute__((weak));
-// 弱链接[replay]：nvn_dirty_mp_stats
 extern void nvn_dirty_mp_stats(uint64_t *calls, uint64_t *pages, uint64_t *ns) __attribute__((weak));
 struct plc_ns_rd { uint64_t ns; int got; };
 static uint64_t g_plc_ns_last;   // 上次取到的累计值（只在 [上屏] 动）
@@ -106,9 +106,59 @@ static int g_hitch_hms = -1;
 #ifdef S2A_TEST_BIND_DQ_HEADROOM
 void rp_present_test_hitch_reset(void) { g_gap_last = 0; g_hitch_hms = -1; }
 #endif
-// 弱链接[replay]：nvk_prog_epoch_hitch_take
 void nvk_prog_epoch_hitch_take(char *line, size_t n) __attribute__((weak));
-static void frame_gap_note(void) {
+// 慢帧行（缺省开、玩家包里也有，12-18）：相邻两次交上屏隔了 100 毫秒以上就打一行这一帧的账，判卡在哪一类：
+//   上屏线程在 CPU 上 / 不在 CPU 上各多久（不在 = 等围栏、等锁、被抢占、睡眠）、其中等围栏多久；回放本身多久；
+//   取窗口图 / 交上屏各多久；建管线（游戏线程按需建 / 后台预热，各几条多久，其中驱动缓存也没命中、真编了的几条多久）；
+//   驱动管线缓存取数据多久、起了几次写盘、此刻有没有写盘在进行。每局最多 SF_MAX_LINES 行（到顶打一行说明后不再打），
+//   读数都是常开的原子累计，每帧取一次差：正常帧只多一次读线程 CPU 时钟与十来个原子读。
+void s2a_log_text(const char *line) __attribute__((weak));
+#pragma weak nvn_vk_slowframe_counters
+enum { SF_MAX_LINES = 120 };
+#define SF_SLOW_NS 100000000ull
+static struct { uint64_t cpu, wait_ns, wait_n, be[NVN_SF_N]; pthread_t tid; int have; unsigned lines; } g_sf;
+static void slowframe_note(uint64_t gap, uint64_t ex, uint64_t draws, uint64_t subs, uint64_t acquire_ns, uint64_t present_ns) {
+    uint64_t cpu = tc_thread_cpu_ns(), wns = 0, wn = 0, be[NVN_SF_N] = {0};
+    rp_wait_totals(&wns, &wn);
+    if (nvn_vk_slowframe_counters) nvn_vk_slowframe_counters(be);
+    const pthread_t self = pthread_self();
+    if (g_sf.have && gap > SF_SLOW_NS && g_sf.lines <= SF_MAX_LINES) {
+        char b[720];
+        if (g_sf.lines++ == SF_MAX_LINES) {
+            snprintf(b, sizeof b, "慢帧：本局已打满 %d 行，之后的慢帧不再逐帧打（帧率行照旧）", SF_MAX_LINES);
+        } else {
+            // 上屏线程换了（极少）就没有可比的线程 CPU 时钟，两项写「-」
+            const int same = cpu && g_sf.cpu && pthread_equal(self, g_sf.tid);
+            char on[24] = "-", off[24] = "-";
+            if (same) {
+                const uint64_t c = cpu - g_sf.cpu;
+                snprintf(on, sizeof on, "%.1f 毫秒", (double)c / 1e6);
+                snprintf(off, sizeof off, "%.1f 毫秒", gap > c ? (double)(gap - c) / 1e6 : 0.0);
+            }
+            uint64_t d[NVN_SF_N];
+            for (int i = 0; i < NVN_SF_N; i++) d[i] = be[i] - g_sf.be[i];
+            const double ms = (double)gap / 1e6;
+            snprintf(b, sizeof b, "慢帧：第 %llu 帧 间隔 %.1f 毫秒｜上屏线程 在 CPU 上 %s 不在 %s｜等围栏 %llu 次 %.1f 毫秒｜回放 %.1f 毫秒（%llu 笔、提交 %llu 次）"
+                     "｜取窗口图 %.1f 毫秒 交上屏 %.1f 毫秒｜建管线 绘制路径 %llu 条 %.1f 毫秒 预热 %llu 条 %.1f 毫秒 其中真编 %llu 条 %.1f 毫秒"
+                     "｜驱动缓存 取数据 %.1f 毫秒 起写盘 %llu 次 写盘中 %s",
+                     (unsigned long long)rp_frame(), ms,
+                     on, off,
+                     (unsigned long long)(wn - g_sf.wait_n), (double)(wns - g_sf.wait_ns) / 1e6,
+                     (double)ex / 1e6, (unsigned long long)draws, (unsigned long long)subs,
+                     acquire_ns == UINT64_MAX ? -1.0 : (double)acquire_ns / 1e6, present_ns == UINT64_MAX ? -1.0 : (double)present_ns / 1e6,
+                     (unsigned long long)d[NVN_SF_DRAW_N], (double)d[NVN_SF_DRAW_NS] / 1e6,
+                     (unsigned long long)d[NVN_SF_WARM_N], (double)d[NVN_SF_WARM_NS] / 1e6,
+                     (unsigned long long)d[NVN_SF_MISS_N], (double)d[NVN_SF_MISS_NS] / 1e6,
+                     (double)d[NVN_SF_PLC_GET_NS] / 1e6, (unsigned long long)d[NVN_SF_PLC_SAVES],
+                     be[NVN_SF_PLC_BUSY] || g_sf.be[NVN_SF_PLC_BUSY] ? "是" : "否");
+        }
+        // 玩家包要见到：有宿主日志（s2a_log_text）就只写它；nvn_plat_log 的普通行只在调试入口开着时进宿主日志，两个都写会在调试局里重一行
+        if (s2a_log_text) s2a_log_text(b); else nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b);
+    }
+    g_sf.cpu = cpu; g_sf.wait_ns = wns; g_sf.wait_n = wn; g_sf.tid = self; g_sf.have = 1;
+    memcpy(g_sf.be, be, sizeof be);
+}
+static void frame_gap_note(uint64_t acquire_ns, uint64_t present_ns) {
     uint64_t now = plat_now_ns(), d = g_gap_last ? now - g_gap_last : 0; g_gap_last = now;
     if (!d) return;
     int k = d < 29000000ull ? 0 : d < 37500000ull ? 1 : d < 46000000ull ? 2 : d < 54000000ull ? 3 : 4;
@@ -122,6 +172,7 @@ static void frame_gap_note(void) {
     static int was_hitch;
     const int hitch = rp_fr_perf_on();
     uint64_t ex = 0, dr = 0, sb = 0; rp_frame_take(&ex, &dr, &sb);   // 每帧都取（不清账时相邻两帧会累加，读数会虚高）
+    slowframe_note(d, ex, dr, sb, acquire_ns, present_ns);
     uint64_t fr[RP_FR_N];
     if (hitch || was_hitch) rp_fr_perf_take(fr);
     was_hitch = hitch;
@@ -198,6 +249,14 @@ static void on_shown_dup(void *ctx, const nvn_gpu_shown *sh) { (void)ctx; (void)
 //   补帧线程在没有新帧的时候按目标节奏把最近一帧再交一次（同一张图，画面不变），让系统看到目标帧率的上屏节奏，从而给够频率。
 //   交上屏和真帧共用 g_pmu（取窗口图 / 交上屏对同一个窗口必须串行）。补的那几次不回调、不计入我们自己的帧数。
 static int g_pump_ready; static uint64_t g_pump_last_ns; static int g_pump_hz = -1; static uint64_t g_pump_n;
+// GL 直通会话开 / NVN 回放会话关。只在会话开始时设一次：一个进程只有一种会话靠选择是进程级冻结保证（direct/selection.c 发布一次、
+//   同进程不能再选别的），所以这里不必处理「GL 会话与 NVN 回放会话同时在」。
+void rp_present_external_only(int on) {
+    pthread_mutex_lock(&g_pmu);
+    if (on) g_pump_hz = 0;      // 补帧线程会在另一条线程上重交上一帧：外部图入口必须是这条队列唯一的提交者
+    else if (!g_pump_hz) g_pump_hz = -1;   // 回到 NVN 回放会话：下次挂窗口照开关重读
+    pthread_mutex_unlock(&g_pmu);
+}
 static uint64_t pump_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static void *pump_main(void *arg) {
     (void)arg;
@@ -253,25 +312,34 @@ static void fseg_out(const char *line) { nvn_plat_log(NVN_PLAT_LOG_INFO, "presen
 
 // ---------- 诊断：池查找统计（开关 debug.s2a.pool_stats=1，缺省关；#1368 三档读数）----------
 // 每 1024 帧（上屏的帧边界，回放线程）打一行，会话收尾再打一行；开着时 0 值也打。行形态（nvn_plat_log：logcat + 宿主日志）：
-//   S2A_POOLSTATS v=1 why=frame|end frames=<开着以来的帧数> fast_hits=<n> memo_hits=<n> lookups=<n> span_index_hits=<n> exec_ns=<n> submits=<n>
+//   S2A_POOLSTATS v=2 why=frame|end frames=<开着以来的帧数> memo_hits=<n> lookups=<n> span_index_hits=<n> exec_ns=<n> submits=<n>
 // 各项口径（都是累计值，差分由离线算）：
-//   fast_hits       = rp_pool_fast_hits()：池查找「上次命中的池」快路命中（rp_entry.c 的计数，线程内）
+//   （v=2：去掉 fast_hits——池查找的全局快路 12-18 删了，它排在备忘后面、真机恒 0）
 //   memo_hits       = 线程内备忘命中（rp_pool_memo_stats 的 hits）
 //   lookups         = 池查找总次数（rp_pool_memo_stats 的 lookups：备忘开着时每次查找都先进备忘计一次；备忘关着时为 0）
 //   span_index_hits = 写跟踪取范围有序索引（#1133，nvn_dirty_span_stats）答的次数——这是另一张索引，不是池查找快路，单列不混
 //   exec_ns / submits = 开着以来最外层回放（每条提交的命令列表）的累计用时，与队列提交次数（rp_exec_totals 的差：与长帧日志同源，回放侧不另记）
+//   pool_nest / pool_part = 当前池表里嵌套（被别的池整段包住、只认外层池）/ 部分重叠（互不包含）的池数；pool_redirect = 内层池也盖住、改答外层池的锁内查找累计；
+//   pool_part_hit = 两个外层池都盖住同一段的锁内查找累计（rp_pool_overlap_stats，全进程累计，不是线程内）
+//   xo_res / xo_copy / xo_kb / xo_q / xo_both / xo_unk = 虚拟池跨段绑定（同一批字节两个对象，rp_buf_xobj_stats，全进程累计）：映射段自己的镜像被解析的次数 /
+//     从别的对象按 GPU 顺序拷来没落地写的次数与 KB / 查询因别的对象上的写判「有」的次数 / 两边都有在途写没拷 / 说不清按有算
 // 计数都是回放线程自己的（线程内）；收尾那一行用最后一帧的快照（收尾可能不在回放线程上跑）。
-static struct { int on; unsigned frames; uint64_t fast, memo_h, memo_l, span_h, ns0, sb0; } g_ps;
+static struct { int on; unsigned frames; uint64_t memo_h, memo_l, span_h, ns0, sb0; } g_ps;
 static void ps_snap(void) {
-    g_ps.fast = rp_pool_fast_hits();
     rp_pool_memo_stats(&g_ps.memo_h, &g_ps.memo_l);
     uint64_t xs = 0, xn = 0; nvn_dirty_span_stats(&g_ps.span_h, &xs, &xn);
 }
 static void ps_line(const char *why) {
     uint64_t ens = 0, en = 0; rp_exec_totals(&ens, &en); ens -= g_ps.ns0; en -= g_ps.sb0;
-    char b[320]; snprintf(b, sizeof b, "S2A_POOLSTATS v=1 why=%s frames=%u fast_hits=%llu memo_hits=%llu lookups=%llu span_index_hits=%llu exec_ns=%llu submits=%llu",
-                          why, g_ps.frames, (unsigned long long)g_ps.fast, (unsigned long long)g_ps.memo_h, (unsigned long long)g_ps.memo_l, (unsigned long long)g_ps.span_h,
-                          (unsigned long long)ens, (unsigned long long)en);
+    uint64_t ov[6]; rp_pool_overlap_stats(ov);
+    uint64_t xo[6]; rp_buf_xobj_stats(xo);
+    char b[512]; snprintf(b, sizeof b, "S2A_POOLSTATS v=2 why=%s frames=%u memo_hits=%llu lookups=%llu span_index_hits=%llu exec_ns=%llu submits=%llu"
+                          " pool_nest=%llu pool_part=%llu pool_redirect=%llu pool_part_hit=%llu"
+                          " xo_res=%llu xo_copy=%llu xo_kb=%llu xo_q=%llu xo_both=%llu xo_unk=%llu",
+                          why, g_ps.frames, (unsigned long long)g_ps.memo_h, (unsigned long long)g_ps.memo_l, (unsigned long long)g_ps.span_h,
+                          (unsigned long long)ens, (unsigned long long)en,
+                          (unsigned long long)ov[0], (unsigned long long)ov[2], (unsigned long long)ov[4], (unsigned long long)ov[5],
+                          (unsigned long long)xo[0], (unsigned long long)xo[1], (unsigned long long)xo[2], (unsigned long long)xo[3], (unsigned long long)xo[4], (unsigned long long)xo[5]);
     nvn_plat_log(NVN_PLAT_LOG_INFO, "poolstats", b);
 }
 void rp_pool_stats_frame(void) {
@@ -289,29 +357,22 @@ void rp_pool_stats_end(void) {
     ps_line("end");
     g_ps.on = 0;
 }
-// 弱链接[replay]：nvn_gpu_pass_store_take
 void nvn_gpu_pass_store_take(uint64_t out[12]) __attribute__((weak));   // 后端推迟定存储（backend_vulkan.c）的读数，取走即清零；各项含义见该函数
-// 弱链接[replay]：nvn_gpu_thin_take
 void nvn_gpu_thin_take(uint64_t out[12]) __attribute__((weak));   // 后端薄通道（backend_vulkan.c「薄通道」）的读数，取走即清零；各项含义见该函数
 // 后端回写暂存自动选择（android/native/nvn/backend_vulkan_land_auto.inc）：每次上屏交一次取图 / 上屏耗时与累计绘制笔数；没有这个后端的平台地址为空就不调。
-// 弱链接[replay]：nvn_gpu_land_auto_present
 void nvn_gpu_land_auto_present(uint64_t now, uint64_t acquire, uint64_t present, uint64_t draws, int target, double period_s) __attribute__((weak));
 // 逐帧帧日志（android/native/nvn/nvn_vk_frame_log.c，debug.s2a.frame_log，缺省关；#1501 D①）：成功上屏记一条，带取图 / 交上屏的 CPU 耗时。
 //   原先只有旧层（mtl_vk_shim.c）在上屏点调，新回放层这里不调，nvk 直连下帧日志整份是空的。
 //   弱引用：回放核心宿主单测与鸿蒙不链帧日志，地址为空就不调；开关关着时函数里只判一次缓存标志。
-// 弱链接[replay]：s2a_frame_log_present_timed
 void s2a_frame_log_present_timed(uint64_t acquire_ns, uint64_t present_ns) __attribute__((weak));
 // ADPF 帧负载上报（android/native/adpf_hint.c；原先只接在旧层 mtl_vk_shim.c，缺省的新回放层构建不编它，CPU 调度器一直拿不到帧负载）：
 //   上一次出图返回标记生产起点。这次出图前更新目标，接受呈现后按同一帧号登记 CPU 工作。
 //   图形会话等对应呈现段 GPU 完成才上报端到端工作。没有显示面时关会话。
 //   序号独立计（不借票号：票号在出图锁里发，ADPF 不该在出图锁里调）。弱引用：回放核心宿主单测与鸿蒙不链 ADPF，地址为空就不调。
-// 弱链接[replay]：s2a_adpf_work_begin
+void s2a_gpu_turbo_present(uint64_t period_ns) __attribute__((weak));
 void s2a_adpf_work_begin(uint64_t seq) __attribute__((weak));
-// 弱链接[replay]：s2a_adpf_frame_end
 void s2a_adpf_frame_end(int64_t target_ns, uint64_t seq) __attribute__((weak));
-// 弱链接[replay]：s2a_adpf_present_result
 void s2a_adpf_present_result(uint64_t seq, int accepted) __attribute__((weak));
-// 弱链接[replay]：s2a_adpf_invisible
 void s2a_adpf_invisible(void) __attribute__((weak));
 static _Atomic uint64_t g_adpf_seq;
 static void tex_fold_log_window(void) {
@@ -357,10 +418,43 @@ static void tex_fold_log_window(void) {
 #if defined(__ANDROID__)
 int s2a_android_set_thread_nice(int nice_value) __attribute__((weak));
 #endif
-static uint64_t present_impl(const tex_t *t, double period_s, const int crop[4], int *accepted);
-// 弱链接[replay]：nvk_warm_gate_wait（android/native/nvn/nvn_warm.c，首次预热：贵的计算管线建完再出第一帧；放行后只读一个标志）
+// B′ GL 直通的外部图（rp_present_external）：源不是回放核心的贴图，而是后端导入的平台原生缓冲视图；同步 fd 交给后端合成段
+struct rp_ext_src { nvn_gpu_view view; uint32_t w, h; int wait_fd; int *done_fd; };
+static uint64_t present_impl(const tex_t *t, struct rp_ext_src *x, double period_s, const int crop[4], int *accepted);
+// 弱引用 nvn_gpu_present_ext_sync（安卓 / 鸿蒙 Vulkan 后端有；没有的后端外部图入口在主机上等 fd）
+void nvn_gpu_present_ext_sync(nvn_gpu_surface s, int wait_fd, int want_done) __attribute__((weak));
+int nvn_gpu_present_ext_done_fd(nvn_gpu_surface s) __attribute__((weak));
+// 唯一提交者：GL 会话里回放与首用推断线程都不起，外部图入口是唯一往上屏交帧的；两条入口在同一进程里都交过帧 = 接线错了
+static _Atomic uint64_t g_src_tex_n, g_src_ext_n;
+static void sole_submitter_check(int ext) {
+    const uint64_t other = atomic_load_explicit(ext ? &g_src_tex_n : &g_src_ext_n, memory_order_relaxed);
+    if (!other) return;
+    static int warned; if (!warned++) nvn_plat_log(NVN_PLAT_LOG_RED, "present", ext ? "外部图入口与回放上屏在同一会话里都交了帧（GL 会话里回放不该起）" :
+                                                                          "回放上屏与外部图入口在同一会话里都交了帧（GL 会话里回放不该起）");
+    assert(!"present: 外部图入口与回放上屏混用");
+}
+static void fd_wait_close(int fd) {   // 后端不收同步 fd 时：主机上等它发出（可读）再交帧，上限 2 秒；不跳过等待
+    struct pollfd p = {.fd = fd, .events = POLLIN}; int r;
+    do r = poll(&p, 1, 2000); while (r < 0 && errno == EINTR);
+    close(fd);
+}
+static uint64_t present_front(const tex_t *t, struct rp_ext_src *x, double period_s, const int crop[4]);
+// 弱引用 nvk_warm_gate_wait（android/native/nvn/nvn_warm.c，首次预热：贵的计算管线建完再出第一帧；放行后只读一个标志）
 void nvk_warm_gate_wait(void) __attribute__((weak));
 uint64_t nvn_be_present(const tex_t *t, double period_s, const int crop[4]) {
+    atomic_fetch_add_explicit(&g_src_tex_n, 1, memory_order_relaxed); sole_submitter_check(0);
+    return present_front(t, NULL, period_s, crop);
+}
+uint64_t rp_present_external(nvn_gpu_view v, uint32_t w, uint32_t h, int wait_fd, int *done_fd, double period_s) {
+    if (done_fd) *done_fd = -1;
+    atomic_fetch_add_explicit(&g_src_ext_n, 1, memory_order_relaxed); sole_submitter_check(1);
+    if (wait_fd >= 0 && !nvn_gpu_present_ext_sync) { fd_wait_close(wait_fd); wait_fd = -1; }
+    struct rp_ext_src x = {v, w, h, wait_fd, done_fd};
+    const uint64_t r = present_front(NULL, &x, period_s, NULL);
+    if (x.wait_fd >= 0) close(x.wait_fd);   // 没走到交给后端（无窗口 / 取图失败）：这帧没读外部图，fd 直接放掉
+    return r;
+}
+static uint64_t present_front(const tex_t *t, struct rp_ext_src *x, double period_s, const int crop[4]) {
     // 首次预热的首帧等待放在这里最前面、不持任何锁。原先在后端 nvn_gpu_present 里等，那时 present_impl_ 正握着 g_pmu，
     //   宿主页面每 250 毫秒取一次上屏计数（rp_present_stats 要 g_pmu）就卡住，整个 ArkTS 主线程冻在等待前那一帧：
     //   加载页不动、「先开始玩」点不了（11-30 真机：首帧前等 11.7 秒，进度条从 +3 到 +17 秒一动不动）
@@ -373,28 +467,27 @@ uint64_t nvn_be_present(const tex_t *t, double period_s, const int crop[4]) {
     const uint64_t seq = atomic_load_explicit(&g_adpf_seq, memory_order_relaxed);
     if (!surf) { if (s2a_adpf_invisible) s2a_adpf_invisible(); }
     else if (seq && s2a_adpf_frame_end) {
-        // 弱链接[replay]：s2a_idle_is_active（android/native/idle_pace.c；单测与其它平台不链它）
+        // 弱引用 s2a_idle_is_active（android/native/idle_pace.c；单测与其它平台不链它）
         extern int s2a_idle_is_active(void) __attribute__((weak));
         const double eff_period = (s2a_idle_is_active && s2a_idle_is_active() && period_s < 0.030) ? (1.0 / 30.0) : period_s;
         const double ns = eff_period * 1e9;
         s2a_adpf_frame_end(ns > 0 && ns < 9.0e18 ? (int64_t)ns : 0, seq);
     }
     int accepted = 0;
-    const uint64_t ticket = present_impl(t, period_s, crop, &accepted);
+    const uint64_t ticket = present_impl(t, x, period_s, crop, &accepted);
     if (surf && seq && s2a_adpf_present_result) s2a_adpf_present_result(seq, accepted);
-    // 弱链接[replay]：s2a_idle_pace_after_present（同上）
+    // 弱引用 s2a_idle_pace_after_present（同上）
     { extern void s2a_idle_pace_after_present(double) __attribute__((weak)); if (surf && s2a_idle_pace_after_present) s2a_idle_pace_after_present(period_s); }
     const uint64_t next = atomic_fetch_add_explicit(&g_adpf_seq, 1, memory_order_relaxed) + 1;
     if (surf && s2a_adpf_work_begin) s2a_adpf_work_begin(next);
     return ticket;
 }
-static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4], int *accepted);
-static uint64_t present_impl(const tex_t *t, double period_s, const int crop[4], int *accepted) {
-    static long n; RP_TC("s2a.frame", ++n); RP_TB("s2a:present"); uint64_t r = present_impl_(t, period_s, crop, accepted); RP_TE(); return r;
+static uint64_t present_impl_(const tex_t *t, struct rp_ext_src *x, double period_s, const int crop[4], int *accepted);
+static uint64_t present_impl(const tex_t *t, struct rp_ext_src *x, double period_s, const int crop[4], int *accepted) {
+    static long n; RP_TC("s2a.frame", ++n); RP_TB("s2a:present"); uint64_t r = present_impl_(t, x, period_s, crop, accepted); RP_TE(); return r;
 }
-// 弱链接[replay]：rp_tex_pre_frame_end
 void rp_tex_pre_frame_end(void) __attribute__((weak));
-static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4], int *accepted) {   // period_s：交给回写暂存自动选择（nvn_gpu_land_auto_present）
+static uint64_t present_impl_(const tex_t *t, struct rp_ext_src *x, double period_s, const int crop[4], int *accepted) {   // period_s：交给回写暂存自动选择（nvn_gpu_land_auto_present）
     const int perf_diag = rp_perf_refresh();
     rp_pool_stats_frame();   // 池统计（开关 pool_stats；关着每帧只读一次开关，回放与池查找路径不动）
     rp_tm_frame_end();   // 一帧结束：刚结束的是采样帧就记一帧，再定下一帧要不要逐步计时（分时抽样，#1103）
@@ -403,17 +496,19 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
     uint64_t ticket = ++g_ticket; double zero = 0;
     __atomic_store(&g_shown[ticket % PT_RING], &zero, __ATOMIC_RELEASE);
     nvn_gpu_shown drop = {ticket, NVN_GPU_SHOWN_DROPPED, 0};
+    const void *site = t ? (const void *)t : x ? (const void *)x->view : NULL;   // 未接计数的出处：回放贴图 / 外部图视图
     // 没有窗口（切后台把窗口收了；回前台新窗口已交给渲染线程、下一次上屏才接上）：丢掉这一帧、照常回票号。这是窗口生命周期里的正常状态，不是没接的功能：
     //   不记「未接」、不报红，打一行普通日志（首帧，之后每 600 帧一行）。026f024f8 U7：存档冻在出图前、回前台一放开就出图，比接窗口早 13 毫秒
-    if (!g_surf || !t) {
-        on_shown(NULL, &drop); g_n_dropped++; const uint64_t nw = t ? ++g_n_nowin : 0; pthread_mutex_unlock(&g_pmu);
+    if (!g_surf || (!t && !(x && x->view))) {
+        on_shown(NULL, &drop); g_n_dropped++; const uint64_t nw = site ? ++g_n_nowin : 0; pthread_mutex_unlock(&g_pmu);
         if (nw == 1 || (nw && nw % 600 == 0)) {
             char b[200]; snprintf(b, sizeof b, "没有窗口可上屏（切后台 / 回前台窗口还没接上），丢掉这一帧（本局累计 %llu 帧）", (unsigned long long)nw);
             nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b);
         }
         return ticket;
     }
-    nvn_gpu_view v = rp_present_view(t);   // 上屏视图不走可淘汰缓存：iOS present 直接拿贴图对象
+    nvn_gpu_view v = t ? rp_present_view(t) : x->view;   // 上屏视图不走可淘汰缓存：iOS present 直接拿贴图对象；外部图的视图归调用方
+    const uint32_t src_w = t ? t->d.width : x->w, src_h = t ? t->d.height : x->h;
     if (!v) { on_shown(NULL, &drop); g_n_dropped++; pthread_mutex_unlock(&g_pmu); return ticket; }
     nvn_gpu_err err = {0}; nvn_gpu_drawable dr; nvn_gpu_rc r = {NVN_GPU_OK};
     struct timespec a0, a1; clock_gettime(CLOCK_MONOTONIC, &a0);
@@ -430,12 +525,12 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
         pthread_mutex_unlock(&g_pmu);
         if (r.code == NVN_GPU_E_DEVICE) {
             // 设备丢失：之后每帧都取不到图。不能和「没空闲图」一样悄悄丢——首次与 2 的幂次报红、带累计帧数，计数进未接表（present / device_lost）
-            uint64_t k = nvn_unimpl("present", "device_lost", t);
+            uint64_t k = nvn_unimpl("present", "device_lost", site);
             if (k && !(k & (k - 1))) {
                 char b[320]; snprintf(b, sizeof b, "设备已丢失，本帧不上屏（累计第 %llu 帧）：%s", (unsigned long long)k, err.why);
                 nvn_plat_log(NVN_PLAT_LOG_RED, "present", b);
             }
-        } else if (r.code != NVN_GPU_E_TIMEOUT && nvn_unimpl("present", "acquire_failed", t) == 1) nvn_plat_log(NVN_PLAT_LOG_RED, "present", err.why);
+        } else if (r.code != NVN_GPU_E_TIMEOUT && nvn_unimpl("present", "acquire_failed", site) == 1) nvn_plat_log(NVN_PLAT_LOG_RED, "present", err.why);
         return ticket;
     }
     { extern uint64_t g_rp_present_fence, g_rp_present_prev_fence; extern uint64_t nvn_be_last_fence(void);
@@ -446,16 +541,16 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
     d.src = v; d.filter = 1;
     // 窗口原点在左下（NVN 默认）时窗口图是自下而上存的：呈现时翻过来。裁剪按存储的行号给，不用换算
     d.flip_y = (uint8_t)(rp_present_lower_left() != 0);   // 被上屏窗口建时的原点（rp_entry.c）
-    int c[4]; int fit = pf_crop_fit(crop, t->d.width, t->d.height, c);
+    int c[4]; int fit = pf_crop_fit(crop, src_w, src_h, c);
     if (fit >= 0) memcpy(d.crop, c, sizeof c);   // 非法裁剪：按整张显示
-    double cw = d.crop[2] > 0 ? (double)d.crop[2] : (double)t->d.width, ch = d.crop[3] > 0 ? (double)d.crop[3] : (double)t->d.height;
+    double cw = d.crop[2] > 0 ? (double)d.crop[2] : (double)src_w, ch = d.crop[3] > 0 ? (double)d.crop[3] : (double)src_h;
     // 社区满屏补丁开着（自适应画幅 / 定画幅变体）：游戏按补丁画幅画世界、出的仍是 16:9 尺寸的图，按补丁画幅拉满（同 Metal 上屏 nvn_mtl.m present_blit）；
     //   这时画面本就按屏幕比例画好，不再走下面的显示层铺满选项
     const double ca = s2a_cpatch_present_aspect ? s2a_cpatch_present_aspect() : 0;
     pf_vp vp = ca > 0 ? pf_viewport(dr.w, dr.h, ca, 1) : pf_viewport(dr.w, dr.h, cw, ch);
     // 游戏这一帧的画面矩形（铺满方式裁之前；游戏没给裁剪 = 整张），交给宿主把触点换回游戏坐标
     const int32_t game_rect[4] = {d.crop[2] > 0 ? d.crop[0] : 0, d.crop[3] > 0 ? d.crop[1] : 0, (int32_t)cw, (int32_t)ch};
-    if (!(ca > 0)) {   // 铺满方式（nvk_present_fill，缺省 0 = 等比加黑边，与改前相同）：1 = 拉伸到整屏（画面与屏的比例差 ≤ 15% 才拉）；
+    if (!(ca > 0)) {   // 铺满方式（nvk_present_fill，缺省 0 = 等比加黑边，与改前相同）：1 = 拉伸到整屏（不论比例差多少，玩家选了就拉满）；
         //   2 = 等比放大、裁掉多出的边（窄屏裁左右、宽屏裁上下，角上的界面可能被裁；比例差 1%–30% 才裁）。
         //   这是显示层的选项：游戏自己没有按屏幕比例出图时用，不改游戏的出图尺寸。矩形怎么算见 nvn_present_fit.h pf_fill。
         static int fill = -1; static unsigned tick;
@@ -470,7 +565,6 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
     if (d.dst[1] + d.dst[3] > (int32_t)dr.h) d.dst[3] = (int32_t)dr.h - d.dst[1];
     {   // 宿主触屏（可选，弱符号；没有的宿主为空）：画面最终摆在交换链图的哪个矩形、显示的是游戏画面的哪一块。
         //   宿主拿它把窗口里的点换算成游戏触点，与上屏同一套算式，不另算一遍（铺满方式 1 / 2、加黑边都随它）
-        // 弱链接[replay]：s2a_present_placed
         extern void s2a_present_placed(const int32_t dst[4], uint32_t target_w, uint32_t target_h,
                                        const int32_t game_rect[4], const int32_t shown_rect[4]) __attribute__((weak));
         if (s2a_present_placed) {
@@ -481,7 +575,9 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
     }
     uint64_t present_ns;
     { struct timespec p0, p1; clock_gettime(CLOCK_MONOTONIC, &p0);
+      if (x && nvn_gpu_present_ext_sync) { nvn_gpu_present_ext_sync(g_surf, x->wait_fd, x->done_fd != NULL); x->wait_fd = -1; }   // fd 归后端
       r = nvn_gpu_present(g_surf, &dr, &d, ticket, on_shown, NULL, &err);
+      if (x && x->done_fd && nvn_gpu_present_ext_done_fd) *x->done_fd = nvn_gpu_present_ext_done_fd(g_surf);
       clock_gettime(CLOCK_MONOTONIC, &p1); present_ns = (uint64_t)(p1.tv_sec - p0.tv_sec) * 1000000000ull + (uint64_t)p1.tv_nsec - (uint64_t)p0.tv_nsec; rp_perf_add(RP_PERF_PRESENT_NS, present_ns); }
     {   // 判别实验（debug.s2a.nvk_diag_present_dup，缺省 0）：同一张图再多交 N 次上屏。只用来看系统的游戏调度是不是按「看到的上屏次数」猜目标帧率；
         // 多交的不回调、不计入我们自己的帧数（「分时」那行的帧率仍是真帧率），但系统和帧率角标看到的是 (1+N) 倍。
@@ -493,9 +589,14 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
         }
     }
     if (g_pump_hz > 0 && nvn_gpu_ok(r)) { g_pump_ready = 1; g_pump_last_ns = pump_now(); }   // 后端已顺手留底（持 g_pmu）
-    nvn_gpu_view_release(v);   // 录完就放：后端段按引用保活到段完成
+    if (t) nvn_gpu_view_release(v);   // 录完就放：后端段按引用保活到段完成（外部图的视图归调用方，不在这里放）
     if (nvn_gpu_ok(r)) {
         *accepted = 1;
+        // 主呈现每次成功只登记一次。首帧没有 ADPF 序号，诊断复制帧不计。
+        if (s2a_gpu_turbo_present) {
+            double ns = period_s * 1e9;
+            s2a_gpu_turbo_present(ns > 0 && ns < 9.0e18 ? (uint64_t)(ns + 0.5) : 0);
+        }
         if (s2a_direct_diag_frame) s2a_direct_diag_frame();
         if (s2a_frame_log_present_timed) s2a_frame_log_present_timed(acquire_ns, present_ns);
         if (rp_shader_live_compile_take) {
@@ -546,8 +647,8 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
                 uint64_t fr = g_n_shown + 1 - n_last; double sec = (double)(now - t_last) / 1e9, f = fr ? (double)fr : 1.0;
                 const double fs = pf[RP_PERF_TM_FRAMES] ? (double)pf[RP_PERF_TM_FRAMES] : 1.0;   // 逐步计时那几项只在采样帧里计：按计时过的帧数求每帧值（#1103）
                 // b 也给下面「分时（通道，每帧）」用：那一行格式串就有 600 多字节、填数后最坏约 770，原来 768 时行尾的结束原因分账被截
-                char b[1024]; snprintf(b, sizeof b, "分时：%.1f 秒上屏 %llu 帧（每秒 %.1f）；每帧：绘制 %.0f 笔、队列提交 %.1f 次共 %.1f 毫秒（其中交后端 %.1f）、等围栏 %.1f 次共 %.1f 毫秒（其中等同步 %.1f 次 %.1f 毫秒、Finish %.1f 次 %.1f 毫秒）；段从提交到完成平均 %.1f 毫秒；回放分三段：开段 %.1f / 回放 %.1f / 收尾 %.1f 毫秒、等已完成 %.1f 次、没真等 %.1f 次；GPU 忙 %.1f 毫秒；通道 %.1f 个、交上屏 %.1f 毫秒",
-                                      sec, (unsigned long long)fr, (double)fr / sec, (double)(nd - d_last) / f, (double)pf[RP_PERF_SUBS] / f, (double)pf[RP_PERF_SUBMIT_NS] / 1e6 / f, (double)pf[RP_PERF_COMMIT_NS] / 1e6 / f,
+                char b[1024]; snprintf(b, sizeof b, "分时：%.1f 秒上屏 %llu 帧；每帧：绘制 %.0f 笔、队列提交 %.1f 次共 %.1f 毫秒（其中交后端 %.1f）、等围栏 %.1f 次共 %.1f 毫秒（其中等同步 %.1f 次 %.1f 毫秒、Finish %.1f 次 %.1f 毫秒）；段从提交到完成平均 %.1f 毫秒；回放分三段：开段 %.1f / 回放 %.1f / 收尾 %.1f 毫秒、等已完成 %.1f 次、没真等 %.1f 次；GPU 忙 %.1f 毫秒；通道 %.1f 个、交上屏 %.1f 毫秒",
+                                      sec, (unsigned long long)fr, (double)(nd - d_last) / f, (double)pf[RP_PERF_SUBS] / f, (double)pf[RP_PERF_SUBMIT_NS] / 1e6 / f, (double)pf[RP_PERF_COMMIT_NS] / 1e6 / f,
                                       (double)(pf[RP_PERF_WAIT_N] + pf[RP_PERF_WAIT_FIN_N]) / f, (double)(pf[RP_PERF_WAIT_NS] + pf[RP_PERF_WAIT_FIN_NS]) / 1e6 / f,
                                       (double)pf[RP_PERF_WAIT_N] / f, (double)pf[RP_PERF_WAIT_NS] / 1e6 / f,
                                       (double)pf[RP_PERF_WAIT_FIN_N] / f, (double)pf[RP_PERF_WAIT_FIN_NS] / 1e6 / f,
@@ -610,8 +711,6 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
                   nvn_plat_log(NVN_PLAT_LOG_INFO, "present", lb); }
                 nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b);
                 {   // 游戏发的丢弃（前端计数，弱符号：单测不链前端时不打）
-                    // 弱链接[replay]：g_nvn_discard_col
-                    // 弱链接[replay]：g_nvn_discard_ds
                     extern uint64_t g_nvn_discard_col __attribute__((weak)), g_nvn_discard_ds __attribute__((weak));
                     static uint64_t dc0, dd0;
                     if (&g_nvn_discard_col && &g_nvn_discard_ds) {
@@ -624,8 +723,14 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
                              (unsigned long long)pf[RP_PERF_SPLIT_RESERVED], (unsigned long long)pf[RP_PERF_SUB_MID_EXHAUSTED]);
                     nvn_plat_log(NVN_PLAT_LOG_INFO, "present", msg);
                 }
-                { char sb[300]; const double cut_long = (double)pf[RP_PERF_P_CUT_LONG] / f, cut_idle = (double)pf[RP_PERF_SPLIT_PASS] / f;
-                  snprintf(sb, sizeof sb, "分时（交段）：显卡空着时提早交 %.1f 段/帧（nvk_split_idle）、通道中间交 %.1f 段/帧（长遍 %.1f、空等 %.1f；因反馈快照没交 %.1f 次）；显卡空等（CPU 侧估计）每帧：等游戏 %.1f、等回放 %.1f、交后端 %.1f 毫秒", (double)pf[RP_PERF_SPLIT_IDLE] / f, cut_long + cut_idle, cut_long, cut_idle, (double)pf[RP_PERF_SPLIT_PASS_FB] / f, (double)pf[RP_PERF_IDLE_GAME_NS] / 1e6 / f, (double)pf[RP_PERF_IDLE_REPLAY_NS] / 1e6 / f, (double)pf[RP_PERF_IDLE_SUBMIT_NS] / 1e6 / f); nvn_plat_log(NVN_PLAT_LOG_INFO, "present", sb); }
+                { char sb[512]; const double cut_long = (double)pf[RP_PERF_P_CUT_LONG] / f, cut_idle = (double)pf[RP_PERF_SPLIT_PASS] / f;
+                  snprintf(sb, sizeof sb, "分时（交段）：显卡空着时提早交 %.1f 段/帧（nvk_split_idle）、通道中间交 %.1f 段/帧（长遍 %.1f、空等 %.1f；被后端挡住 %.1f 次（借快照 %.1f / 变换反馈 %.1f / 其他 %.1f；形状 %.1f / 上限 %.1f / 中间值 %.1f））；显卡空等（CPU 侧估计）每帧：等游戏 %.1f、等回放 %.1f、交后端 %.1f 毫秒",
+                           (double)pf[RP_PERF_SPLIT_IDLE] / f, cut_long + cut_idle, cut_long, cut_idle, (double)pf[RP_PERF_SPLIT_PASS_FB] / f,
+                           (double)pf[RP_PERF_SPLIT_PASS_BLK_FB] / f, (double)pf[RP_PERF_SPLIT_PASS_BLK_XFB] / f,
+                           (double)pf[RP_PERF_SPLIT_PASS_BLK_OTHER] / f,
+                           (double)pf[RP_PERF_SPLIT_PASS_BLK_SHAPE] / f, (double)pf[RP_PERF_SPLIT_PASS_BLK_CAP] / f,
+                           (double)pf[RP_PERF_SPLIT_PASS_BLK_MID] / f,
+                           (double)pf[RP_PERF_IDLE_GAME_NS] / 1e6 / f, (double)pf[RP_PERF_IDLE_REPLAY_NS] / 1e6 / f, (double)pf[RP_PERF_IDLE_SUBMIT_NS] / 1e6 / f); nvn_plat_log(NVN_PLAT_LOG_INFO, "present", sb); }
                 {   // 抽样说明（另起一行、不改原有各行的格式）：绘制各步 / 开通道细分 / 贴图解析的等锁与持锁三处按计时过的帧数求每帧值（#1103）
                     char tb[260]; snprintf(tb, sizeof tb, "分时（计时抽样）：每 %u 帧（最长隔 1 秒）完整计 1 帧，本窗口计了 %llu 帧；绘制各步、开通道细分、贴图解析的等锁与持锁按计时的帧数求每帧毫秒（nvk_tm_full=1 每帧都计）",
                                            rp_tm_stride(), (unsigned long long)pf[RP_PERF_TM_FRAMES]);
@@ -667,10 +772,10 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
                     nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b); }
                 if (nvn_gpu_thin_take) {   // 薄通道（常开计数）：a 空通道整段不开（nvk_thin_empty）；b 挂起清除单独落地的原因、纯清除通道改通道外清（nvk_thin_clear）；c 第一笔整片盖满的颜色不载入（nvk_thin_fs）
                     uint64_t q[12] = {0}; nvn_gpu_thin_take(q);
-                    snprintf(b, sizeof b, "分时（薄通道，每帧）：空通道不开 %.1f 段（省掉载入 %.1f 面、保存 %.1f 面，共 %.0f KB）；挂起清除单独落地 %.1f 组（提交收尾 %.1f、通道外操作 %.1f、被读 %.1f、换到别名目标 %.1f、挂起表满 %.1f），其中改通道外清 %.1f 个（省掉白载入 %.1f 面）；第一笔整片盖满的颜色不载入 %.1f 面 %.0f KB（候选笔 %.1f：状态不行 %.1f、位置判不出 %.1f、没盖满 %.1f）",
+                    snprintf(b, sizeof b, "分时（薄通道，每帧）：空通道不开 %.1f 段（省掉载入 %.1f 面、保存 %.1f 面，共 %.0f KB）；挂起清除单独落地 %.1f 组（提交收尾 %.1f、通道外操作 %.1f、被读 %.1f、换到别名目标 %.1f、挂起表满 %.1f；通道外操作按资源放过 %.1f），其中改通道外清 %.1f 个（省掉白载入 %.1f 面）；第一笔整片盖满的颜色不载入 %.1f 面 %.0f KB（候选笔 %.1f：状态不行 %.1f、位置判不出 %.1f、没盖满 %.1f）",
                              (double)q[0] / f, (double)q[1] / f, (double)q[2] / f, (double)q[3] / f,
                              (double)(pf[RP_PERF_P_LAND_SUBMIT] + pf[RP_PERF_P_LAND_OUT] + pf[RP_PERF_P_LAND_READ] + pf[RP_PERF_P_LAND_ALIAS] + pf[RP_PERF_P_LAND_FULL]) / f,
-                             (double)pf[RP_PERF_P_LAND_SUBMIT] / f, (double)pf[RP_PERF_P_LAND_OUT] / f, (double)pf[RP_PERF_P_LAND_READ] / f, (double)pf[RP_PERF_P_LAND_ALIAS] / f, (double)pf[RP_PERF_P_LAND_FULL] / f,
+                             (double)pf[RP_PERF_P_LAND_SUBMIT] / f, (double)pf[RP_PERF_P_LAND_OUT] / f, (double)pf[RP_PERF_P_LAND_READ] / f, (double)pf[RP_PERF_P_LAND_ALIAS] / f, (double)pf[RP_PERF_P_LAND_FULL] / f, (double)pf[RP_PERF_P_LAND_SPARED] / f,
                              (double)pf[RP_PERF_P_THIN_CLR] / f, (double)pf[RP_PERF_P_THIN_CLR_LOADS] / f,
                              (double)q[8] / f, (double)q[9] / f, (double)q[4] / f, (double)q[5] / f, (double)q[6] / f, (double)q[7] / f);
                     nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b); }
@@ -790,9 +895,17 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
         }
         rp_sync_lag_present();   // 开关 nvk_sync_lag=3：补一次「本帧只放行一次同步等待」的额度
         rp_lrw_present();        // 开关 nvk_lwb_readwait：每 600 帧一行读数（缺省关直接返回）
-        frame_gap_note();
+        frame_gap_note(acquire_ns, present_ns);
         rp_capture_on_present(g_n_shown + 1);   // 调试开关 nvk_capture_frame：缺省关，先读开关就返回
-        if (!g_n_shown++ || g_n_shown % 600 == 0) {   // 首帧一行，之后每 600 帧一行
+#if defined(__ANDROID__) || defined(__OHOS__)
+        s2a_present_fps_note(S2A_PRESENT_NVN);   // 上屏帧率行：与浮层计数 g_n_shown（rp_present_stats）同一处记
+#endif
+        const int log_now = !g_n_shown++ || g_n_shown % 600 == 0;   // 首帧一行，之后每 600 帧一行
+        if (log_now && !t) {   // 外部图：回放贴图的诊断不适用
+            char b[200]; snprintf(b, sizeof b, "第 %llu 帧已交给呈现：外部图 %ux%u → 屏 %ux%u 的 %d,%d %dx%d（丢 %llu）",
+                                  (unsigned long long)g_n_shown, src_w, src_h, dr.w, dr.h, d.dst[0], d.dst[1], d.dst[2], d.dst[3], (unsigned long long)g_n_dropped);
+            nvn_plat_log(NVN_PLAT_LOG_INFO, "present", b);
+        } else if (log_now) {
             uint64_t nd = 0, ns = 0; rp_draw_stats(&nd, &ns);
             char b[300]; snprintf(b, sizeof b, "第 %llu 帧已交给呈现：源 #%llu（格式 %#x，%s）%ux%u 裁剪 %d,%d %dx%d → 屏 %ux%u 的 %d,%d %dx%d（丢 %llu）；累计绘制 %llu 笔、跳过 %llu 笔", (unsigned long long)g_n_shown,
                                   (unsigned long long)t->serial, (unsigned)t->d.format, nvn_be_tex_gpu_owned(t->serial) == 1 ? "GPU 写过" : "GPU 没写过", t->d.width, t->d.height, d.crop[0], d.crop[1], d.crop[2], d.crop[3], dr.w, dr.h, d.dst[0], d.dst[1], d.dst[2], d.dst[3], (unsigned long long)g_n_dropped,
@@ -813,7 +926,7 @@ static uint64_t present_impl_(const tex_t *t, double period_s, const int crop[4]
         }
     } else g_n_dropped++;
     pthread_mutex_unlock(&g_pmu);
-    if (!nvn_gpu_ok(r) && r.code != NVN_GPU_E_OUTDATED && nvn_unimpl("present", "present_failed", t) == 1) nvn_plat_log(NVN_PLAT_LOG_RED, "present", err.why);
+    if (!nvn_gpu_ok(r) && r.code != NVN_GPU_E_OUTDATED && nvn_unimpl("present", "present_failed", site) == 1) nvn_plat_log(NVN_PLAT_LOG_RED, "present", err.why);
     return ticket;
 }
 void nvn_be_present_wait(uint64_t ticket) { (void)ticket; }   // 上屏在调用线程上同步做完，返回时已交给后端
@@ -851,5 +964,7 @@ void rp_present_tc_take(uint64_t out[4]) {
 }
 void rp_present_stats(uint64_t *shown, uint64_t *dropped) { pthread_mutex_lock(&g_pmu); if (shown) *shown = g_n_shown; if (dropped) *dropped = g_n_dropped; pthread_mutex_unlock(&g_pmu); }
 void rp_present_reset(void) { atomic_store(&g_adpf_seq, 0);
+    atomic_store(&g_src_tex_n, 0); atomic_store(&g_src_ext_n, 0);   // 唯一提交者按会话算
+    g_gap_last = 0; memset(&g_sf, 0, sizeof g_sf);   // 新会话：头一帧不与上一局最后一帧算间隔，慢帧行数重新数
     pthread_mutex_lock(&g_tc_mu); g_tc_have = 0; g_tc_wall = g_tc_cpu = g_tc_n = g_tc_cross = 0; pthread_mutex_unlock(&g_tc_mu);   // 新会话不与上一局的最后一次上屏配对
     pthread_mutex_lock(&g_pmu); g_surf = NULL; g_hz = 0; g_ticket = 0; g_n_shown = g_n_dropped = g_n_nowin = 0; g_mp_bd_init = 0; memset(g_shown, 0, sizeof g_shown); memset(&g_fseg, 0, sizeof g_fseg); pthread_mutex_unlock(&g_pmu); }

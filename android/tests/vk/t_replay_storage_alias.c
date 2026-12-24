@@ -5,21 +5,19 @@
 #include "rp_exec.h"
 #include "rp_res.h"
 #include "replay_pre_cmd_fixture.h"
-void rp_draw_stats(uint64_t *draws, uint64_t *skips) { if (draws) *draws = 0; if (skips) *skips = 0; }   // rp_res.c 的写时间戳读它（rp_exec.c 不进本夹具）
 
 void nvn_be_tex_cpu_inferred(const tex_t *t);
 int rp_tm_on;
 static nvn_gpu_cmd active;
 static uint64_t fixture_fence_value;
-void rp_perf_add(int i, uint64_t n) { (void)i; (void)n; }
 uint64_t rp_sub_serial(void) { return fixture_fence_value + 1; }
+int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）
 uint64_t rp_seg_serial(void) { return fixture_fence_value + 1; }
-uint64_t rp_frame(void) { return 0; }   // rp_entry.c 的当前帧号（rp_res.c 贴图 GPU 落回记帧）；本夹具不链 rp_entry.c
-int rp_buf_gpu_pending(uint64_t addr, uint64_t n) { (void)addr; (void)n; return 0; }
 nvn_gpu_cmd rp_xfer_cmd(uint64_t *sub) { *sub = rp_sub_serial(); return active; }
 
 // 此夹具只有计算和传输命令，始终处在渲染通道外。
 void rp_pass_flush(nvn_gpu_cmd c) { CHECK(c == active, "unexpected command stream"); }
+void rp_pass_flush_for(nvn_gpu_cmd c,const tex_t*const*texs,int ntex,const uint64_t*spans,int nspan,const rp_pass_read*reads,int nread){(void)texs;(void)ntex;(void)spans;(void)nspan;(void)reads;(void)nread;rp_pass_flush(c);}   // 替身：按资源落地不在这里测，一律整体落地（同旧行为）
 
 static void finish(void) {
     nvn_gpu_err e = {0};
@@ -247,7 +245,7 @@ int main(int argc,char **argv) {
     volume_case_x(argv[1],"RG3D",1,0,0,1,1,0); // 同上，且贴图本身格式不能当存储、经改格式视图写
     volume_case_x(argv[1],"RGBA2D",0,1,0,1,0,1); // 写者不带图像标志、在虚拟池里（2D，格式本身可存储：只核虚拟池不挡换底）
     nvn_gpu_err e={0};
-    CHECK(OK(nvn_gpu_close(5000000000ull,&e)),"close");
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS,&e)),"close");
     s2a_vk_device_destroy(&g_dev,1);
     printf("replay storage alias failures=%d\n",g_fail);
     return g_fail!=0;

@@ -4,6 +4,7 @@
 #define nvn_plat_flag backend_fixture_flag
 #define __wrap_vkCreateComputePipelines backend_fixture_create_compute
 #include "t_backend_vk.c"
+#include "../../../runtime/include/s2a_mono_wait.h"   // 测试里的等待截止按单调钟（12-22 去墙钟：WSL 墙钟约每 33 秒被校快 2 秒，按墙钟算的截止时刻会提前到）
 #undef __wrap_vkCreateComputePipelines
 #undef nvn_plat_flag
 #undef main
@@ -25,8 +26,11 @@ int nvn_plat_flag(const char *name, int dflt) {
 
 extern __typeof__(pthread_create) __real_pthread_create;
 int __wrap_pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start)(void *), void *arg) {
-    // 录制队列与缓存写盘线程使用分离属性，只比对会话中可 join 的线程。
-    if (!attr) {
+    // 录制队列与缓存写盘线程使用分离属性，只比对会话中可 join 的线程。按分离状态判，不按「有没有属性」判：
+    // 会进驱动编译器的可 join 线程（BC 预热）带开大栈的属性（nvn_vk_thread.h），属性非空但仍可 join。
+    int detach = PTHREAD_CREATE_JOINABLE;
+    if (attr && pthread_attr_getdetachstate(attr, &detach)) detach = PTHREAD_CREATE_JOINABLE;
+    if (detach == PTHREAD_CREATE_JOINABLE) {
         pthread_mutex_lock(&bc_mu);
         thread_starts++;
         pthread_mutex_unlock(&bc_mu);
@@ -105,12 +109,10 @@ static void reset_probe(int hold, int fail) {
 }
 
 static int wait_observed(const int *count) {
-    struct timespec end;
-    clock_gettime(CLOCK_REALTIME, &end);
-    end.tv_sec += 3;
+    struct timespec end = s2a_mono_after_ns(3000000000ull);
     pthread_mutex_lock(&bc_mu);
     while (!*count) {
-        if (pthread_cond_timedwait(&bc_cv, &bc_mu, &end) != 0) break;
+        if (s2a_cond_wait_mono(&bc_cv, &bc_mu, &end) != 0) break;
     }
     const int seen = *count != 0;
     pthread_mutex_unlock(&bc_mu);
@@ -139,7 +141,7 @@ static void *upload(void *arg) {
 
 static int close_ok(void) {
     nvn_gpu_err e = {0};
-    const nvn_gpu_rc rc = nvn_gpu_close(5000000000ull, &e);
+    const nvn_gpu_rc rc = nvn_gpu_close(S2A_TEST_FENCE_NS, &e);
     CHECK(OK(rc), "bcdec close: %d %s", rc.code, e.why);
     return OK(rc);
 }
@@ -185,7 +187,8 @@ int main(int argc, char **argv) {
     reset_probe(0, 0);
     if (!open_backend()) return 2;
     const int normal_threads = thread_starts;
-    CHECK(normal_threads == 1, "mask zero starts only the completion worker: %d", normal_threads);
+    // 会话开时可 join 的线程：完成线程 + 显存账定时行线程（memacct tick，每 5 秒一行，会话关时叫醒 join）。BC 预热不在里面：下面两处按这个基数比
+    CHECK(normal_threads == 2, "mask zero starts only the completion worker and the memacct tick thread: %d", normal_threads);
     if (!close_ok()) return 2;
     CHECK(bc_calls == 0, "mask zero must avoid BC compile");
     g_dev.bc_decode_mask = 1u << (NVN_FORMAT_RGBA_DXT1 - NVN_FORMAT_RGB_DXT1);

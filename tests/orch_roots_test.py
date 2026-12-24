@@ -6,6 +6,7 @@
 import contextlib
 import errno
 import io
+import json
 import os
 import stat
 from pathlib import Path
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -133,6 +135,77 @@ class RootsTest(unittest.TestCase):
             cur = refresh.seed(self.store, '原创', src)
         self.assertNotEqual(cur, first)
         self.assertEqual(((cur / 'aoc/1/dlc.nmeta').read_bytes(), (first / 'aoc/1/dlc.nmeta').read_bytes()), (b'v2 longer', b'v1'))   # 旧版本那份不受影响
+
+    def test_reseed_rebuilds_unrecognized_romfs_image(self):   # 12-21 不阻断玩家：玩家机上的旧根，现行 romfs.std 软链认不出（三种形态），播种照常重建。期望手写：
+        # 播种成功、现行 romfs.std 是这次解包的字节且认得出、别的阶段产物（shaders/keep）照旧带过来、根下不留 .tmp、打一行【黄】；非播种开工仍拒绝
+        from pack.orch import refresh
+        new_img = b'IMG2' * 1024
+        for form in ('没有身份记录', '身份对不上', '目标不在'):
+            with self.subTest(form=form):
+                home = self.home / form; store = roots.Roots(home / 'roots', shared=False)
+                old = home / 'old_extract' / 'romfs.std'; old.parent.mkdir(parents=True); old.write_bytes(b'IMG1' * 1024)
+                tx = store.begin('原创', 'old')
+                (tx.path / 'exefs').mkdir(); (tx.path / 'exefs/main').write_bytes(b'm'); (tx.path / 'romfs.std').write_bytes(b'IMG1' * 1024)
+                (tx.path / 'shaders').mkdir(); (tx.path / 'shaders/keep').write_bytes(b'K')
+                first = tx.commit()
+                self.share_image(first, old)
+                if form == '没有身份记录':
+                    (first / '.romfs.std.src').unlink()
+                elif form == '身份对不上':
+                    st = old.stat(); os.utime(old, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+                else:
+                    old.unlink()
+                self.assertNotEqual(store.romfs_why(first, '原创'), '')
+                with self.assertRaises(roots.UnsafeRoot):   # 不是播种的开工照旧拒绝：没有可信的 RomFS 不往下做
+                    store.begin('原创', 'stage')
+                src = home / 'ex'; (src / 'exefs').mkdir(parents=True); (src / 'exefs/main').write_bytes(b'm'); (src / 'romfs.std').write_bytes(new_img)
+                err = io.StringIO()
+                with patch.dict(os.environ, {'S2A_DUAL': '0'}), contextlib.redirect_stderr(err):
+                    cur = refresh.seed(store, '原创', src)
+                self.assertEqual((cur / 'romfs.std').read_bytes(), new_img)
+                self.assertEqual(store.romfs_why(cur, '原创'), '')
+                self.assertEqual((cur / 'shaders/keep').read_bytes(), b'K')
+                self.assertEqual(sorted(p.name for p in store.path.iterdir() if p.name.endswith('.tmp')), [])
+                self.assertIn('RomFS 认不出', err.getvalue())
+
+    def share_image(self, version, real):   # 同 pack/jobs/build.py park_root_std：版本的 romfs.std 换成指向 real 的软链 + 身份记录（pack/share_std.py 格式）
+        st = real.stat()
+        (version / '.romfs.std.src').write_text(json.dumps({'path': str(real), 'size': st.st_size, 'mtime_ns': st.st_mtime_ns}), encoding='utf-8')
+        (version / 'romfs.std').unlink()
+        os.symlink(str(real), version / 'romfs.std')
+
+    @unittest.skipIf(os.name == 'nt' and not hasattr(os, 'symlink'), 'no symlink')
+    def test_shared_romfs_image_link(self):   # 12-21 #2896：Windows / Linux 同一款第二次出包播种「版本中有非法链接 …romfs.std」整单失败。期望（手写）：
+        # ① 带身份记录、身份对得上的 romfs.std 软链照常开下一版：不拥有 RomFS 的事务拿同目标软链 + 同一份记录，提交通过
+        # ② 拥有 RomFS 的事务拿私有副本（普通文件、字节同原件），不带记录
+        # ③ 记录对不上（目标修改时间变了）/ 没有记录 → UnsafeRoot，不放行
+        # ④ Windows 的 os.readlink 给带扩展前缀的目标（\\?\D:\…），记录里是不带前缀的 realpath：同一个文件照常放行（12-21 Windows 实测第二次出包撞的）
+        real = self.home / 'extract' / 'romfs.std'; real.parent.mkdir(); real.write_bytes(b'IMG!' * 4096)
+        tx = self.store.begin('原创', 'seed')
+        (tx.path / 'exefs').mkdir(); (tx.path / 'exefs/main').write_bytes(b'm'); (tx.path / 'romfs.std').write_bytes(b'IMG!' * 4096)
+        first = tx.commit()
+        self.share_image(first, real)
+        rec = (first / '.romfs.std.src').read_text(encoding='utf-8')
+        tx = self.store.begin('原创', 'next'); (tx.path / 'b').write_bytes(b'B'); second = tx.commit()   # ①
+        self.assertTrue(os.path.islink(second / 'romfs.std'))
+        self.assertEqual(os.path.realpath(second / 'romfs.std'), os.path.realpath(real))
+        self.assertEqual((second / '.romfs.std.src').read_text(encoding='utf-8'), rec)
+        self.assertEqual((second / 'b').read_bytes(), b'B')
+        from pack import share_std
+        plain = os.readlink
+        with mock.patch.object(share_std.os, 'readlink', lambda p: '\\\\?\\' + plain(p)):              # ④
+            tx = self.store.begin('原创', 'winlink'); tx.abort()
+        tx = self.store.begin('原创', 'own', own_romfs=True)                                               # ②
+        self.assertFalse(os.path.islink(tx.path / 'romfs.std'))
+        self.assertEqual((tx.path / 'romfs.std').read_bytes(), b'IMG!' * 4096)
+        self.assertFalse(os.path.lexists(tx.path / '.romfs.std.src'))
+        tx.abort()
+        st = real.stat(); os.utime(real, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))             # ③ 身份对不上
+        with self.assertRaises(roots.UnsafeRoot):
+            self.store.begin('原创', 'stale')
+        os.utime(real, ns=(st.st_atime_ns, st.st_mtime_ns)); (second / '.romfs.std.src').unlink()         # ③ 没有记录
+        with self.assertRaises(roots.UnsafeRoot):
+            self.store.begin('原创', 'norec')
 
     def test_commit_abort_keeps_previous_and_reuses_store(self):
         first = self.seed()
@@ -326,6 +399,24 @@ class RootsTest(unittest.TestCase):
         self.assertEqual(src.read_bytes(), (self.home / 'l-fallback').read_bytes())
         self.assertIn('硬链接不可用', out)
 
+    def test_linux_ficlone_selinux_denied(self):
+        # 12-23 vivo 手机出包：安卓 App 的 SELinux 策略拒绝 FICLONE ioctl（logcat avc denied ioctlcmd=0x9409），回 EACCES；
+        #   原先只放行「不支持」一类错误码，root_begin 克隆现行时报「[Errno 13] Permission denied」整单停在刷新各阶段。
+        #   期望手写：EACCES / EPERM 与「不支持」同样处理——给 link_ok 建硬链接，不给就实拷、字节相同、打「块克隆不可用：实拷」
+        import fcntl
+        src = self.home / 'romfs-selinux'
+        src.write_bytes(bytes(range(256)) * 7)
+        for code in (errno.EACCES, errno.EPERM):
+            err = io.StringIO()
+            with patch.object(roots.sys, 'platform', 'linux'), patch.object(fcntl, 'ioctl', side_effect=OSError(code, 'denied')), \
+                 contextlib.redirect_stderr(err):
+                roots.copy_file(src, self.home / f'sel-linked-{code}', link_ok=True)
+                roots.copy_file(src, self.home / f'sel-copied-{code}')
+            self.assertTrue(os.path.samefile(src, self.home / f'sel-linked-{code}'))
+            self.assertFalse(os.path.samefile(src, self.home / f'sel-copied-{code}'))
+            self.assertEqual(src.read_bytes(), (self.home / f'sel-copied-{code}').read_bytes())
+            self.assertIn('块克隆不可用：实拷', err.getvalue())
+
     def test_owning_stage_gets_private_romfs_image(self):
         # 12-11 维护者定：拥有 RomFS 的阶段（own_romfs）会改权限 / 原地写拿到的 RomFS，开工时在 Roots._clone 一处断链。期望手写（Linux、FICLONE 报不支持）：
         #   ① 不拥有的阶段：romfs.std 与现行是同一个文件（硬链接）；② 拥有的阶段：romfs.std 是独立一份、字节相同；对它原地写 + 改权限后，
@@ -419,7 +510,7 @@ class RootsTest(unittest.TestCase):
         base = tx.commit()
         tx = self.store.begin('原创', 'aoc1')
         linked = os.path.samefile(tx.path / 'aoc/d1/a.bin', base / 'aoc/d1/a.bin')   # Windows 上是硬链接（_copy_tree hardlink），别处是克隆 / 实拷
-        if linked and roots.sealing():   # 开发 / 门禁机上它已封存（Transaction._seal_shared）：原地写在第一下就失败，另见 test_shared_tree_sealed_on_dev_machines_only
+        if roots.sealing():   # 开发 / 门禁机上开工克隆时就已封存（Roots._clone → seal_shared，在资源键交接之前）：原地写在第一下就失败，另见 test_shared_tree_sealed_on_dev_machines_only
             with self.assertRaises(PermissionError):
                 (tx.path / 'aoc/d1/a.bin').write_bytes(b'dlc a changed in place')
             tx.abort()
@@ -448,7 +539,8 @@ class RootsTest(unittest.TestCase):
 
     def test_shared_tree_sealed_on_dev_machines_only(self):
         # 11-16 维护者定：共用数据树（aoc/）只在开发 / 门禁机（S2A_ROMFS_SEAL=1）封成只读，玩家机不封。期望手写：
-        #   ① 门禁机提交后 aoc 下的文件不可写，别处（exefs）照旧可写；② Windows 上下一版的 aoc 是同一个文件的硬链接：原地写在第一下就失败、现行内容不变；
+        #   ① 门禁机提交后 aoc 下的文件不可写，别处（exefs）照旧可写；② 下一版开工时它的 aoc 就已封着（Roots._clone 在资源键交接之前封，交接记下的 ctime
+        #   提交时不再变）：不可写、现行内容不变；Windows 上它还是同一个文件的硬链接，原地写在第一下就失败；
         #   ③ 下一版整目录换掉 aoc（remove_owned + replaced）照常提交，删掉的只是这一版的链接，上一版那份仍封着；④ 玩家机提交后 aoc 照旧可写
         self.seed()
         with patch.dict(os.environ, {'S2A_ROMFS_SEAL': '1'}):
@@ -457,6 +549,7 @@ class RootsTest(unittest.TestCase):
             base = tx.commit()
             self.assertEqual((writable(base / 'aoc/a.bin'), writable(base / 'exefs/main')), (False, True))
             tx = self.store.begin('原创', 'seal1')
+            self.assertFalse(writable(tx.path / 'aoc/a.bin'))
             if os.name == 'nt':
                 self.assertTrue(os.path.samefile(tx.path / 'aoc/a.bin', base / 'aoc/a.bin'))
                 with self.assertRaises(PermissionError):

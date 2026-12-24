@@ -136,6 +136,7 @@ static inline size_t snap_plat_lz4_decode(uint8_t *dst, size_t cap, const uint8_
 #include <time.h>
 #include <unistd.h>
 #include "lz4.h"
+#include "../include/s2a_mono_wait.h"   // 带超时的等待按单调钟算截止
 
 #define SNAP_RES_INCORE 1
 #define SNAP_RES_PAGED_OUT 2
@@ -184,12 +185,10 @@ static inline void snap_plat_thread_name(const char *name) {
     pthread_setname_np(pthread_self(), buf);
 }
 
-// 返回值同 pthread_cond_timedwait（超时 ETIMEDOUT）；截止时刻按 CLOCK_REALTIME 算（cv 未设 condattr 时的默认时钟）
+// 返回值同 pthread_cond_timedwait（超时 ETIMEDOUT）；截止时刻按单调钟算（s2a_mono_wait.h：校时不让它提前醒或拉长）
 static inline int snap_plat_cond_wait_ns(pthread_cond_t *cv, pthread_mutex_t *mu, uint64_t ns) {
-    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
-    uint64_t t = (uint64_t)ts.tv_nsec + ns % 1000000000ull;
-    ts.tv_sec += (time_t)(ns / 1000000000ull + t / 1000000000ull); ts.tv_nsec = (long)(t % 1000000000ull);
-    return pthread_cond_timedwait(cv, mu, &ts);
+    const struct timespec dl = s2a_mono_after_ns(ns);
+    return s2a_cond_wait_mono(cv, mu, &dl);
 }
 
 static inline int snap_plat_exe_path(char *buf, size_t cap) {

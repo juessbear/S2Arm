@@ -182,6 +182,8 @@ static partial class Metal
             if (app <= 0 && sys <= 0) { why = "宿主探针读不到余量，按 2 路"; return Math.Min(cores, 2); }
             int bySys = sys > 0 ? (int)Math.Max(1, (sys / 2 - bas) / lane) : cores;
             int byApp = app < rsv ? 1 : cores;   // 探针在：App 余量 ≤ 0（已超上限）也算紧
+            // 上限 = 核数。12-16 iPhone 实机（6 核）试过放到核数 + 2：编译闸 8 路填满（编译器调用 ÷ 墙钟 7.9 路），编批库墙钟 1741 → 1739 秒、整机 CPU 忙仍 4.8 核——
+            //   每路编得更慢、总吞吐不变，多出的两路只多占编译服务内存和热量，已撤回
             int t = Math.Clamp(Math.Min(bySys, byApp), 1, cores);
             why = $"App 余量 {app} MB、整机可用 {sys} MB（一半按服务底座 {bas} + 每路 {lane} MB 算 {bySys} 路；App 余量{(byApp == 1 ? $"低于 {rsv} MB 收到 1 路" : "够")}），上限 {cores} 核";
             return t;

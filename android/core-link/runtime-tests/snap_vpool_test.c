@@ -59,6 +59,10 @@ void s2a_mem_backing_alias_unref(uint64_t src, uint64_t n) {
 static struct { const uint8_t *mem; uint64_t size; } g_pool[64]; static int g_npool, g_pool_adds;
 void nvn_be_pool_add(const void *mem, uint64_t size) { g_pool_adds++; if (g_npool < 64) { g_pool[g_npool].mem = mem; g_pool[g_npool++].size = size; } }
 void nvn_be_pool_del(const void *mem) { for (int i = 0; i < g_npool; i++) if (g_pool[i].mem == mem) { g_pool[i] = g_pool[--g_npool]; return; } }
+// 游戏的池按池对象登记 / 注销（hle_nvn.c nvnMemoryPoolInitialize / Finalize）；只记起点，注销多记一次对象
+static const void *g_del_own;
+void nvn_be_pool_add_obj(const void *own, const void *mem, uint64_t size) { (void)own; nvn_be_pool_add(mem, size); }
+void nvn_be_pool_del_obj(const void *own, const void *mem) { g_del_own = own; nvn_be_pool_del(mem); }
 static int pool_hit(uint64_t a, uint64_t n) {   // 整段落在一个登记过、又不在虚拟池区里的池里（同 rp_pool_find）
     for (int i = 0; i < g_npool; i++) { uint64_t m = (uint64_t)(uintptr_t)g_pool[i].mem;
         if (!s2a_vp_arena_has(g_pool[i].mem, 1) && a >= m && a + n <= m + g_pool[i].size) return 1; }
@@ -87,6 +91,12 @@ uint64_t nvn_dirty_now(void) { return 1; }
 int nvn_dirty_since(const void *a, size_t n, uint64_t s) { (void)a; (void)n; (void)s; return 0; }
 void nvn_dirty_add_range(const void *m, size_t n) { (void)m; (void)n; }
 void nvn_dirty_remove_range(const void *m) { (void)m; }
+void nvn_dirty_add_range_obj(const void *o, const void *m, size_t n) { (void)o; (void)m; (void)n; }
+void nvn_dirty_remove_range_obj(const void *o, const void *m) { (void)o; (void)m; }
+int nvn_be_xq_fence(const void *q, void *s) { (void)q; (void)s; return 0; }
+void nvn_be_xq_sync_forget(const void *s) { (void)s; }
+uint64_t nvn_be_queue_fence(const void *q) { (void)q; return 77; }
+int hle_snap_save(FILE *f); int hle_snap_restore(FILE *f);
 void s2a_mem_lockorder_vp_enter(void) {}
 int nvn2_on(void) { return 0; }
 void nvn2_vi_frames_register(uint64_t (*f)(void)) { (void)f; }   // hle_nvn.c 的构造函数调它
@@ -247,6 +257,19 @@ int main(int argc, char **argv) {
             CHECK(hi <= 0x14000 || lo >= 0x18000, "别名段 %#llx..%#llx 盖住了副本页 0x14000", (unsigned long long)lo, (unsigned long long)hi); }
         char p[8] = "";
         CHECK(maps_perm((uint64_t)(uintptr_t)vbase() + 0x10000, p) && !strcmp(p, "---p"), "不在任何 run 里的宿主页 0x10000 权限是 %s，期望 ---p", p);
+        return 0;
+    }
+    if (!strcmp(c, "live-objects")) {   // 活着的池 / 同步对象两张宿主表随 gfx_hle.bin 走：恢复后同步对象照样能发布栅栏，池对象重建认得出旧登记
+        static _Alignas(16) uint8_t sy[256], sy0[256]; uint8_t (*s_init)(void *, void *); void (*s_fin)(void *), (*q_fence)(void *, void *, int, int);
+        GET(s_init, "nvnSyncInitialize"); GET(s_fin, "nvnSyncFinalize"); GET(q_fence, "nvnQueueFenceSync");
+        P1 = shared(PSIZE); pool_init(g_p1, P1, PSIZE, 0x9); CHECK(s_init(sy, NULL), "SyncInitialize 回了 0");
+        FILE *f = tmpfile(); CHECK(f && !hle_snap_save(f), "hle_snap_save 失败"); rewind(f);
+        uint8_t p0[256]; memcpy(p0, g_p1, 256); memcpy(sy0, sy, 256);
+        f_fin(g_p1); s_fin(sy); memcpy(g_p1, p0, 256); memcpy(sy, sy0, 256);   // 模拟新进程：宿主表空、对象字节照存档时
+        q_fence(NULL, sy, 0, 0); CHECK(!memcmp(sy, sy0, 256), "表里没有的同步对象也被写了");
+        CHECK(!hle_snap_restore(f), "hle_snap_restore 失败");
+        q_fence(NULL, sy, 0, 0); CHECK(memcmp(sy, sy0, 256), "恢复后对存档前建的同步对象发布栅栏被拦下");
+        g_del_own = NULL; pool_init(g_p1, P1, PSIZE, 0x9); CHECK(g_del_own == g_p1, "恢复后同一池对象重建，旧登记没按对象注销");
         return 0;
     }
     if (!strcmp(c, "vpool-save-phys-gone")) {

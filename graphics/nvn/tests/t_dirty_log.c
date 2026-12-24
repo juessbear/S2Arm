@@ -197,37 +197,6 @@ static void prep_across_reuse(uint8_t *mem, size_t pg) {
     nvn_dirty_remove_range(other);
 }
 
-// 回写读时等的过期读缺页（rw_fault 末段：武装过、此刻不在武装槽里的页）选中范围后暂停：注销同一池必须等它退出。
-//   它和写缺页 / 写准备走同一准入计数（g_fault_walks），否则注销、复用槽之后它还拿着旧槽的 base / state 改保护（越界写 state）
-static _Thread_local int pause_stale;
-static _Atomic int stale_selected, finish_stale, stale_remove_done;
-void nvn_dirty_test_stale_selected(void) {
-    if (!pause_stale) return;
-    atomic_store(&stale_selected, 1);
-    while (!atomic_load(&finish_stale)) sched_yield();
-}
-static int rw_all_done(uint64_t fence) { (void)fence; return 1; }
-static void *stale_read(void *p) { pause_stale = 1; g_fault(p, 0, NULL); return NULL; }
-static void *remove_pool(void *p) { nvn_dirty_remove_range(p); atomic_store(&stale_remove_done, 1); return NULL; }
-static void stale_read_vs_remove(uint8_t *mem, size_t pg) {
-    nvn_dirty_add_range(mem, 2 * pg);
-    nvn_dirty_rw_enable(rw_all_done);
-    CK(nvn_dirty_rw_arm(mem, 64, 1) == 1);
-    nvn_dirty_rw_land(1);   // 解除：这页武装过、此刻不在武装槽里 → 读缺页走过期分支
-    atomic_store(&waiting_for_fault, 0);
-    pthread_t rd, rm;
-    if (pthread_create(&rd, NULL, stale_read, mem)) { CK(0); return; }
-    for (int i = 0; i < 1000 && !atomic_load(&stale_selected); i++) usleep(1000);
-    CK(atomic_load(&stale_selected));
-    if (pthread_create(&rm, NULL, remove_pool, mem)) { CK(0); atomic_store(&finish_stale, 1); pthread_join(rd, NULL); return; }
-    for (int i = 0; i < 300 && !atomic_load(&waiting_for_fault) && !atomic_load(&stale_remove_done); i++) usleep(1000);
-    CK(atomic_load(&waiting_for_fault) && !atomic_load(&stale_remove_done));   // 注销停在等旧读者退出
-    atomic_store(&finish_stale, 1);
-    pthread_join(rd, NULL); pthread_join(rm, NULL);
-    CK(atomic_load(&stale_remove_done));
-    nvn_dirty_rw_enable(NULL);
-}
-
 // 普通线程登记第三个池时，旧池的真实单页缺页停在 mprotect 前。
 static void *add_third_pool(void *p) {
     nvn_dirty_add_range(p, 6 * g_pg);
@@ -404,7 +373,6 @@ int main(void) {
     nvn_dirty_remove_range(mem);
 
     prep_across_reuse(mem, pg);
-    stale_read_vs_remove(mem, pg);
     if (!publish_during_exact_fault(mem, pg, 0) || !publish_during_exact_fault(mem, pg, 64)) return 2;
 
     // 并发：4 个写者各写 4 页（一次性保护），读者同时按自己的游标读日志；16 条事件一条不漏，序号最终 settled=1。

@@ -15,6 +15,10 @@
     <string name="import_save_access_failed">請關閉正在執行的遊戲，並確認備份檔案可以讀取。</string>
     <string name="import_save_failed">存檔匯入失敗。%1$s</string>
     <string name="import_save_done">存檔已回復（%1$d 個檔案）。開啟遊戲即可繼續。</string>
+    <string name="import_save_pick_file">選擇備份檔案（ZIP 或 .s2asave）…</string>
+    <string name="import_save_pick_folder">選擇存檔資料夾…</string>
+    <string name="import_save_community_summary">已認出「%1$s」的其他模擬器 / 工具存檔（%2$d 個檔案，%3$d 位元組）。確認後先備份目前存檔，再把這份存檔放好，下次開始遊戲時讀入。</string>
+    <string name="import_save_pending_done">已為「%1$s」放好存檔（%2$d 個檔案）。開始遊戲即可讀入；回復前的存檔已備份。</string>
     <string name="export_save">匯出目前存檔…</string>
     <string name="export_save_backup">匯出回復前備份…</string>
     <string name="export_save_running">正在處理存檔，請稍候…</string>
@@ -69,11 +73,20 @@
     <string name="ldn_test_failed">未能在 3 秒內連上 %1$s:30456，或連線被拒絕。請先啟動中繼端遊戲並保持前景，再檢查 VPN／網路和防火牆；也可以先儲存，稍後再試。</string>
     <string name="ldn_saved">已儲存；完整結束 App 後重新開啟生效。</string>
     <string name="ldn_help">所有人必須使用同一個中繼，中繼 App 請保持前景。填寫公網、區域網路或外部已設定 VPN 中可達的 IPv4；App 不內建 VPN。固定 TCP 30456 連接埠需可達。託管時本機會在所有網路介面監聽、對可達的裝置開放 30456 連接埠；只在信任的網路裡使用。手動模式不自動發現或選舉中繼。修改後請完整結束 App 重開；返回正在執行的遊戲仍使用原設定。</string>
-    <string name="fps_overlay_show">顯示 FPS、記憶體和溫度（FPS 為成功提交速率）</string>
-    <string name="quality_high">高畫質</string>
-    <string name="quality_saver">更省電</string>
-    <string name="quality_note">選擇高畫質模式會開啟邊緣自適應空間放大等功能，畫面更清晰</string>
+    <string name="fps_overlay_show">顯示效能浮層（可在下方分別選擇項目；FPS 為成功提交速率）</string>
+    <string name="scaling_filter">畫質提升</string>
+    <string-array name="scaling_filter_labels">
+        <item>標準</item>
+        <item>2D 遊戲專用</item>
+        <item>銳利放大</item>
+        <item>FSR 銳化放大</item>
+    </string-array>
+    <string name="scaling_filter_note">銳利放大和 FSR 銳化放大每一幀會多花一點顯示卡時間，幀率和耗電會略受影響。</string>
     <string name="fps_overlay_description">遊戲幀成功提交速率，每秒更新，不是螢幕更新率；本 App 記憶體佔用，每 5 秒更新；電池溫度與系統發熱檔，每秒更新</string>
+    <string name="fps_overlay_fps">%1$s 幀</string>
+    <string name="fps_overlay_item_fps">幀數</string>
+    <string name="fps_overlay_item_memory">記憶體</string>
+    <string name="fps_overlay_item_temperature">溫度</string>
     <string name="fps_overlay_brief">%1$s 幀 · %2$s</string>
     <string name="fps_overlay_thermal">電池 %1$s · 發熱 %2$s</string>
     <string-array name="thermal_levels">
@@ -167,6 +180,10 @@
     <string name="warm_first">\u0020+ 首遇 %d</string>
     <string name="touch_menu_edit_positions">編輯按鍵位置</string>
     <string name="touch_menu_restore_default">回復預設配置</string>
+    <string name="touch_global_following">本款：跟著全部遊戲的預設佈局</string>
+    <string name="touch_global_own">本款：單獨的佈局</string>
+    <string name="touch_global_make">設為全部遊戲的預設</string>
+    <string name="touch_global_not_saved">預設佈局沒存上</string>
     <string name="touch_menu_show_pad">顯示虛擬按鍵</string>
     <string name="touch_menu_hide_pad">隱藏虛擬按鍵</string>
     <string name="touch_passthrough_on">觸控直通：開（點一下關閉）</string>
@@ -202,6 +219,8 @@
     <string name="player_err_other_next">在遊戲庫點「故障報修…」上傳診斷，再把拿到的短碼傳給我們。</string>
     <string name="player_err_vulkan10">這台裝置的 GPU 只支援 Vulkan 1.0，不在 S2Arm 安卓版支援範圍內。</string>
     <string name="player_err_vulkan10_next">支援範圍：驍龍 8 Gen 2、天璣 9000 及以上，Android 14+（Vulkan 1.1+）；Adreno 6xx–7xx、天璣 8000 系、Turnip、三星 Xclipse 盡力支援。</string>
+    <string name="player_err_32bit">這款是 32 位元遊戲，目前不支援。</string>
+    <string name="player_err_32bit_next">重新安裝或換手機都解決不了。</string>
     <string name="library_game_starting">遊戲正在啟動，稍候就會開啟…</string>
     <string name="library_current_game">正在執行的遊戲</string>
     <string name="library_switch_title">換一款</string>
@@ -209,6 +228,8 @@
     <string name="library_switch_confirm">結束並啟動</string>
     <string name="library_switch_waiting">正在結束「%1$s」…</string>
     <string name="library_switch_timeout">正在執行的遊戲 20 秒內沒有結束。請稍等片刻再點一次。</string>
+    <string name="library_relaunch_waiting">正在重新啟動「%1$s」…</string>
+    <string name="library_relaunch_timeout">「%1$s」要求重新啟動，但上一局 20 秒內沒有結束。請再點一次這款遊戲。</string>
     <string name="library_switch_cancel">取消</string>
     <string name="library_delete">刪除遊戲</string>
     <string name="library_delete_cancel">取消</string>
@@ -343,6 +364,7 @@
     <string name="rumble_strength_save_failed">這款的震動強度沒存下來。</string>
     <string name="cheats_title">金手指</string>
     <string name="cheats_import">匯入 txt</string>
+    <string name="cheats_import_any">匯入 .txt / .zip</string>
     <string name="cheats_footer">逐條開啟，約 1 秒生效，不需重新啟動。金手指可能影響存檔，建議先備份。</string>
     <string name="cheats_footer_build_id">本遊戲版本號（組建編號前 16 位）：%1$s。金手指檔名通常就是它，名稱對不上的檔案不會生效。</string>
     <string name="cheats_delete_file">刪除這個檔案</string>
@@ -370,7 +392,9 @@
     <string name="cheats_shared_warn_title">其他玩家分享的金手指</string>
     <string name="cheats_shared_warn_message">這條是其他玩家分享的，S2Arm 沒驗證過，可能讓遊戲出錯或弄壞存檔。仍要打開嗎？</string>
     <string name="cheats_shared_warn_on">仍然打開</string>
-    <string name="cheats_footer_empty">還沒有金手指檔案，請點「匯入 txt」。</string>
+    <string name="cheats_memw_warn_title">這條會寫遊戲記憶體</string>
+    <string name="cheats_memw_warn_message">這條會往遊戲記憶體寫資料，可能把存檔寫壞，壞了修不回來。仍要打開嗎？</string>
+    <string name="cheats_footer_empty">還沒有金手指檔案，請點「匯入 .txt / .zip」。</string>
     <string name="cheats_status_modifies_code">要修改遊戲程式碼，手機上匯入的用不了</string>
     <string name="cheats_file_status">%1$s · %2$s</string>
     <string name="library_installed">%1$s：已安裝完成，祝您玩得愉快</string>
@@ -391,15 +415,27 @@
     <string name="dguard_copy">複製診斷資訊</string>
     <string name="dguard_go">仍要啟動</string>
     <string name="save_atomic_notice">存檔提醒：目前的儲存空間不能安全儲存：儲存過程中強制結束，可能留下寫了一半的存檔。請等遊戲存完再結束。</string>
+    <string name="pad_wait_title">連接手把</string>
+    <string name="pad_wait_body">遊戲需要 %1$d 支手把，目前連著 %2$d 支。把中斷的手把重新連上，遊戲就會繼續。</string>
+    <string name="pad_wait_cancel">取消</string>
     <string name="keyboard_title">輸入</string>
     <string name="keyboard_ok">好</string>
     <string name="keyboard_cancel">取消</string>
     <string name="keyboard_invalid">請檢查字數和允許輸入的字元</string>
     <string name="load_starting">正在啟動…</string>
+    <string name="load_restarting">正在重新啟動…</string>
     <string name="settings_app_section">App 設定</string>
     <string name="settings_game_section">遊戲設定</string>
     <string name="controllers_title">手把</string>
     <string name="controllers_none">未連線手把</string>
+    <string name="assign_menu">分配玩家…</string>
+    <string name="assign_title">分配玩家</string>
+    <string name="assign_hint">從 P1 開始，依次在每位玩家的手把上按任意鍵。沒登記的手把連著也不會成為玩家。</string>
+    <string name="assign_waiting">在手把上按任意鍵</string>
+    <string name="assign_restart">重新開始</string>
+    <string name="assign_automatic">恢復自動（依連接順序）</string>
+    <string name="assign_save_failed">沒能儲存分配結果，請再試一次。</string>
+    <string name="assign_ok">好</string>
     <string name="import_game_running">%1$s 正在執行，結束遊戲回到這裡會自動匯入。</string>
     <string name="import_version_mismatch">%1$s：.s2arm 和 .img 是這款遊戲不同版本匯出的（本體或更新不同），請用同一版本匯出的一對。</string>
     <string name="library_image_missing_title">需要遊戲資料</string>
@@ -419,7 +455,7 @@
     <string name="guide_settings_app">**右上角齒輪**：整個 App 的設定，畫質、連線、故障報修都在這裡。</string>
     <string name="guide_settings_game">**選中一款遊戲，點頂欄的調節圖示（遊戲設定）**：這款的存檔、社群補丁、語言和 mod。</string>
     <string name="guide_settings_ingame">**遊戲裡左上角的齒輪**，隨時開啟遊戲內選單：按鍵位置、金手指等。</string>
-    <string name="guide_cheats_import">在金手指面板點**「匯入 txt」**放進金手指檔案，**預設是關的**。</string>
+    <string name="guide_cheats_import">在金手指面板點**「匯入 .txt / .zip」**放進金手指檔案，**預設是關的**。</string>
     <string name="guide_cheats_ingame">遊戲裡：**左上角齒輪 → 金手指**，想用哪條就開啟哪條，約 1 秒生效。</string>
     <string name="guide_report_where">**右上角齒輪 → 最下面的「故障報修」**。</string>
     <string name="guide_report_code">寫一句發生了什麼（必填），點上傳，會拿到一個 **D-** 開頭的短碼，貼到群裡或 GitHub 帖子就行。</string>

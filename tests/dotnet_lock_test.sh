@@ -17,8 +17,9 @@ cat > "$T/fake.c" <<'F'
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
-static double now(void) { struct timeval t; gettimeofday(&t, 0); return t.tv_sec + t.tv_usec / 1e6; }
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }   // 单调钟（12-22 去墙钟）：各进程的起止同一钟比先后
 int main(int c, char **v) {
     FILE *f = fopen(getenv("LOGF"), "a"); const char *nr = getenv("MSBUILDDISABLENODEREUSE"), *dy = getenv("DYLD_INSERT_LIBRARIES");
     fprintf(f, "%s 开始 %.3f nr=%s dy=%s\n", c > 1 ? v[1] : "-", now(), nr ? nr : "", dy ? dy : ""); fflush(f);
@@ -56,7 +57,7 @@ RC=3 NAP=0 "$D" build; r8=$?
 ck "⑧ 包装退出码 = 真 dotnet 退出码（${r8}，应 3）" '[ $r8 = 3 ]'
 # ⑨ 编译并发封顶（11-13）：没自己给 -m 的编译类子命令紧跟子命令补 -m:4（有 S2A_CPU_GATE 时补它，见 ⑨f）；显式 -m / -maxcpucount、S2A_DOTNET_M=0、restore、dotnet x.dll 都不补；S2A_DOTNET_M=6 补 -m:6
 printf '#!/bin/bash\necho "$*" >> "$ARGF"\n' > $T/argv.sh; chmod +x $T/argv.sh; export ARGF=$T/argf
-m9() { : > $T/argf; env -u S2A_CPU_GATE S2A_DOTNET_REAL=$T/argv.sh S2A_DOTNET_LOCK= "$@" > /dev/null 2>&1; cat $T/argf; }   # 门禁步里跑本单测时环境带 S2A_CPU_GATE：先去掉，⑨a–e 测缺省
+m9() { : > $T/argf; env -u S2A_CPU_GATE -u S2A_DOTNET_M S2A_DOTNET_REAL=$T/argv.sh S2A_DOTNET_LOCK= "$@" > /dev/null 2>&1; cat $T/argf; }   # 门禁步里跑本单测时环境带 S2A_CPU_GATE：先去掉，⑨a–e 测缺省；列车预检带 S2A_DOTNET_M=2（train.sh 预检封顶编译节点）同理去掉——12-17 漏这个，预检里 ⑨a ⑨e ⑮a ⑮d 每次红、被当「main 既有红」放过
 ck "⑨a build 无 -m → 补 -m:4（$(m9 "$D" build p.csproj -c Release)）" '[ "$(m9 "$D" build p.csproj -c Release)" = "build -m:4 p.csproj -c Release" ]'
 ck "⑨b 显式 -m:2 不动" '[ "$(m9 "$D" build -m:2 p.csproj)" = "build -m:2 p.csproj" ]'
 ck "⑨c 显式 -maxcpucount:8 / /m 不动" '[ "$(m9 "$D" publish p.csproj -maxcpucount:8)" = "publish p.csproj -maxcpucount:8" ] && [ "$(m9 "$D" msbuild /m p.proj)" = "msbuild /m p.proj" ]'
@@ -84,4 +85,21 @@ ck "⑬ 不拿锁（S2A_DOTNET_LOCK 空）时限照样生效（rc=${r13}）" '[ 
 #   services/romfs_index.sh、services/nxaot.sh 是出包路径（玩家机上没有锁包装，换成 env 写法就没时限了），单独处理，这里先放过
 w14=$(cd "$H" && git grep -nE 'timeout +[0-9]+[smh]? +(("?\$\{?(DOTNET|DN)\}?"?|dotnet) +(build|publish|restore|test|pack|msbuild) |"\$\{[A-Za-z_]+\[@\]\}"|bash +"?\$\{?[A-Za-z_]+\}?"?/tools/cs_cache\.sh)' -- '*.sh' ':!services/romfs_index.sh' ':!services/nxaot.sh' 2> /dev/null)
 ck "⑭ 仓里不再用外层 timeout 包 dotnet 编译（改用 env S2A_DOTNET_TIMEOUT_S=<秒>）$( [ -n "$w14" ] && echo "：$(head -3 <<< "$w14" | tr '\n' ' ')")" '[ -z "$w14" ]'
+# ⑮ dotnet run 先编后跑（12-17：run 不认 -m、不在编译类子命令里，门禁机 gpu_bufferhole_test 按 18 核起节点、负载 42 时 dotnet SIGSEGV / MSB4166）。期望手写：
+#   a 有 --project / -c / --artifacts-path / -p: 与程序参数 → 先「build -m:4 <工程> -c … --artifacts-path … -p:…」，再「run --no-build <原参数>」，-- 之后不进 build
+#   b 已带 --no-build → 不拆、原样一条；c 有位置参数（dotnet run app.cs）或不认得的参数 → 不拆、原样一条
+#   d 编译那半失败（退出 5）→ 不跑程序、退出码 5；e 跑程序那半不攥本树 C# 构建锁：它在跑时另一份 build 能拿到锁跑完
+printf '#!/bin/bash\necho "$*" >> "$ARGF"\n[ "$1" = build ] && exit "${BRC:-0}"\nexit 0\n' > $T/argv2.sh; chmod +x $T/argv2.sh
+m15() { : > $T/argf; env -u S2A_CPU_GATE -u S2A_DOTNET_M S2A_DOTNET_REAL=$T/argv2.sh S2A_DOTNET_LOCK= "$@" > /dev/null 2>&1; echo "rc=$?"; cat $T/argf; }
+w15a=$(printf 'rc=0\nbuild -m:4 p.csproj -c Release --artifacts-path A -p:X=1\nrun --no-build --project p.csproj -c Release --artifacts-path A -p:X=1 -- --emit o')
+ck "⑮a run 拆成先编（补 -m）后 --no-build 跑" '[ "$(m15 "$D" run --project p.csproj -c Release --artifacts-path A -p:X=1 -- --emit o)" = "$w15a" ]'
+ck "⑮b 已带 --no-build 不拆" '[ "$(m15 "$D" run --no-build --project p)" = "$(printf "rc=0\nrun --no-build --project p")" ]'
+ck "⑮c 位置参数 / 不认得的参数不拆" '[ "$(m15 "$D" run -c Release app.cs)" = "$(printf "rc=0\nrun -c Release app.cs")" ] && [ "$(m15 "$D" run --whatever p)" = "$(printf "rc=0\nrun --whatever p")" ]'
+ck "⑮d 编译那半失败 → 不跑程序、退出码原样" '[ "$(m15 env BRC=5 "$D" run --project p)" = "$(printf "rc=5\nbuild -m:4 p")" ]'
+printf '#!/bin/bash\necho "$1 开始" >> "$LOGF"; [ "$1" = run ] && sleep 3; echo "$1 结束" >> "$LOGF"\n' > $T/slow.sh; chmod +x $T/slow.sh
+: > $T/log; S2A_DOTNET_REAL=$T/slow.sh "$D" run --project p > /dev/null 2>&1 & a=$!
+for i in $(seq 100); do grep -q "^run 开始" $T/log && break; sleep 0.1; done
+S2A_DOTNET_REAL=$T/slow.sh perl -e 'alarm 20; exec @ARGV' "$D" build p > /dev/null 2>&1; r15=$?; wait $a
+o15=$(awk '{print $1 $2}' $T/log | tr '\n' ' ')
+ck "⑮e 跑程序那半不攥锁：它在跑时另一份 build 拿到锁跑完（rc=${r15}，先后 ${o15}）" '[ $r15 = 0 ] && [ "$o15" = "build开始 build结束 run开始 build开始 build结束 run结束 " ]'
 [ $bad = 0 ] && echo "C# 构建锁单测全过" || { echo "C# 构建锁单测有不通"; cat $T/log; exit 1; }

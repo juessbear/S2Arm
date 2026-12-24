@@ -23,9 +23,10 @@ static VkFence fault_fence;
 static int allow_wait, report_seen;
 static atomic_int arm_submit, arm_fence;
 static atomic_int returned_loss, gs_writebacks, loss_reports, correct_site, observed, pending, uncertain;
-static atomic_int graphics_lib, non_candidates, bad_digest, recorded_tail, truncation;
+static atomic_int graphics_lib, graphics_live, compute_live, retired_prev, retired_header, non_candidates, bad_digest, recorded_tail, truncation;
 static atomic_int callbacks[4];
-static atomic_int fault_queries, fault_addresses, fault_vendor_codes;
+static atomic_int fault_queries, fault_addresses, fault_vendor_codes, fault_direct;
+static int nocount;   // nocount 档：只取计数回 -2（#3323 Pura X 驱动的样子），实现要按容量直接取一次
 static char compute_digest[65], vertex_digest[65];
 
 static nvn_gpu_err err;
@@ -38,6 +39,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL fixture_fault_info(VkDevice device, VkDevi
                                                          VkDeviceFaultInfoEXT *info) {
     REQUIRE(device == device_handle && counts->sType == VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT);
     atomic_fetch_add(&fault_queries, 1);
+    if (!info && nocount) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     if (!info) {
         counts->addressInfoCount = 1;
         counts->vendorInfoCount = 1;
@@ -116,10 +118,12 @@ int nvn_plat_flag(const char *name, int fallback) {
     if (!strcmp(name, "nvk_compute_warm")) return mode == CONCURRENT_SUBMIT;
     return fallback;
 }
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
 void nvn_plat_log(int level, const char *cat, const char *line) {
     if (!line) return;
     if (strstr(line, "address=0xabc123 precision=8")) atomic_fetch_add(&fault_addresses, 1);
     if (strstr(line, "code=0xdecaf data=0xbeef")) atomic_fetch_add(&fault_vendor_codes, 1);
+    if (strstr(line, "addresses=1/? vendor=1/?") && strstr(line, "direct=1")) atomic_fetch_add(&fault_direct, 1);
     if (strstr(line, "device-lost first ")) {
         atomic_fetch_add(&loss_reports, 1);
         const char *site = mode == SUBMIT_LOSS ? "site=queue-submit signal=3 " : "site=wait-fence signal=2 ";
@@ -128,16 +132,27 @@ void nvn_plat_log(int level, const char *cat, const char *line) {
         if (strstr(line, site) && strstr(line, scope) && strstr(line, "VK_EXT_device_fault="))
             atomic_fetch_add(&correct_site, 1);
         if (strstr(line, "truncated_segments=1 truncated_rows=0")) atomic_fetch_add(&truncation, 1);
+        if (strstr(line, "retired_segments=1 ")) atomic_fetch_add(&retired_header, 1);
         pthread_mutex_lock(&fault_mu);
         report_seen = 1;
         pthread_cond_broadcast(&fault_cv);
         pthread_mutex_unlock(&fault_mu);
     }
     if (strstr(line, "device-lost candidate")) {
-        if (strstr(line, "key=1111111111111111") || strstr(line, "key=5555555555555555") ||
+        // 段 1 已正常退役：前一段在 GPU 上出错、到后一次提交才报丢设备时，报告要点到它（角色 retired、段号 1）
+        if (strstr(line, "role=retired signal=1 program=0 stage=cs key=1111111111111111 origin=lib "))
+            atomic_fetch_add(&retired_prev, 1);
+        else if (strstr(line, "key=1111111111111111") ||
             strstr(line, "key=6666666666666666") || strstr(line, "key=7777777777777777"))
             atomic_fetch_add(&non_candidates, 1);
-        if (strstr(line, "stage=vs key=4444444444444444")) atomic_fetch_add(&graphics_lib, 1);
+        if (strstr(line, "stage=vs key=4444444444444444 origin=lib ")) atomic_fetch_add(&graphics_lib, 1);
+        // 现编片元（装载时 precompiled=0）也是嫌疑：键取装载键，没有库件摘要（12-19：整局现编时报告要能点名）
+        if (strstr(line, "stage=fs key=5555555555555555 origin=live spirv_sha256=-") ||
+            strstr(line, "stage=cs key=a5a5a5a5a5a5a5a5 origin=live spirv_sha256=-")) {
+            atomic_fetch_add(strstr(line, "stage=fs") ? &graphics_live : &compute_live, 1);
+            s2a_test_logf("[%s] %s\n", cat ? cat : "", line);
+            return;
+        }
         if (strstr(line, "key=2222222222222222")) {
             if (strstr(line, "role=observed signal=2 ")) atomic_fetch_add(&observed, 1);
             if (strstr(line, "role=inflight signal=2 ")) atomic_fetch_add(&pending, 1);
@@ -151,7 +166,7 @@ void nvn_plat_log(int level, const char *cat, const char *line) {
         const char *got = strstr(line, "spirv_sha256=");
         if (!got || strcmp(got + strlen("spirv_sha256="), digest)) atomic_fetch_add(&bad_digest, 1);
     }
-    fprintf(stderr, "[%s] %s\n", cat ? cat : "", line);
+    s2a_test_logf("[%s] %s\n", cat ? cat : "", line);
 }
 
 static void done(void *user, const nvn_gpu_done *d) {
@@ -182,14 +197,15 @@ static nvn_gpu_shader load(const char *path, nvn_gpu_stage stage, unsigned key, 
     return shader;
 }
 
-static nvn_gpu_pipe compute_pipe(const char *path, unsigned key) {
-    nvn_gpu_shader sh = load(path, NVN_GPU_SH_CS, key, 1, compute_digest);
+static nvn_gpu_pipe compute_pipe_from(const char *path, unsigned key, int precompiled) {
+    nvn_gpu_shader sh = load(path, NVN_GPU_SH_CS, key, precompiled, precompiled ? compute_digest : NULL);
     nvn_gpu_stage_desc recipe = {.sh = sh};
     nvn_gpu_pipe pipe;
     GPU(nvn_gpu_cpipe_get(&recipe, NVN_GPU_PIPE_SYNC, &pipe, &err));
     nvn_gpu_shader_release(sh);
     return pipe;
 }
+static nvn_gpu_pipe compute_pipe(const char *path, unsigned key) { return compute_pipe_from(path, key, 1); }
 
 static void dispatch(nvn_gpu_cmd cmd, nvn_gpu_pipe pipe) {
     nvn_gpu_set_pipe(cmd, pipe);
@@ -236,6 +252,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[4], "submit")) mode = SUBMIT_LOSS;
     else if (!strcmp(argv[4], "concurrent")) mode = CONCURRENT_SUBMIT;
     else if (!strcmp(argv[4], "truncate")) mode = TRUNCATE;
+    else if (!strcmp(argv[4], "nocount")) { mode = FENCE_LOSS; nocount = 1; }
     else REQUIRE(0);
     struct s2a_vk_device device;
     char why[256] = "";
@@ -250,6 +267,7 @@ int main(int argc, char **argv) {
     const nvn_gpu_pipe graphics = graphics_pipe(argv[2], argv[3]);
     const nvn_gpu_pipe bound_only = compute_pipe(argv[1], 0x66);
     const nvn_gpu_pipe discarded = compute_pipe(argv[1], 0x77);
+    const nvn_gpu_pipe live = compute_pipe_from(argv[1], 0xa5, 0);   // 全现编的计算程序：没有任何库阶段，也要记
     nvn_gpu_cmd abort_cmd;
     GPU(nvn_gpu_cmd_begin(NULL, &abort_cmd, &err));
     dispatch(abort_cmd, discarded);
@@ -270,6 +288,7 @@ int main(int argc, char **argv) {
         dispatch(cmd, pipes[i]);
         if (i == 1) {
             draw(cmd, view, graphics);
+            dispatch(cmd, live);
             nvn_gpu_set_pipe(cmd, bound_only);
             nvn_gpu_dispatch(cmd, bound_only, 0, 1, 1, NULL, 0);
             if (mode == TRUNCATE)
@@ -285,7 +304,7 @@ int main(int argc, char **argv) {
     REQUIRE(vkDeviceWaitIdle(device.device) == VK_SUCCESS);
     release_wait();
     REQUIRE(!nvn_gpu_ok(nvn_gpu_fence_wait(2, UINT64_C(5000000000), &err)));
-    GPU(nvn_gpu_close(UINT64_C(5000000000), &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
     REQUIRE(s2a_vk_device_destroy(&device, 1) == 0);
     REQUIRE(atomic_load(&returned_loss) == (mode == SUBMIT_LOSS ? 2 : 1) &&
             atomic_load(&callbacks[1]) == NVN_GPU_DONE_OK + 1 &&
@@ -293,9 +312,9 @@ int main(int argc, char **argv) {
 
     unsigned failures = 0;
     const int has_fault = mode != CONCURRENT_SUBMIT;
-    if (fault_queries != 2 * has_fault || fault_addresses != has_fault || fault_vendor_codes != has_fault) {
-        printf("FAIL: driver fault queries/address/vendor expected %d/%d/%d got %d/%d/%d\n",
-               2 * has_fault, has_fault, has_fault, fault_queries, fault_addresses, fault_vendor_codes);
+    if (fault_queries != 2 * has_fault || fault_addresses != has_fault || fault_vendor_codes != has_fault || fault_direct != nocount) {
+        printf("FAIL: driver fault queries/address/vendor/direct expected %d/%d/%d/%d got %d/%d/%d/%d\n",
+               2 * has_fault, has_fault, has_fault, nocount, fault_queries, fault_addresses, fault_vendor_codes, fault_direct);
         failures++;
     }
     if (atomic_load(&gs_writebacks)) {
@@ -307,9 +326,12 @@ int main(int argc, char **argv) {
         printf("FAIL: %s candidates expected first/site/observed/inflight/uncertain=1/1/%d/%d/%d, got %d/%d/%d/%d/%d\n",
                argv[4], !submit, submit || !queue, queue, loss_reports, correct_site, observed, pending, uncertain); failures++;
     }
-    if (graphics_lib != 1 || non_candidates != 0 || bad_digest != 0) {
-        printf("FAIL: expected one recorded library VS, no non-candidates and correct module digests, got %d/%d/%d\n",
-               graphics_lib, non_candidates, bad_digest); failures++;
+    if (graphics_lib != 1 || graphics_live != 1 || compute_live != 1 || non_candidates != 0 || bad_digest != 0) {
+        printf("FAIL: expected one recorded library VS, one live FS, one live CS, no non-candidates and correct module digests, got %d/%d/%d/%d/%d\n",
+               graphics_lib, graphics_live, compute_live, non_candidates, bad_digest); failures++;
+    }
+    if (retired_prev != 1 || retired_header != 1) {
+        printf("FAIL: expected the retired segment 1 program named once and retired_segments=1, got %d/%d\n", retired_prev, retired_header); failures++;
     }
     if (recorded_tail != 0 || truncation != (mode == TRUNCATE)) {
         printf("FAIL: expected no overflow row and truncation=%d, got %d/%d\n", mode == TRUNCATE, recorded_tail, truncation); failures++;

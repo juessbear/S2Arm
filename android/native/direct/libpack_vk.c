@@ -7,6 +7,7 @@
 //   或 0x5A + (reg-128)×2；img 句柄在 0x120 区 → slot = 0x48 + reg×2。
 #include "libpack_vk.h"
 #include "spirv_storage.h"   // s2a_spirv_storage_need：顶点段写存储闸（同后端 spv_vertex_missing 一份判据）
+#include "spirv_gmem.h"
 #include "jv.h"   // 跨度式 JSON：_b.json 有长串字段（pos_slice 表 base64），s2a_json 短串上限吃不下
 #include "spirv_workgroup.h"   // s2a_spv_workgroup_bytes：计算出库的设备共享内存上限闸
 #include "../nvn/nvn_vk_program_result.h"   // SUPPORT_DEFAULT_BYTES：计算结果的 supportLayout.requiredSize
@@ -431,6 +432,22 @@ static uint32_t lp_texture_handle(const char *name) {
     return digits && digits <= 8 && !hex[digits] ? (uint32_t)strtoul(hex, NULL, 16) : 0;
 }
 
+// 与 DirectGpuAccessor.TrySeparateC2Ubo 同口径（#3457）：类型 1 / 2 句柄，贴图字在 c2 分离贴图表（= tex_word）、采样器半在游戏 UBO。
+//   名字里的 cb<slots>：贴图缓冲 = 2、采样器缓冲 = (slots >> 16) − 1 落在 c3..c16（UBO 槽 0..13）；采样器半边成员（samp_ubo）的 reg / off / sid
+//   必须与名字解出的一致（采样器槽、第二个字 × 4、类型 2 才是采样器号），任何一处对不上就不认，贴图照旧不挂槽（消费端如实拒）。
+static int lp_c2_ubo_sampler(const char *name, uint32_t handle, uint32_t tex_word, const struct lp_uword *sw) {
+    const uint32_t ty = handle >> 28;
+    if ((ty != 1 && ty != 2) || (handle & 0x3fff) != tex_word || sw->pair) return 0;
+    const char *end = strrchr(name, '_');
+    if (!end) return 0;
+    const char *start = end;
+    while (start > name && start[-1] != '_') start--;
+    if (end - start < 3 || memcmp(start, "cb", 2) || start + 2 + strspn(start + 2, "0123456789") != end) return 0;
+    const unsigned long slots = strtoul(start + 2, NULL, 10), hi = slots >> 16;
+    if ((slots & 0xffff) != 2 || hi < 4 || hi > 17) return 0;   // 采样器缓冲 hi − 1 在 3..16
+    return sw->reg == hi - 4 && sw->off == ((handle >> 14) & 0x3fff) * 4 && sw->sid == (ty == 2);
+}
+
 // 与 DirectGpuAccessor.TrySeparateC2 同口径：两个操作数字可以互换，来源必须各落在 c2 的两张表。
 static int lp_separate_c2(const char *name, uint32_t handle, uint32_t tex_word, uint32_t sampler_slot) {
     if (handle >> 28 != 1 || sampler_slot >= 128) return 0;
@@ -500,7 +517,7 @@ int s2a_libpack_single_combined(const uint8_t *spv, size_t n, uint32_t set, uint
 
 enum { LP_STAGE_BINDINGS = 64 };
 enum lp_binding_owner { LP_BINDING_ABSENT, LP_BINDING_GUEST, LP_BINDING_SUPPORT };
-struct lp_emitted_binding { uint32_t number; enum lp_binding_owner owner; };
+struct lp_emitted_binding { uint32_t number; enum lp_binding_owner owner; uint8_t sampled_cls; };
 struct lp_emitted_bindings {
     struct lp_emitted_binding entry[LP_STAGE_BINDINGS];
     int count, uses_v2;
@@ -508,6 +525,8 @@ struct lp_emitted_bindings {
 };
 struct lp_spv_bindings {
     uint32_t number[LP_STAGE_BINDINGS];
+    uint32_t var[LP_STAGE_BINDINGS];      // 带这个绑定号的变量 id
+    uint8_t unused[LP_STAGE_BINDINGS];    // 1 = 任何函数体里都没引用这个变量（入口静态不用，管线布局里可以没有它）
     int count, overflow, support, support_is_ubo, uses_nonzero_set;
 };
 struct lp_stage_contract {
@@ -522,7 +541,7 @@ _Static_assert(LP_NVN_STAGES == 6, "keys[6][8] in s2a_libpack_program_v1 is inde
 
 static void lp_record_binding(struct lp_emitted_bindings *bindings, uint32_t number, enum lp_binding_owner owner) {
     if (bindings->count < LP_STAGE_BINDINGS)
-        bindings->entry[bindings->count] = (struct lp_emitted_binding){number, owner};
+        bindings->entry[bindings->count] = (struct lp_emitted_binding){number, owner, 0};
     bindings->count++;
 }
 
@@ -547,9 +566,14 @@ static int lp_kind_metal_only(const char *kind) {
     return !strcmp(kind, "ubolen") || !strcmp(kind, "uvx") || !strcmp(kind, "lb") || !strcmp(kind, "sbsize") || !strcmp(kind, "tblead");
 }
 
+#include "libpack_texture_pool.h"
+#include "libpack_snum.h"
+
 static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_stage,
-                            int stage_no, const char *v1_stage, int compute, const uint8_t *spv, size_t spv_size,
-                            int reflect_only, int *sep, struct lp_emitted_bindings *emitted, char *why, size_t why_size) {
+                            int stage_no, const char *v1_stage, unsigned nvn, const uint8_t *spv, size_t spv_size,
+                            int reflect_only, int pool_binding, const struct s2a_libpack_gfx *gfx, struct lp_tex_pool pools[LP_POOLS],
+                            int *sep, struct lp_emitted_bindings *emitted, char *why, size_t why_size) {
+    const int compute = nvn == 5;
     struct s2a_jv arr;
     if (s2a_jv_obj_find(top, "bindings", &arr) || !s2a_jv_is_array(arr))
         return lp_fail(why, why_size, "%s: no bindings array", lib_stage);
@@ -569,16 +593,45 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
             return lp_fail(why, why_size, "%s bindings[%u] arg_id %u: binding number exceeds 16 bits", lib_stage, i, arg_id);
         uint32_t binding = arg_id * 6 + (uint32_t)stage_no;
         // 采样器半边：组合纹理在 .spv 只留一个合并变量、吃 texture 成员的号（dsh_vk ②）——v1 不出行
+        uint8_t dim = 0, ms = 0, arrayed = 0, depth = 0;
+        int half = lp_pool_half(msl, stage_no, &dim, &ms, &arrayed, &depth);
+        if (half >= 0) {
+            // 拒绝自相矛盾的反射。整池与单槽、组合纹理的读取语义不同。采样器池放 pools[0]，贴图池按出现顺序排在后面，
+            //   同一种贴图类型只能有一个（名字相同即类型相同）
+            struct s2a_jv reg;
+            uint32_t length = !gfx ? 0 : half ? gfx->sampler_array_length : gfx->texture_array_length;
+            int slot = 0;
+            if (!half) {
+                slot = 1;
+                while (slot < LP_POOLS && pools[slot].count && strcmp(pools[slot].name, msl)) slot++;
+            }
+            if (reflect_only || slot >= LP_POOLS || pools[slot].count || !length || length > (half ? 4096u : 65534u) ||
+                (!s2a_jv_obj_find(b, "reg", &reg) && !s2a_jv_is_null(reg)) ||
+                (half ? (strcmp(kind, "?") && strcmp(kind, "samp_pool")) : (strcmp(kind, "tex") && strcmp(kind, "tex_pool"))))
+                return lp_fail(why, why_size, "%s %s: invalid pool length or source", lib_stage, msl);
+            memcpy(pools[slot].name, msl, strlen(msl)+1);
+            pools[slot].binding = binding;
+            pools[slot].dim = dim; pools[slot].ms = ms; pools[slot].arrayed = arrayed; pools[slot].depth = depth;
+            pools[slot].count = length < 2 ? 2 : length;
+            emitted->uses_v2 = 1;
+            lp_record_binding(emitted, binding, LP_BINDING_GUEST);
+            jw_fmt(j, "%s{\"kind\":\"texture\",\"stage\":\"%s\",\"set\":0,\"binding\":%u,\"count\":%u,\"pool\":\"%s\"}",
+                   *sep ? "," : "", v1_stage, binding, pools[slot].count, half ? "sampler" : "texture");
+            *sep = 1;
+            continue;
+        }
         size_t ml = strlen(msl);
         int sampler_half = (ml > 5 && !strcmp(msl + ml - 5, "Smplr"));
         const char *v1kind = NULL; uint32_t slot = 0; int has_slot = 0;
         uint32_t sampler_slot = 0; int has_sampler_slot = 0;
         char provenance[320] = "";   // storage 三元出处（nvnSlot / uboSlot+uboOffset / uboPtr）；texture 的 uboHandle / sampler
+        uint8_t sampled_cls = 0;
         if (sampler_half) continue;
         if (!strcmp(kind, "tex") || !strcmp(kind, "tbuf") || !strcmp(kind, "tex_pool")) {
             uint32_t reg = 0; int has_reg = !jf_u32(b, "reg", &reg);
             v1kind = "texture";
             if (has_reg && strcmp(kind, "tex_pool")) { slot = lp_tex_slot_word(reg); has_slot = slot != 0; }
+            if (has_slot) sampled_cls = lp_snum_class(gfx, nvn, reg >= 128 ? 2 : -1, slot);
             // 只有经 c2 两张表读到类型 1 的来源才写 v2 samp_slot。仍是一条组合图像描述符，采样器半边不另出行。
             if (has_slot && reg >= 128 && !strcmp(kind, "tex")) {
                 char sn[72]; struct s2a_jv sb; char sk[24] = "";
@@ -591,6 +644,15 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
                     if (arg_id > (UINT32_MAX - (uint32_t)stage_no) / 6 || !s2a_libpack_single_combined(spv, spv_size, 0, binding))
                         return lp_fail_reflect(why, why_size, "%s %s: expected a single combined image sampler at set 0 binding %u", lib_stage, msl, binding);
                     emitted->uses_v2 = has_sampler_slot = 1;
+                } else if (!half && !strcmp(sk, "samp_ubo")) {
+                    // #3457：贴图在 c2 分离贴图表、采样器半在游戏 UBO：slot 照出，另带 sampler {source: ubo, handle}（同 tex_ubo 的采样器写法）
+                    struct lp_uword sw; struct jw u = {0};
+                    if (lp_uword_read(sb, sn, 1, &sw) || !lp_c2_ubo_sampler(msl, handle, slot, &sw)) has_slot = 0;
+                    else {
+                        jw_str(&u, ",\"sampler\":{\"source\":\"ubo\",\"handle\":"); lp_uword_emit(&u, &sw); jw_str(&u, "}");
+                        if (u.oom || !u.b || u.n >= sizeof provenance) { free(u.b); return lp_fail(why, why_size, "%s %s: sampler source too long", lib_stage, msl); }
+                        memcpy(provenance, u.b, u.n + 1); free(u.b);
+                    }
                 } else if (handle >> 28 || (!half && strcmp(sk, "samp_tex"))) has_slot = 0;
             }
         } else if (!strcmp(kind, "tex_ubo") || !strcmp(kind, "tbuf_ubo")) {
@@ -602,6 +664,8 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
             if (jf_str(b, "msl_type", ty, sizeof ty) || strncmp(ty, "array<", 6)) {
                 struct lp_uword w;
                 if (lp_uword_read(b, msl, 0, &w)) return lp_fail(why, why_size, "%s bindings[%u] %s: %s without reg 0..15 / off", lib_stage, i, msl, kind);
+                if (!w.pair && !w.sid && !(w.off % 4))
+                    sampled_cls = lp_snum_class(gfx, nvn, w.reg + 3, w.off / 4);
                 struct jw u = {0};
                 jw_str(&u, ",\"uboHandle\":"); lp_uword_emit(&u, &w);
                 char sn[72]; struct s2a_jv sb;
@@ -654,8 +718,9 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
             //   驱动段供数：各阶段存储缓冲表 + 0x610 / 0x644 等宿主字）；c2 = 驱动句柄表被当常量缓冲读（vp_c2 / fp_c2；layout_ent
             //   slot 2 → NVN_RB_DRV2，rp_draw 按完整驱动表填组合 / 图像 / 分离贴图 / 分离采样器四张表，同 iOS nvn_mtl.m DRV2；现编结果同号）。
             //   出处（_b.json drvcb bank）之外还要 .spv 证实同一绑定号是 set 0 的 Uniform Block，对不上就具名拒、不出死绑定；
-            //   其余 bank 照旧无槽、落到下面的「无来源」拒。静态 c0 读数只认 bank 0（c0_count）。
-            else if (!compute && has_bank && (bank == 0 || bank == 2)) {
+            //   其余 bank（1 / 3..23 / >=32）照旧无槽、落到下面的「无来源」拒。静态 c0 读数只认 bank 0（c0_count）；
+            //   NVN2 推常量槽 k = c[24 + k]（bank 24..31）图形也共用同一 256 字节推区（layout_ent 映 NVN_RB_PUSH）。
+            else if (!compute && has_bank && (bank == 0 || bank == 2 || (bank >= 24 && bank < 32))) {
                 if (!lp_spv_binding_is_set0_ubo(spv, spv_size, binding))
                     return lp_fail_reflect(why, why_size, "%s bindings[%u] %s drvcb bank %u binding %u is not a set 0 Uniform Block in the SPIR-V",
                                    lib_stage, i, msl, bank, binding);
@@ -684,10 +749,15 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
                 int pn = snprintf(provenance, sizeof provenance, ",\"cbSlot\":%u,\"cbOffset\":%u%s", cb_slot, cb_off, pv);
                 if (pn < 0 || (size_t)pn >= sizeof provenance) return lp_fail(why, why_size, "%s bindings[%u] provenance too long", lib_stage, i);
             }
-            // gmem_map/gmem_log/geometry：宿主哨兵槽，无 guest 映射——storage_kind 留 0，消费端如实报不支持；
+            // 只给逐指令验证并转换成功的只读表发哨兵槽，反射模式不能凭空造来源。
+            if (!strcmp(kind, "gmem_map") && pool_binding == (int)binding)
+                snprintf(provenance, sizeof provenance, ",\"cbSlot\":255,\"cbOffset\":0");
+            // gmem_log/geometry：宿主哨兵槽，无 guest 映射——storage_kind 留 0，消费端如实报不支持；
             //   sbuf_push（地址在 NVN2 推常量槽里，iOS SBUFQ）同样不挂来源（v1 没有推常量来源），与它出现前「sbuf 无槽号」的结果相同
         } else if (!strcmp(kind, "support")) {
             v1kind = "support";   // 程序级支撑缓冲，绑定号由本阶段换算
+        } else if (!strcmp(kind, "pmark")) {
+            v1kind = "poolMark";   // 整池贴图已读标记缓冲（Dsh.cs Reflect pmark）：没有客体来源，回放绑自持的那块（nvk_shader.c → NVN_RB_PMARK）
         } else {
             return lp_fail(why, why_size, "%s bindings[%u] %s kind '%s' not mappable", lib_stage, i, msl, kind);
         }
@@ -704,8 +774,8 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
         //   原因写进 why，不把死绑定写进结果。认得的来源：guest 槽；uboHandle 句柄（TEXU/TBUFU）；
         //   存储出处——图形只接 nvnSlot（layout_ent 只认 storage_kind 1），计算另接 uboPtr / uboSlot+uboOffset
         //   （compute_storage 三种映射；图形消费端还没接，出的照样是死绑定）。
-        int is_support = !strcmp(v1kind, "support");
-        int mappable = is_support || has_slot || strstr(provenance, "\"uboHandle\"")
+        int is_support = !strcmp(v1kind, "support"), is_pmark = !strcmp(v1kind, "poolMark");
+        int mappable = is_support || is_pmark || has_slot || (pool_binding == (int)binding && !strcmp(kind, "gmem_map")) || strstr(provenance, "\"uboHandle\"")
             || strstr(provenance, "\"nvnSlot\"")
             || (compute && (strstr(provenance, "\"uboPtr\"") || strstr(provenance, "\"uboSlot\"")));
         // 只要绑定表（reflect_only，张量核网络顶替）：模块不执行，存储类绑定拿不到来源（gmem_map 池表等）也不会被读写——
@@ -715,9 +785,10 @@ static int lp_emit_bindings(struct jw *j, struct s2a_jv top, const char *lib_sta
         if (!mappable)
             return lp_fail(why, why_size, "%s bindings[%u] %s kind '%s' has no consumable guest source", lib_stage, i, msl, kind);
         lp_record_binding(emitted, binding, is_support ? LP_BINDING_SUPPORT : LP_BINDING_GUEST);
+        if (emitted->count <= LP_STAGE_BINDINGS) emitted->entry[emitted->count-1].sampled_cls = sampled_cls;
         jw_fmt(j, "%s{\"kind\":\"%s\",\"stage\":\"%s\",\"set\":0,\"binding\":%u", *sep ? "," : "", v1kind, is_support ? "program" : v1_stage, binding);
         *sep = 1;
-        if (compute) jw_str(j, ",\"count\":1");   // 计算合同必填；.spv 里每个成员是单个描述符（数组形的 tex_c2a 等无槽，解析器另拒）
+        if (compute || is_pmark) jw_str(j, ",\"count\":1");   // 已读标记：消费端按单个描述符认（nvk_shader.c kind 5 count 1）   // 计算合同必填；.spv 里每个成员是单个描述符（数组形的 tex_c2a 等无槽，解析器另拒）
         if (has_slot) jw_fmt(j, ",\"slot\":%u", slot);
         if (has_sampler_slot) jw_fmt(j, ",\"samp_slot\":%u", sampler_slot);
         if (provenance[0]) jw_str(j, provenance);
@@ -769,6 +840,26 @@ static int lp_spv_binding_is_set0_ubo(const uint8_t *spv, size_t n, uint32_t bin
     return found == 1 && lp_spv_var_is_set0_ubo(w, nw, id);
 }
 
+// 池表版 Vulkan 仍读驱动常量段，Metal 反射可能已经消掉 c0。只恢复同阶段、
+// 同名、唯一的 set 0 Uniform Block，不用缺号推断纹理或任意 UBO。
+static int lp_pool_c0(const uint8_t *spv, size_t n, int stage, uint32_t binding) {
+    const char *name = stage == 0 ? "vp_c0" : stage == 4 ? "fp_c0" : NULL;
+    if (!name || binding % 6u != (uint32_t)stage || !lp_spv_binding_is_set0_ubo(spv, n, binding)) return 0;
+    const uint32_t *w = (const uint32_t *)spv;
+    uint32_t id = 0, named = 0;
+    for (size_t i = 5; i < n / 4; i += w[i] >> 16) {
+        if (!(w[i] >> 16) || (w[i] >> 16) > n / 4 - i) return 0;
+        if ((w[i] & 65535u) == SpvOpFunction) break;
+        if (w[i] == ((4u << 16) | SpvOpName) && !memcmp(w+i+2, name, 6)) {
+            if (named) return 0;
+            named = w[i+1];
+        }
+        if (w[i] == ((4u << 16) | SpvOpDecorate) && w[i+2] == SpvDecorationBinding && w[i+3] == binding)
+            id = w[i+1];
+    }
+    return named && named == id;
+}
+
 // 一个阶段：取键的 _b.json + _b.spv → 校验 → 往 jw 写 stage 项与 bindings 项。
 // 返回 0 成功 / 1 miss / -1 reject
 // .spv 实际声明的描述符绑定（OpDecorate Binding）与名为 support_buffer 的那一个。_b.json 是 Metal 反射，
@@ -792,7 +883,7 @@ static int lp_spv_read_bindings(const uint8_t *spv, size_t n, struct lp_spv_bind
                 sid = w[i + 1];
             }
             if (pass == 1 && op == 71 && wc >= 4 && w[i + 2] == 33) {   // OpDecorate <id> Binding <n>
-                if (out->count < LP_STAGE_BINDINGS) out->number[out->count++] = w[i + 3];
+                if (out->count < LP_STAGE_BINDINGS) { out->var[out->count] = w[i + 1]; out->number[out->count++] = w[i + 3]; }
                 else out->overflow = 1;
                 if (sid && w[i + 1] == sid) out->support = (int)w[i + 3];
             }
@@ -802,8 +893,84 @@ static int lp_spv_read_bindings(const uint8_t *spv, size_t n, struct lp_spv_bind
         }
     if (out->support >= 0 && !ambiguous_support)
         out->support_is_ubo = lp_spv_var_is_set0_ubo(w, nw, sid);
+    // 入口静态用不用（Vulkan 只要求管线布局含入口静态用到的资源）：函数体里任一指令的任一字等于变量 id 就算用到。
+    //   字面量碰巧等于 id 也算用到——只会多拒、不会把真用到的当成没用；入口接口表（OpEntryPoint）在函数体外，不算。
+    //   Dsh BindToArgIds 把入口没用到的资源变量排到 _b.json 之外的备用参数号上（常见：计算段的 cp_c0），这些可以不进布局
+    for (int k = 0; k < out->count; k++) out->unused[k] = 1;
+    int in_function = 0;
+    for (size_t i = 5; i < nw; ) {
+        uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
+        if (op == 54) in_function = 1;          // OpFunction
+        else if (op == 56) in_function = 0;     // OpFunctionEnd
+        else if (in_function)
+            for (uint32_t j = 1; j < wc; j++)
+                for (int k = 0; k < out->count; k++) if (w[i + j] == out->var[k]) out->unused[k] = 0;
+        i += wc;
+    }
     return 0;
 }
+// 顶点段 SPIR-V 的 Input 变量数值类必须与本笔顶点属性格式一致：Vulkan 规定顶点输入格式与着色器输入类型不匹配是未定义行为
+// （宽松驱动按原始位透传，严格驱动按格式类型转换，打包顶点被解码成错值）。attr_types 每位置 2 位，3 = 不检查。
+// 返回 1 = 一致，0 = 不匹配，-1 = 模块读不懂（按反射拒收，退回现编）。
+static int lp_vs_input_types_ok(const uint8_t *spv, size_t n, uint64_t attr_types, char *why, size_t why_size) {
+    if (!spv || (n & 3) || n < 20 || *(const uint32_t *)spv != 0x07230203u) return -1;
+    const uint32_t *w = (const uint32_t *)spv;
+    size_t nw = n / 4;
+    uint32_t bound = w[3];
+    if (!bound || bound > (1u << 22)) return -1;
+    uint8_t *kind = calloc(bound, 1);
+    uint8_t *builtin = calloc(bound, 1);
+    uint32_t *loc = calloc(bound, sizeof *loc);
+    uint32_t *ptr_to = calloc(bound, sizeof *ptr_to);
+    int rc = -1;
+    if (!kind || !builtin || !loc || !ptr_to) goto out;
+    for (size_t i = 5; i < nw; ) {
+        uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
+        if (!wc || i + wc > nw) goto out;
+        if (op == 21 && wc >= 4 && w[i + 1] < bound && w[i + 2] == 32)
+            kind[w[i + 1]] = w[i + 3] ? 3 : 2;   // OpTypeInt 32：有符号 3 / 无符号 2
+        else if (op == 22 && wc >= 3 && w[i + 1] < bound && w[i + 2] == 32)
+            kind[w[i + 1]] = 1;                   // OpTypeFloat 32
+        else if (op == 23 && wc >= 4 && w[i + 1] < bound && w[i + 2] < bound)
+            kind[w[i + 1]] = kind[w[i + 2]];      // OpTypeVector：取分量标量类
+        else if (op == 32 && wc >= 4 && w[i + 1] < bound)
+            ptr_to[w[i + 1]] = w[i + 3] < bound ? w[i + 3] + 1 : 0;   // OpTypePointer → 指向类型 + 1
+        else if (op == 71 && wc >= 3 && w[i + 1] < bound) {
+            if (w[i + 2] == 30 && wc >= 4) loc[w[i + 1]] = w[i + 3] < 32 ? w[i + 3] + 1 : 0xffffffffu;   // Location
+            else if (w[i + 2] == 11) builtin[w[i + 1]] = 1;                                            // BuiltIn
+        }
+        i += wc;
+    }
+    for (size_t i = 5; i < nw; ) {
+        uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
+        if (!wc || i + wc > nw) goto out;
+        if (op == 59 && wc >= 4 && w[i + 3] == 1) {   // OpVariable Input
+            uint32_t var = w[i + 2], pty = w[i + 1];
+            if (var >= bound || pty >= bound) goto out;
+            if (builtin[var] || !loc[var] || loc[var] > 32) { i += wc; continue; }
+            uint32_t l = loc[var] - 1;
+            uint32_t pointee = ptr_to[pty] ? ptr_to[pty] - 1 : 0;
+            uint8_t k = ptr_to[pty] && pointee < bound ? kind[pointee] : 0;
+            if (!k) goto out;
+            uint32_t expect = (uint32_t)((attr_types >> (2 * l)) & 3u);
+            if (expect != 3 && k != expect + 1) {
+                static const char *const kname[] = {"unknown", "float", "uint", "sint"};
+                static const char *const ename[] = {"float", "uint", "sint", "unknown"};
+                if (why && why_size)
+                    snprintf(why, why_size, "vertex input location %u is %s in SPIR-V but bound vertex format is %s",
+                             l, kname[k], ename[expect]);
+                rc = 0;
+                goto out;
+            }
+        }
+        i += wc;
+    }
+    rc = 1;
+out:
+    free(kind); free(builtin); free(loc); free(ptr_to);
+    return rc;
+}
+
 // 片元输出映射（同现编结果 info.fragmentOutputMap：每个颜色目标 4 位，第 c 分量 = 位 4×location + c）：按 .spv 的 Output 变量推。
 //   缺了这一项消费端按全 1（不屏蔽）处理，着色器没写的颜色目标也会被写入未定义值（延迟渲染的 G 缓冲被冲掉，王国之泪整屏发暗）。
 //   0 = 推出；-1 = 读不懂（数组输出、location ≥ 8、没 Location 的非内建输出等），调用方不出这一项
@@ -990,7 +1157,7 @@ static int lp_finish_v2_bindings(const struct lp_stage_contract *stage, struct j
                 return lp_fail_reflect(why, why_size, "%s %s binding %u is owned by support_buffer",
                                stage->key, stage->spv_name, binding);
             add_support = owner == LP_BINDING_ABSENT;
-        } else if (owner == LP_BINDING_ABSENT) {
+        } else if (owner == LP_BINDING_ABSENT && !declared->unused[i]) {
             return lp_fail_reflect(why, why_size, "%s %s binding %u has no mappable %s binding",
                            stage->key, stage->spv_name, binding, stage->json_name);
         }
@@ -1209,10 +1376,40 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
         }
         if (nvn == 1 && gfx) lp_adapt_fragment(gfx->color_outputs, &spv, &sn);
         const int stage_no = lp_stage_no(st);
+        int pool_binding = -1;
         const int refl = gfx && gfx->reflect_only;   // 只要绑定表（s2a_libpack_gfx.reflect_only）：下面三道「能不能在本设备上跑」的闸不核
+        if (!refl && nvn == 0 && !compute && gfx && gfx->attr_types_valid) {
+            char iw[160] = "";
+            if (lp_vs_input_types_ok(spv, sn, gfx->attr_types, iw, sizeof iw) != 1) {
+                lp_fail_reflect(why, why_size, "vertex_input_type: %s %s %s", khex, sname, iw[0] ? iw : "input type unreadable");
+                goto done;
+            }
+        }
         if (!refl) {
             int window = lp_stage_ssbo_window(top, gfx, stage_no, spv, sn, contract, why, why_size);
             if (window != 0) { out = window; goto done; }
+        }
+        // 先守住原有窗口证明。整池的相对读取不能替其它存储绑定证明它们的对齐和范围。
+        if (!refl && lp_spv_has_capability(spv, sn, SpvCapabilityPhysicalStorageBufferAddresses) == 1) {
+            // 单有能力声明不能证明使用了池表。没有哨兵时，交回原本的能力和绑定检查。
+            int has_pool = 0;
+            struct s2a_jv list, b;
+            if (s2a_jv_obj_find(top, "bindings", &list) || !s2a_jv_is_array(list)) {
+                lp_fail_reflect(why, why_size, "%s missing pool bindings", khex); goto done;
+            }
+            struct s2a_jv_it it; s2a_jv_arr_begin(list, &it);
+            while (s2a_jv_arr_next(&it, &b) == 1) {
+                char kind[32]; uint32_t arg, rw;
+                if (jf_str(b, "kind", kind, sizeof kind) || !strcmp(kind, "gmem_log")) { has_pool = 1; pool_binding = -1; break; }
+                if (strcmp(kind, "gmem_map")) continue;
+                has_pool = 1;
+                if (pool_binding >= 0 || jf_bool(b, "rw", &rw) || rw || jf_u32(b, "arg_id", &arg) ||
+                    arg > (UINT16_MAX - (uint32_t)stage_no) / 6) { pool_binding = -1; break; }
+                pool_binding = (int)arg * 6 + stage_no;
+            }
+            if (has_pool && (pool_binding < 0 || s2a_spv_gmem_lower(spv, &sn, 0, (uint32_t)pool_binding))) {
+                lp_fail_reflect(why, why_size, "%s unsupported physical memory operation or pool binding", khex); goto done;
+            }
         }
         if (!refl) {   char cw[128] = ""; const size_t sn0 = sn; const uint64_t il0 = s2a_libpack_interlock_dropped();
             if (s2a_libpack_spv_admit_caps(spv, &sn, cw, sizeof cw)) { lp_fail_reflect(why, why_size, "%s %s %s", khex, sname, cw); goto done; }
@@ -1277,22 +1474,43 @@ static int lp_stage_emit(struct s2a_libpack *lp, const uint8_t key[8], unsigned 
         const char *v1_stage = lp_v1_stage_name(st);
         struct lp_emitted_bindings *emitted = &contract->emitted;
         struct lp_spv_bindings *declared = &contract->declared;
-        if (lp_emit_bindings(binds, top, st, stage_no, v1_stage, compute, spv, sn, refl, bind_sep, emitted, why, why_size)) goto done;
+        struct lp_tex_pool pools[LP_POOLS] = {0};
+        if (lp_emit_bindings(binds, top, st, stage_no, v1_stage, nvn, spv, sn, refl, pool_binding, gfx, pools,
+                             bind_sep, emitted, why, why_size)) goto done;
+        int any_pool = 0;
+        for (int k = 0; k < LP_POOLS; k++) any_pool |= pools[k].count != 0;
+        if (any_pool) {
+            if (!lp_pool_specialize(&spv, &sn, pools, gfx)) {
+                lp_fail_reflect(why, why_size, "%s unsupported texture/sampler pool arrays", khex);
+                goto done;
+            }
+            if (gfx->uses_pool_arrays) *gfx->uses_pool_arrays = 1;
+        }
         if (lp_spv_read_bindings(spv, sn, declared)) {
             lp_fail_reflect(why, why_size, "%s %s decorations unreadable", khex, sname);
             goto done;
         }
+        if (gfx && gfx->sampled_numeric) lp_adapt_sampled_numeric(contract, &spv, &sn);
         if (!emitted->uses_v2) {
             // v1 沿用按反射核对和补写。若另一段选了 v2，整份合成时会重新核对实际发出记录。
             for (int i = 0; i < declared->count; i++) {
                 uint32_t binding = declared->number[i];
                 int skipped = 0;
                 if (lp_json_has_binding(top, stage_no, binding, &skipped)) continue;
+                if (pool_binding >= 0 && !skipped && !emitted->c0_count && lp_pool_c0(spv, sn, stage_no, binding)) {
+                    jw_fmt(binds, "%s{\"kind\":\"uniform\",\"stage\":\"%s\",\"set\":0,\"binding\":%u,\"slot\":0}",
+                           *bind_sep ? "," : "", v1_stage, binding);
+                    *bind_sep = 1;
+                    emitted->c0_count = 1; emitted->c0_binding = binding;
+                    lp_record_binding(emitted, binding, LP_BINDING_GUEST);
+                    continue;
+                }
                 if ((int)binding == declared->support) {
                     lp_emit_support(binds, bind_sep, binding, compute);
                     lp_record_binding(emitted, binding, LP_BINDING_SUPPORT);
                     continue;
                 }
+                if (declared->unused[i] && !skipped) continue;   // 入口静态不用、反射也没列：不进布局（见 lp_spv_read_bindings）
                 lp_fail_reflect(why, why_size, "%s %s binding %u has no %s%s binding", khex, sname, binding, skipped ? "mappable " : "", jname);
                 goto done;
             }
@@ -1348,7 +1566,8 @@ int s2a_libpack_profile_geometry_shader(const char *profile_json, size_t profile
 //   不认得的种类按「可能是存储」处理：库以后加了新的存储类绑定，也不会被悄悄当成「没用存储缓冲」。
 static int lp_kind_storage_class(const char *kind) {
     static const char *const non_storage[] = { "tex", "tbuf", "tex_pool", "tex_ubo", "tbuf_ubo", "tex_c2a", "samp", "samp_id", "samp_ubo",
-        "samp_c2a", "samp_pool", "samp_tex", "img", "img_ubo", "cbuf", "c1", "ubolen", "uvx", "lb", "sbsize", "tblead", "drvcb", "support" };
+        "samp_c2a", "samp_pool", "samp_tex", "img", "img_ubo", "cbuf", "c1", "ubolen", "uvx", "lb", "sbsize", "tblead", "drvcb", "support",
+        "pmark" };   // pmark：整池贴图已读标记，回放自持的那块，不是游戏的存储缓冲
     if (!strcmp(kind, "sbuf")) return 1;
     for (size_t i = 0; i < sizeof non_storage / sizeof non_storage[0]; i++) if (!strcmp(kind, non_storage[i])) return 0;
     return -1;
@@ -1429,6 +1648,7 @@ int s2a_libpack_program_v1(const struct s2a_libpack *lp_c, const uint8_t keys[6]
     struct s2a_libpack *lp = (struct s2a_libpack *)lp_c;
     g_lp_why = S2A_LIBPACK_WHY_NONE;
     if (!lp || !lp->p.idx || !keys || !json || !json_len || !stages) return S2A_LIBPACK_INVALID;
+    if (gfx && gfx->uses_pool_arrays) *gfx->uses_pool_arrays = 0;
     *json = NULL; *json_len = 0;
     const int count = !gfx || !gfx->speculative;
     // 图形接受口径同现编（DirectProgram.Parse）：vs+fs，或 vs+gs+fs（几何走原生几何阶段），或只有 vs（只写深度的绘制：
@@ -1439,7 +1659,7 @@ int s2a_libpack_program_v1(const struct s2a_libpack *lp_c, const uint8_t keys[6]
         if (count) atomic_fetch_add(&g_misses, 1);
         return S2A_LIBPACK_MISS;
     }
-    if (gfx && gfx->zremap && ((stages != 0x1 && stages != 0x3) || gfx->require_ssbo_window)) {
+    if (gfx && gfx->zremap && stages != 0x1 && stages != 0x3) {   // 叠存储窗口可以：两段改写互不相干（顶点段 Position.z / 具名窗口掩码常量）
         if (count) atomic_fetch_add(&g_rejects, 1);
         return lp_fail(why, why_size, "vsdepth_program_shape");
     }

@@ -140,6 +140,12 @@ int s2a_program_cache_probe(const char *dir, const uint8_t identity[32], uint8_t
     if (len) *len = 0;
     return 1;   // 没有文件（返回值口径见 program_cache.h）
 }
+// 异步落盘：这个夹具没有缓存目录，不写盘、按「已交出」回 0。#3371 起推演取库线程取到后会走到这条（原先 --gc-sections 剪掉），
+//   不给替身时 host_link 会为它补链整份 program_cache.c，和上面三个替身重复定义（门禁 b27b6e602b284a35 链接红）
+int s2a_program_cache_store_async(const char *dir, const uint8_t identity[32], const uint8_t *bytes, size_t len) {
+    (void)dir; (void)identity; (void)bytes; (void)len;
+    return 0;
+}
 int s2a_offline_library_fetch(const char *revision_root, const struct s2a_offline_request *request,
                               struct s2a_offline_program *out, char *why, size_t why_size) {
     (void)revision_root; (void)request; (void)why; (void)why_size;
@@ -276,6 +282,14 @@ static void case_borrow_return_reset(void) {
     rp_shader_prog_return(id);
     CHECK(rp_shader_prog_borrowed() == 0, "归还完借用数 = 0（实测 %d）", rp_shader_prog_borrowed());
     CHECK(nvk_shader_warm_quiesce(50) == 0, "借用归零后静默成功");
+    {   // 撤下的出库版（lib_bad，lib_entry_retire 在发布锁里置）：同身份的现编版发布前身份表里还挂着它，不得借给后台建管线
+        struct rp_prog *mp = (struct rp_prog *)p;
+        mp->lib_bad = 1;
+        const struct rp_prog *p3 = NULL;
+        CHECK(rp_shader_prog_borrow(id, &p3) == 0 && p3 == NULL, "撤下的出库版借不到（lib_bad）");
+        CHECK(rp_shader_prog_borrowed() == 0, "借不到不计借用（实测 %d）", rp_shader_prog_borrowed());
+        mp->lib_bad = 0;
+    }
     int rel0 = g_release_calls;
     rp_shader_reset();   // 收尾：释放该程序的两份阶段句柄
     CHECK(g_release_calls - rel0 == 2, "收尾释放阶段句柄（期望 2，实测 %d）", g_release_calls - rel0);

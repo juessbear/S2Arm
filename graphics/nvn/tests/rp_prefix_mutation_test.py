@@ -6,7 +6,6 @@ import pathlib
 import shutil
 import subprocess
 import sys
-import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / 'tools'))
 import cc_cache  # noqa: E402
 
@@ -20,7 +19,7 @@ FLAGS = ['-O1', '-g', '-std=c11', '-D_DEFAULT_SOURCE', '-DS2A_TEST_TS_ALLOC', '-
          '-Wall', '-Wextra', '-Wno-unused-parameter',
          '-I.', '-Igraphics/nvn/gfx/nvn', '-Igraphics/nvn/gfx/nvn/include', '-Igraphics/nvn/gfx/tex', '-Igraphics/nvn/replay']
 
-# Darwin 的 ld64 不接受未定义弱引用：按源码登记（弱链接[replay]）逐个放行（与 native-test-nvn_* 同款）
+# Darwin 的 ld64 不接受未定义弱引用：按源码弱声明推出的放行集逐个放行（与 native-test-nvn_* 同款）
 WEAK = subprocess.run([sys.executable, str(REPO / 'tools/weak_link_decl.py'), 'flags', 'replay'],
                       check=True, capture_output=True, text=True).stdout.split() if sys.platform == 'darwin' else []
 
@@ -29,8 +28,8 @@ MUTANTS = [
      'if (0) rc_note(ad, 1);\n                break; }', 'RED P2-rc'),
     ('skip_defer 漏跳事件登记（回写账翻倍）', 'if (g_exec_skip_defer) break;   // 并行录制者：事件回写登记已由前缀走按流序做过',
      'if (0) break;   // 变异：不跳', 'RED P3-sub'),
-    ('前缀走漏掉段栅栏发布', 'memcpy(&s, a, 8); fsync_defer(s); break; }',   # 前缀走登记待发布，提交交后端后统一发布（rp_exec.c fsync_defer）
-     'memcpy(&s, a, 8); if (0) fsync_defer(s); break; }', 'RED P5-fence'),
+    ('前缀走漏掉段栅栏发布', 'memcpy(&sg, a + 8, 8); fsync_defer(s, (uint32_t)sg); break; }',   # 前缀走登记待发布（带代号），提交交后端后统一发布（rp_exec.c fsync_defer）
+     'memcpy(&sg, a + 8, 8); if (0) fsync_defer(s, (uint32_t)sg); break; }', 'RED P5-fence'),
 ]
 
 
@@ -42,7 +41,7 @@ def build(work: pathlib.Path, exec_src: pathlib.Path, out: pathlib.Path, werror:
 
 def main() -> int:
     fails = []
-    with tempfile.TemporaryDirectory(prefix='rp_prefix_mut_') as td:
+    with cc_cache.fixed_src_dir('rp_prefix_mut') as td:
         work = pathlib.Path(td)
         base = work / 'rp_exec_base.c'
         shutil.copy(REPO / 'graphics/nvn/replay/rp_exec.c', base)

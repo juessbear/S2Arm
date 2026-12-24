@@ -6,21 +6,21 @@
 
 /* 结果 bindings 条数的合同上限——按 producer 合同推导，不是拍出来的常量：
  * DirectAllocator/DirectProfile 每阶段至多 18 uniform（NVN/Maxwell cbuf 槽）+
- * 16 storage（存储描述符表项）+ 64 texture（执行层组合纹理上限）+ 16 image；
+ * 32 storage（NVN 存储缓冲表 16 + 计算阶段的 UBO 指针表 16）+ 64 texture（执行层组合纹理上限）+ 16 image；
  * DirectShaderCompiler 的图形程序固定 vs+fs+gs 三阶段，再加 1 条全程序共享的
- * support binding：1 + 3×(18+16+64+16) = 343。compute 程序仅 cs 一阶段
- * （1+18+16=35），同一上限同样覆盖。
+ * support binding：1 + 3×(18+32+64+16) = 391。compute 程序仅 cs 一阶段
+ * （1+18+32=51），同一上限同样覆盖。
  * 超过此数的结果已违反 s2a-direct-program-v1 合同或已损坏——照旧准确失败，
  * 绝不静默截断。设备端能否容纳另由 maxDescriptorSet* / maxPerStageDescriptor*
  * 校验把关：compute 侧在 nvn_vk_compute.c 建对象前显式比对设备限额（why =
  * "compute descriptors exceed device limits"）；图形侧当前没有消费点，靠
  * vkCreateDescriptorSetLayout 返回 VK_ERROR 兜底（准确报红但不可定位，显式比对待补）。 */
 #define FD_STAGE_MAX_UNIFORMS 18
-#define FD_STAGE_MAX_STORAGE 16
+#define FD_STAGE_MAX_STORAGE 32
 #define FD_STAGE_MAX_TEXTURES 64
 #define FD_STAGE_MAX_IMAGES 16
 /* Replay's RP_TEXARR_MAX; validate before the 16-bit backend layout count. */
-#define FD_MAX_ARRAY_ELEMENTS 64
+#define FD_MAX_ARRAY_ELEMENTS 256
 /* Parsed layout needs more descriptors than the replay layer can bind per array. */
 #define NVK_PROGRAM_ARRAY_UNSUPPORTED (-2)
 #define FD_GRAPHICS_STAGE_COUNT 3
@@ -56,7 +56,7 @@ struct fd_ubo_word { uint8_t slot, sid, pair, pair_slot, pair_sid; uint16_t offs
 enum { FD_SAMP_NONE = 0, FD_SAMP_UBO, FD_SAMP_ID, FD_SAMP_SLOT };   // fd_binding.samp_src
 
 struct fd_binding {
-    int set, binding, kind;   // kind: 0 uniform/support, 1 storage, 2 texture, 3 image, 4 计算共享内存溢出缓冲（spill）
+    int set, binding, kind;   // kind: 0 uniform/support, 1 storage, 2 texture, 3 image, 4 计算共享内存溢出缓冲（spill），5 整池贴图已读标记缓冲（poolMark，回放 NVN_RB_PMARK）
     int slot;
     uint16_t count;           // 描述符数组长度（不是数组为 1）。kind==2 且 count>1 = 从句柄表第 slot 项起的贴图数组
     char stage[16];
@@ -72,7 +72,8 @@ struct fd_binding {
     // kind==2 且 tex_ubo = 0、tex_slot >= 128、samp_src = FD_SAMP_ID（#1594，v2 的 constSampler）：贴图字在 c2 分离贴图表，
     //   采样器池下标 samp_val（0..4095）是着色器里的立即数；samp_slot 仍为 -1。回放的采样器号 = 贴图字高 12 位 | 池下标（Ryujinx ReadPackedId，字高位为 0 时就是池下标）。
     //   计算阶段（#1594 片 7）也接这一种形态（samp_pool = 1）；片 10 起计算阶段也接游戏 UBO 来源的类型 3 句柄（下一条的形态：tex_ubo = 1，同图形）。
-    // kind==2 且 pool != 0：整池数组（追不到槽的句柄回退，编译结果 "pool"）。1 = 贴图池（只是贴图半边）、2 = 采样器池（只是采样器半边），
+    // kind==2 且 pool != 0：整池数组（追不到槽的句柄回退，编译结果 "pool"）。1 = 贴图池（只是贴图半边）、2 = 采样器池（只是采样器半边）；
+    //   pool==1 且 texel_buffer=1 = 整池纹素缓冲（"pool":"buffer-texture"，SPIR-V Dim=Buffer 声明，NVN_RB_TEXP → UNIFORM_TEXEL_BUFFER 数组），
     //   count = 池长（2..65534，不受 FD_MAX_ARRAY_ELEMENTS 限制），slot / tex_slot / samp_slot 都没有。宿主映射到 NVN_RB_TEXP / NVN_RB_SAMPP。
     //   图形阶段与计算阶段（stage "cs"，stage_idx 5）同一份合同
     uint8_t pool;
@@ -99,7 +100,7 @@ struct fd_binding {
  *   stages 里的 vs 是去写版；写存储的那部分是这份计算版（Ryujinx 顶点转计算），回放在这笔绘制之前派发。
  *   保留位（Ryujinx ResourceReservations(vertexAsCompute)）：常量缓冲 set 0 / info_binding = vb_info（Ryujinx VertexInfoBuffer，FD_VC_INFO_BYTES 字节），
  *   存储缓冲 set 1 / output_binding = vertex_output（顶点数 × 实例数 × output_bytes），缓冲贴图 set 2 / index_binding = 索引（u32 读）。
- *   绑定表只有一个阶段（"vs"，状态取顶点阶段的槽）加 support，上限 = 1 + 18 + 16 + 64 + 16（同 FD_MAX_BINDINGS 的推导，单阶段）。 */
+ *   绑定表只有一个阶段（"vs"，状态取顶点阶段的槽）加 support，上限 = 1 + 18 + 32 + 64 + 16（同 FD_MAX_BINDINGS 的推导，单阶段）。 */
 #define FD_VC_MAX_BINDINGS (1 + FD_STAGE_MAX_UNIFORMS + FD_STAGE_MAX_STORAGE + FD_STAGE_MAX_TEXTURES + FD_STAGE_MAX_IMAGES)
 #define FD_VC_INFO_BYTES 1056u   // VertexInfoBuffer：vertex_counts、geometry_counts 两个 uvec4 + vertex_strides、vertex_offsets 各 32 个 uvec4（std140 步长 16）
 #define FD_VC_MAX_OUTPUT_BYTES 1024u   // 每顶点输出上限：Ryujinx FillIoOffsetMap 至多 位置 4 + 点大小 1 + 裁剪距离 8 + 层 / 视口号 / 视口掩码 + 32 个通用属性 × 4 < 256 个 32 位字
@@ -143,7 +144,7 @@ int nvn_vk_spirv_link_ok(const uint8_t *producer, size_t producer_bytes, const u
 #endif
 
 /* Compute keeps its own stage layout; graphics stage indices remain unchanged. */
-enum nvn_vk_storage_mapping { NVK_STORAGE_UNKNOWN, NVK_STORAGE_NVN, NVK_STORAGE_UBO_PTR, NVK_STORAGE_UBO_ADDRESS, NVK_STORAGE_PUSH };   /* PUSH：NVN2 推常量槽 index、槽内偏移 offset（c[24 + index]） */
+enum nvn_vk_storage_mapping { NVK_STORAGE_UNKNOWN, NVK_STORAGE_NVN, NVK_STORAGE_UBO_PTR, NVK_STORAGE_UBO_ADDRESS, NVK_STORAGE_PUSH, NVK_STORAGE_GMEM, NVK_STORAGE_GMEM_LOG };   /* PUSH：NVN2 推常量槽 index、槽内偏移 offset（c[24 + index]）；GMEM：池表与数据镜像；GMEM_LOG：池表写日志位图（cbOffset 4） */
 struct nvn_vk_compute_storage {
     uint32_t cb_slot, cb_offset; /* source constant buffer and byte offset */
     int writable; /* proven BufferUsageFlags.Write */

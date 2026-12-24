@@ -15,6 +15,11 @@ default_out="$test_root/build/tests/fps-limit"
 if [[ "$high" == 1 ]]; then default_out="$test_root/build/tests/fps-limit-high-refresh"; fi
 out=${FPS_LIMIT_BUILD:-$default_out}
 [[ "$out" = /* ]] || out="$test_root/$out"
+# FPS_PLAN_ONLY=1（12-17）：只核矩阵结构——不编、不起窗口，按同一份场景表把每格名字走一遍，核场景数 / 名字不重复，几秒。
+#   本测整套按真实显示时钟判、在 timing 表里（车上不跑、合入后每晚跑），场景数这类确定性的核对跟着它挪到了合入后：12-17 加一格漏改
+#   expected_cases，车上没拦、合入后 main 红。plan 档在车上跑的 nvn 子键里（graphics/gate.sh fps_plan）
+plan=${FPS_PLAN_ONLY:-0}
+if [[ "$plan" != 1 ]]; then
 [[ -n ${FPS_WIDEN_LIB:-} && -r "$FPS_WIDEN_LIB" ]] || { echo 'FPS_WIDEN_LIB 必须指向预先准备、与被测源码一致的生产 Widen' >&2; exit 2; }
 widen=$FPS_WIDEN_LIB
 mkdir -p "$out/host"
@@ -54,7 +59,8 @@ xcrun --sdk macosx clang "${common[@]}" -std=gnu11 -fobjc-arc \
     -framework QuartzCore -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers -lc++ > "$out/link.log" 2>&1
 shasum -a 256 "$test_root/graphics/nvn/tests/t_fps_limit.m" "${objects[@]}" "$out/nvn/mac/libnvn.a" "$out/gal/mac/libnxgal.a" "$out/dsx/mac/libdsx.a" "$widen" "$out/t_fps_limit" > "$out/link-inputs.sha256"
 if [[ ${FPS_BUILD_ONLY:-0} == 1 ]]; then exit 0; fi
-bad=0; cases=0; incomplete=0
+fi   # plan 档到此为止不编
+bad=0; cases=0; incomplete=0; plan_names=" "
 run_case() {
     local backend=$1 link=$2 api=$3 fps=$4 interval=$5 hz=$6 expected=$7 window=$8 hud=${9:-0} dynamic=${10:-0} pin=${11:-0} return_one=${12:-0} focus=${13:-0} stall=${14:-0} split=${15:-0} flap=${16:-0}
     local name="$backend-link$link-$api-fps$fps-itv$interval-hz$hz-window$window"
@@ -70,6 +76,11 @@ run_case() {
     if [[ ${FPS_FOCUS_BREAK_RUN:-0} == 1 ]]; then name="$name-negctl"; fi
     if [[ -n ${FPS_TEST_SLOW_MS:-} ]]; then name="$name-slow${FPS_TEST_SLOW_MS}"; fi
     if [[ -n ${FPS_TEST_PRESLOW_MS:-} ]]; then name="$name-preslow${FPS_TEST_PRESLOW_MS}"; fi
+    if [[ ${FPS_TEST_FOCUS_SYSTEM_RESIGN:-0} == 1 ]]; then name="$name-sysresign"; fi
+    if [[ "$plan" == 1 ]]; then   # 只走结构：同名两格会互相盖日志、计数却照加，按红
+        if [[ "$plan_names" == *" $name "* ]]; then echo "FAIL 场景名重复：$name"; bad=$((bad + 1)); fi
+        plan_names="$plan_names$name "; cases=$((cases + 1)); echo "PLAN $name"; return 0
+    fi
     # 浮层目标：本测游戏没被抬高，有原生节拍（交换间隔 ≥1、刷新率 >0）时上限不压，目标 = 游戏帧率 hz / 间隔；没有原生节拍时目标 = 上限（11-25 #502）
     local hud_target=$fps
     if [[ "$interval" -gt 0 && "$hz" -gt 0 ]]; then hud_target=$((hz / interval)); fi
@@ -175,7 +186,10 @@ if [[ ${FPS_FOCUS_ONLY:-0} == 1 ]]; then
     for backend in mtl4 mtl3; do run_case "$backend" 1 nvn 30 3 60 50 1 0 0 0 0 1; done
     # 开局慢：失焦前每帧多 200 ms，20 Hz 那一批先于失焦凑满（按事件先后判，见上方焦点判据）
     FPS_TEST_PRESLOW_MS=200 run_case mtl4 1 nvn 30 3 60 50 1 0 0 0 0 1
-    printf 'fps limit focus probes: %d/3 passed, %d untested (logs: %s)\n' "$((cases - bad))" "$incomplete" "$out"
+    # 桌面有人切 App（12-15 门禁机）：模拟恢复后来一条系统真实失活通知 → 生产失活处理按焦点读数判（读到模拟值）、照绿；
+    #   生产无条件发布「没焦点」时就是门禁机上那种「恢复后 active=0、新一批凑不满」红
+    if [[ "$S2A_FRONT_NO_ACTIVATE" == 1 ]]; then FPS_TEST_FOCUS_SYSTEM_RESIGN=1 run_case mtl4 1 nvn 30 3 60 50 1 0 0 0 0 1; fi
+    printf 'fps limit focus probes: %d/%d passed, %d untested (logs: %s)\n' "$((cases - bad))" "$cases" "$incomplete" "$out"
     # 【负对照开始】焦点模拟开着时，把生产窗口委托的失 / 得 key 处理换成空实现（处理路径坏掉）：焦点格必须红
     if [[ "$S2A_FRONT_NO_ACTIVATE" == 1 ]]; then
         b0=$bad; FPS_FOCUS_BREAK_RUN=1 run_case mtl4 1 nvn 30 3 60 50 1 0 0 0 0 1 2> /dev/null || true
@@ -209,6 +223,17 @@ elif [[ "$high" == 0 ]]; then
     # 慢帧落刻度（11-23）：GL 上限 60（周期 16.7 ms）、每帧多花 20 ms——帧长在 1～2 个周期之间，按刻度应落在第 2 个刻度（33.3 ms）；
     #   旧做法「从现在重新起拍再整睡一周期」是帧长 + 16.7 ≈ 40 ms。判据看「每帧都多跨刻度」（计数），帧间隔中位作读数
     FPS_TEST_SLOW_MS=20 run_case mtl4 0 gl 60 0 60 16.666667 0
+    # 慢机替身（12-16）：NVN 原生 60 拍、无显示链接、每帧游戏多花 25 ms（门禁机负载下这一格墙钟均值 23.77 ms 判红过）。
+    #   节拍器计数判据照样绿、墙钟只判下沿；同格旧的墙钟 1.3 倍上沿（21.667 ms）在这里必红（「慢调度注入生效」那项证注入真生效）。
+    #   注入量要独立保证必红：原生节拍帧长超过周期时不补睡到下一刻度（不同于 GL 上限那格），均值 ≈ 注入量本身，
+    #   所以注入必须 > 1.3 倍周期。原先注 20 ms：均值 20.1 ms < 21.667 ms，只在机器慢时才 > 上沿，空闲门禁机上这项必红（12-16 main 红过）
+    FPS_TEST_SLOW_MS=25 run_case mtl4 0 nvn 0 1 60 16.666667 0
+    # 慢机替身（12-17）：VK 上限 60、间隔 1、无显示链接、每帧游戏多花 25 ms（门禁机负载下 vk fps60 itv1 这一格墙钟均值 21.729 ms 判红过）。
+    #   同上 NVN 那格：节拍器计数 / 周期判据照样绿、墙钟只判下沿；注入 25 ms > 1.3 倍周期 21.667 ms，旧墙钟上沿在这里必红（「慢调度注入生效」证）
+    FPS_TEST_SLOW_MS=25 run_case mtl4 0 vk 60 1 60 16.666667 0
+    # 慢机替身（12-18）：有显示链接（link1）、NVN 原生 60 拍、窗口、每帧游戏多花 25 ms（12-10 / 12-11~13 门禁机负载下 link1 多格墙钟均值 > 1.3 倍判红过）。
+    #   显示链接节拍器计数 / 拍数判据照样绿、墙钟与真实显示周期只判下沿；注入 25 ms > 1.3 倍周期 21.667 ms，旧上沿在这里必红（「慢调度注入生效」证）
+    FPS_TEST_SLOW_MS=25 run_case mtl4 1 nvn 30 1 60 16.666667 1
     # 取图与上屏分在两个线程（11-02 牧场物语：主线程取图、渲染线程上屏）：节拍跟着出帧的取图线程，原生 60 帧不解除
     run_case mtl4 0 nvn 0 1 60 16.666667 0 0 0 0 0 0 0 1
     # 10个真实30Hz链接场景：interval1/2不叠加成15帧。
@@ -223,6 +248,10 @@ elif [[ "$high" == 0 ]]; then
     for backend in mtl4 mtl3; do
         for api in nvn gl vk; do run_case "$backend" 1 "$api" 30 1 60 16.666667 1 1; done
     done
+    # 慢机替身（12-16）：动态回 1 格（真实显示链接、上限 30、间隔 2→3→1→2↔3），计时窗口每帧游戏多花 70 ms（门禁机负载下这一格阶段 0
+    #   墙钟均值 44.444 ms = 1.33 倍判红、复跑绿）。节拍器计数 / 周期判据照样绿、墙钟与真实显示间隔只判下沿；
+    #   注入量独立保证旧上沿必红：帧长至少是注入量，70 ms > 各阶段旧上沿中最大的阶段 1（50 ms × 1.3 = 65 ms）
+    FPS_TEST_SLOW_MS=70 run_case mtl3 1 nvn 30 2 60 33.333333 1 0 1 0 1
     fi
     # interval3原生20fps不被自动30Hz取整为两拍(66.7ms)，30上限也不能改变50ms。
     for backend in mtl4 mtl3; do
@@ -235,7 +264,7 @@ elif [[ "$high" == 0 ]]; then
         # 金刚形态：间隔 3 为主、每 30 帧一帧 2；不得 60↔20 Hz 来回换档，也不得留在 30 Hz 把 50 ms 取整成 67 ms
         run_case "$backend" 1 nvn 0 3 60 50 1 0 0 0 0 0 0 0 1
     done
-    expected_cases=61; [[ ${FPS_INTERVAL3_ONLY:-0} != 1 ]] || expected_cases=18   # 57：11-02 加分线程取图一例（牧场物语形态）
+    expected_cases=65; [[ ${FPS_INTERVAL3_ONLY:-0} != 1 ]] || expected_cases=18   # 57：11-02 加分线程取图一例（牧场物语形态）；62：12-16 加 NVN 原生节拍慢机替身一例；63：12-16 加动态回 1 慢机替身一例；64：12-17 加 VK 上限 60 慢机替身一例；65：12-18 加显示链接慢机替身一例
     [[ "$cases" == "$expected_cases" ]] || { echo "核心场景数量错误：${cases}（应${expected_cases}）" >&2; exit 1; }
     printf 'fps limit core matrix: %d/%d passed (logs: %s)\n' "$((cases - bad))" "$expected_cases" "$out"
     echo '120 Hz专项未执行：有真实120Hz屏幕时另设 FPS_HIGH_REFRESH=1（仅运行26项）。'

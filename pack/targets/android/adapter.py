@@ -41,7 +41,10 @@ def catalogue(c, gid, game, program, pack):
             h.update(block)
     cat = dict(schema=program_pack.SCHEMA, title_id=gid, name=game.get('name') or '', display_version=game.get('display') or '',
                host_abi=HOST_ABI, chain=(host_update.engine_compat(c) or {}).get('dmshChain', ''), rewriter_id=artifact['rewriteAbi'],
-               image=MAIN_IMAGE, image_sha256=h.hexdigest(), team=None)
+               image=MAIN_IMAGE, image_sha256=h.hexdigest(), team=None,
+               # 改写语义代数（资源包 artifact 的 rewriteGen，make_pack 取各模块 fixups 表头最小值；12-06 以前的包没有 = 1）：
+               #   手机导入只拦「比 App 新」（runtime/src/pack_apply.c → app_too_old），旧的起局时就地补改（android/native/module.c）
+               rewrite_gen=artifact.get('rewriteGen', 1))
     cat.update(core.packed_by(c.engine))
     return cat
 
@@ -64,13 +67,26 @@ def deliver(c, gid, game, out, program, pack, image=None):
     return s2arm, img
 
 
+def park(c, game, img, roots, extraction):
+    """.img 交付好之后不留解包那份 RomFS（12-16，build.park_romfs）：解包 romfs.std 删掉、记指针，重出时从这份 .img 拷回；
+    产物根各版本目录里克隆它的 romfs.std 换成软链 + 身份记录（不然克隆还占着同一块，腾了等于没腾）。腾不成只记一行，不影响交付"""
+    import build
+    try:
+        if not build.park_romfs(c, game, img):
+            return
+        for version in sorted(Path(roots).glob('*/' + build.STD)):
+            build.park_root_std(c, version.parent, extraction)
+    except OSError as error:
+        print(f'[s2a] 腾解包 RomFS 没做完：{c.redact(str(error))}', file=sys.stderr, flush=True)  # 非玩家句
+
+
 def build(c, extra_env=None, on_line=None):
     """extra_env：作业层给的少数 S2A_* 设置（c.env() 会清掉它们）：S2A_ANDROID_ENGINE 预编引擎目录（取 identity.json）、S2A_ANDROID_BANNER 游戏库商店横图。
     on_line：一键出包逐行输出交给它（作业层的里程碑认行器 milestones.OneclickLines，同打 iPhone 包）。
     → {target, s2arm, img, folder, outputBytes}；装到手机由作业层（pack/jobs/android_export.py build_job）接着做"""
     from core import Failure, contained
     from library import require_game, selected_packages
-    from ipa import dotnet_sdk, oneclick_result
+    from ipa import ONECLICK_OK, direct_tool_error, dotnet_sdk, oneclick_result
 
     with c.lock('execution'):
         c.begin('检查游戏输入')
@@ -114,15 +130,28 @@ def build(c, extra_env=None, on_line=None):
                 from toolchain import reader
                 env['S2A_NX_UNPACK'] = str(reader(c))
             env.update({k: v for k, v in (extra_env or {}).items() if k in ('S2A_ANDROID_ENGINE', 'S2A_ANDROID_BANNER')})
+            # 写 game.img 时接走共用解包里的 RomFS 镜像（pack/img.py take_romfs）：盘上不同时有解包与 IMG 两份 RomFS；交付后 park 记指针，重出从 IMG 拷回
+            env['S2A_IMG_TAKE_ROMFS'] = str(extraction)
             log = c.private / 'logs' / (c.task + '-android.log')
+            # 多程序合集（#3254）：共用解包目录只有序号 0；其余序号由一键出包从原件解，原件一并交下去（同 iPhone 出包 ipa.py：
+            #   Windows / Linux 跟在 oneclick_win 参数后、带 --title-id；Mac 软链进临时目录经 S2A_SUBPROGRAM_SOURCES，出包结束即清）。
+            #   原先不给，多程序合集安卓出包一律报「原件没一起给」
+            source_stage = None
             try:
                 if os.name == 'nt' or sys.platform.startswith('linux'):   # Windows / Linux：原生 Python 编排（pack/orch/oneclick_win.py --target android，同 iPhone 的 win_oneclick），从引擎根按包起
+                    from library import source_path
                     env.update(S2A_FONTS=str(fonts), S2A_KEYS=str(c.keys))
+                    sources = list(dict.fromkeys(str(source_path(c, p)) for p in selected_packages(game)))
                     c.run([sys.executable, '-X', 'utf8', '-m', 'pack.orch.oneclick_win', '--from-extract', extraction, '--target', 'android', '--out', out,
-                           '--events', events], log, env=env, cwd=c.engine, on_line=on_line)
+                           '--events', events, *(['--title-id', gid] if gid else []), *sources], log, env=env, cwd=c.engine, ok_codes=ONECLICK_OK, on_line=on_line)
                 else:
+                    import tempfile
+                    from library import stage_sources
+                    source_stage = Path(tempfile.mkdtemp(prefix='.oneclick-src-', dir=out))
+                    stage_sources(c, selected_packages(game), source_stage)
+                    env['S2A_SUBPROGRAM_SOURCES'] = str(source_stage)
                     c.run(['bash', c.engine / 'pack/oneclick/oneclick.sh', '--from-extract', extraction, '--target', 'android', '--keys', c.keys, '--fonts', fonts,
-                           '--out', out, '--events', events], log, env=env, on_line=on_line)
+                           '--out', out, '--events', events], log, env=env, ok_codes=ONECLICK_OK, on_line=on_line)
             except Failure as error:
                 # 一键出包各步日志（seed.log / light.log …，pack/orch/oneclick_win.py Run.sh）和阶段失败留的 roots/.failed/ 都写在 out（游戏库下），
                 #   诊断包只收私有日志目录：不拷过去，玩家报的只有「编排中止：[WinError 1]」一句、看不到出错的调用栈（D-H965）
@@ -137,6 +166,9 @@ def build(c, extra_env=None, on_line=None):
                     raise
                 from ipa import oneclick_failure
                 raise oneclick_failure(events, None, log) from error
+            finally:
+                if source_stage is not None:
+                    shutil.rmtree(source_stage, ignore_errors=True)
             result = oneclick_result(events) or {}
             if not result.get('ok'):
                 raise Failure('安卓出包没有报告本轮交付物。')
@@ -146,7 +178,8 @@ def build(c, extra_env=None, on_line=None):
                 raise Failure('安卓交付物不完整。')
             c.begin('打包 .s2arm')   # 与 iPhone 导出同一阶段名（翻译表已有）
             s2arm, img = deliver(c, gid, game, out, program, pack)
-            return dict(target='android', s2arm=str(s2arm), img=str(img), folder=str(out),
-                        outputBytes=s2arm.stat().st_size + img.stat().st_size)
+            park(c, game, img, out / 'roots', extraction)
+            return direct_tool_error(c, result, dict(target='android', s2arm=str(s2arm), img=str(img), folder=str(out),
+                                                     outputBytes=s2arm.stat().st_size + img.stat().st_size))
         except (OSError, KeyError, ValueError, ContractError) as error:
             raise Failure('安卓交付物校验失败，请查看任务日志。', code='artifact_invalid') from error

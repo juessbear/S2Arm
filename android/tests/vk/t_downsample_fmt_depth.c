@@ -41,6 +41,7 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateImageView(VkDevice device, const V
 }
 
 void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
+int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）
 uint64_t rp_seg_serial(void) { return 1; }
 uint64_t rp_sub_serial(void) { return 1; }
 uint64_t rp_sub_fence(void) { return fence_signal + 1; }
@@ -532,7 +533,7 @@ int main(int argc, char **argv) {
     rp_pass_reset();
     rp_res_reset();
     nvn_gpu_err err = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close: %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close: %s", err.why);
     CHECK(!s2a_vk_device_destroy(&g_dev, 1), "destroy device");
     printf("downsample-fmt-depth: failures=%d\n", g_fail);
     return g_fail ? 1 : 0;

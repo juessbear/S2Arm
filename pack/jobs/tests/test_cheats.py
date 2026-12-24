@@ -59,7 +59,12 @@ class CheatsTests(unittest.TestCase):
         other_bid = "[Breeze beta99m X 1.0 TID: 010013C00E930000 BID: DC3E4B892043EF23]\n[A]\n04000000 00000010 00000001\n"
         other_tid = "[Breeze beta99m X 1.0 TID: 010013C00E930000]\n[A]\n04000000 00000010 00000001\n"
         same = f"[Breeze beta99m Y 1.0 TID: {GID} BID: {BID}]\n[A]\n04000000 00000010 00000001\n"
-        for text in (other_bid, other_tid):
+        # D-EPVQ：标题、TID、BID 分三行写的文件头（照 D-EPVQ 那份的写法），第 3 行声明的构建号不是这款 → 不收
+        split_head = f"[X 1.0.28324]\n[TID: {GID}]\n[BID: DC3E4B892043EF23]\n\n{{Master}}\n04000000 0232039C B940A909\n"
+        self.assertEqual(cheats.declared(split_head), {"TID": GID, "BID": "DC3E4B892043EF23"})          # 第 3 行的 BID 也认
+        self.assertEqual(cheats.declared(f"[X]\n[TID: {GID}]\n[BID: {BID}]\n{{M}}\n04000000 00000010 00000001\n[A]\n[BID: 0000000000000000]\n"),
+                         {"TID": GID, "BID": BID})                                                        # 第一行代码之后的方括号行是条目名，不算文件头
+        for text in (other_bid, other_tid, split_head):
             cheats.fetch(self.c, self.game, lib(text))
             self.assertFalse((self.d / f"{BID}.player.txt").exists())                  # 声明的构建号 / 程序号不是这款：不收
         cheats.fetch(self.c, self.game, lib(same))
@@ -196,6 +201,21 @@ class CheatsTests(unittest.TestCase):
         with mock.patch.object(cheats, "os", SimpleNamespace(name="posix")):
             it = cheats.listing(self.c, self.game)["items"][0]
         self.assertEqual((it["ok"], it["reason"]), (True, ""))
+
+    def test_memw_from_pack_table(self):
+        # 出包把「把读内存换成写内存」的金手指在 cpatch.tsv 第 12 列记 memw（D-EJ4N）：启动器开局前就列成 memw（没有 status.txt 也认），打开前单独提示。
+        #   只认类别 cheat 且来源 / 段名对得上的那条；服务层跑过一局后写的状态「关（会写游戏内存）」显示成「关」。期望手写
+        self.d.mkdir(parents=True, exist_ok=True)
+        (self.d / f"{BID}.txt").write_text("[A]\n04000000 00000010 00000001\n\n[B]\n04000000 00000020 00000001\n")
+        from layout import image_mac
+        tsv = image_mac(self.c, GID) / "cpatch.tsv"; tsv.parent.mkdir(parents=True, exist_ok=True)
+        head = "编号\t模块\t位\t类别\t段名\t许可\t来源\t数据写入\t缺省开\t目标帧率\t画幅\t模式\t组\t方向"
+        tsv.write_text(head + f"\ncheat:x:1\tmain\t0\tcheat\tA\t\t{BID}.txt\t\t0\t\t\tmemw\t\t\ncheat:x:2\tmain\t1\tcheat\tB\t\t{BID}.txt\t\t0\t\t\t\t\t\n"
+                       f"wsauto:y:w\tmain\t2\twidescreen\tA\t\t{BID}.txt\t\t0\t\t\tmemw\t\t\n", encoding="utf-8")
+        got = {it["name"]: (it["memw"], it["status"]) for it in cheats.listing(self.c, self.game)["items"]}
+        self.assertEqual(got, {"A": (True, ""), "B": (False, "")})
+        (self.d / "status.txt").write_text(f"{BID}.txt/A\t关（会写游戏内存）\n", encoding="utf-8")
+        self.assertEqual(cheats.listing(self.c, self.game)["items"][0]["status"], "关")
 
     def test_fixed_address_by_opcode(self):
         # 期望按 Atmosphere 指令表手判：0 / 1 型第 3 位区号非 0、5 型区号非 0 且第 5 位（以寄存器为基址）为 0 → 写死地址

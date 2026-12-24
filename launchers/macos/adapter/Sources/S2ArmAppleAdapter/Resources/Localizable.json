@@ -2884,6 +2884,10 @@
   "en": "Insufficient disk space. The task has stopped."
  },
  {
+  "source": "磁盘空间不足：把游戏资源拷成 {0}（共 {1} GB）时写满了，还差约 {2} GB。所在的盘是 {3}，现在剩 {4} GB（写了一半的文件已删掉）。腾出空间后重试即可。",
+  "en": "Insufficient disk space: the disk filled up while copying the game resources to {0} ({1} GB in total); about {2} GB more is needed. The disk is {3}, which has {4} GB free (the partly written file has been removed). Free up space and try again."
+ },
+ {
   "source": "部分着色器构建失败：成功 {0}/{1}。",
   "en": "Some shaders failed to build: {0}/{1} succeeded."
  },
@@ -3692,8 +3696,8 @@
   "en": "Base game missing: only an update or DLC was added. Add the base game’s NSP / XCI too."
  },
  {
-  "source": "这款游戏是 32 位程序，S2Arm 暂时只支持 64 位游戏，打不了包",
-  "en": "This game is a 32-bit program. S2Arm only supports 64-bit games for now, so it can’t be packed."
+  "source": "这款是 32 位游戏，目前不支持",
+  "en": "This is a 32-bit game, which is not supported for now."
  },
  {
   "source": "拉回 iPhone 诊断",
@@ -5084,6 +5088,14 @@
   "en": "Packaging incomplete."
  },
  {
+  "source": "原因：",
+  "en": " Reason: "
+ },
+ {
+  "source": "需要先安装 Metal 开发工具：出 iPhone / iPad 包要用它编着色器。",
+  "en": "Install the Metal developer tools first: exporting for iPhone / iPad needs them to build shaders."
+ },
+ {
   "source": "找不到游戏文件：选中的游戏文件已不在原处。",
   "en": "Game file missing: the selected game file is no longer where it was."
  },
@@ -5126,6 +5138,10 @@
  {
   "source": "此进程不属于当前任务，未发送停止信号；返回任务列表检查目标任务，不要强行结束其他进程。",
   "en": "This process does not belong to the task, so no stop signal was sent. Check the task list rather than terminating another process."
+ },
+ {
+  "source": "这会儿核不上任务进程的身份，没有停止它；任务会按自己的时限收尾，稍后刷新任务列表再看。",
+  "en": "Couldn't confirm the task's process right now, so it wasn't stopped; the task will finish on its own time limit. Refresh the task list later."
  },
  {
   "source": "原任务进程已经结束，当前进程号属于另一进程；刷新任务列表，不要按旧进程号停止任务。",
@@ -7916,6 +7932,10 @@
   "en": "The path to clean up contains a folder link, so the operation was stopped."
  },
  {
+  "source": "不用处理：没清完的中间产物下次空闲时会自动再清；一直清不掉、占着磁盘时，导出诊断反馈给我们。",
+  "en": "Nothing to do: the leftover work files will be cleaned up automatically when idle. If they never go away and keep taking up disk space, export diagnostics and send them to us."
+ },
+ {
   "source": "清理中间产物没有完成，下次空闲时会再清：{0}",
   "en": "Cleaning up working files didn't finish; S2Arm will try again when it's idle: {0}"
  },
@@ -8364,6 +8384,10 @@
   "en": "The recorded process ID no longer belongs to this task, so no signal was sent."
  },
  {
+  "source": "无法确认记录的进程号还是这个任务（读不到它的启动时刻），未发送信号；任务会按自己的时限收尾。",
+  "en": "Couldn't confirm the recorded process ID still belongs to this task (its start time couldn't be read), so no signal was sent; the task will finish on its own time limit."
+ },
+ {
   "source": "这个进程不属于当前用户，未发送信号。",
   "en": "This process doesn't belong to the current user, so no signal was sent."
  },
@@ -8448,6 +8472,14 @@
   "en": "Unpacking finished; verifying the merged result and writing the cache"
  },
  {
+  "source": "照常玩就行，不用处理。以后别删或替换游戏库里这款的 .img，下次重新出包会快一些。",
+  "en": "You can play as usual; nothing to do. Keep this game's .img in the library (don't delete or replace it) and repackaging will be faster next time."
+ },
+ {
+  "source": "从这款的游戏 IMG 取回 RomFS（{0} GB，不重新解包原件）",
+  "en": "Restoring the RomFS from this game's IMG ({0} GB, without unpacking the original again)"
+ },
+ {
   "source": "解包结果缺少 NPDM 或 NACP。",
   "en": "The unpacked result is missing the NPDM or NACP."
  },
@@ -8468,8 +8500,8 @@
   "en": "Skipped {0} files that do not belong to the game"
  },
  {
-  "source": "追加内容 {0} 份只有授权或数据解不开，包里不含（{1}）",
-  "en": "{0} add-on content items have only a license or data that can't be unpacked, and aren't in the package ({1})"
+  "source": "追加内容 {0} 份没解出数据，包里不含（{1}）",
+  "en": "{0} add-on content items had no data unpacked and aren't in the package ({1})"
  },
  {
   "source": "直连着色器库不完整。",
@@ -9824,6 +9856,18 @@
   "en": "\"{0}\" is empty, skipped"
  },
  {
+  "source": "「{0}」带的代码补丁（exefs）这里不收，只导入资源替换（romfs）",
+  "en": "\"{0}\" also has code patches (exefs); they are not imported here, only the asset replacement (romfs)"
+ },
+ {
+  "source": "没找到资源替换（romfs/）",
+  "en": "No asset replacement (romfs/) found"
+ },
+ {
+  "source": "「{0}」只带代码补丁（exefs），这里不收",
+  "en": "\"{0}\" only has code patches (exefs); not imported here"
+ },
+ {
   "source": "「{0}」带 {0} 份代码补丁：重新打包这款（或 S 级优化升级）后生效",
   "en": "\"{0}\" includes {0} code patch(es): they take effect after you re-pack this game (or run the S-grade upgrade)"
  },
@@ -9968,8 +10012,12 @@
   "en": "This iPhone isn't connected to this Mac and hasn't been registered to your account yet, so no development profile can be created for it."
  },
  {
-  "source": "手机上还没装 S2Arm：先点「安装 S2Arm」，装好后再把这款推到 iPhone。",
-  "en": "S2Arm is not installed on this phone yet. Click \"Install S2Arm\" first, then push this game to iPhone."
+  "source": "手机上找不到单独安装的 S2Arm：S2Arm 若装在 LiveContainer 里，电脑认不出也推不进；请把 S2Arm 单独装（SideStore / 签名工具直装，或点「安装 S2Arm」），装好后再把这款推到 iPhone。",
+  "en": "Can't find a separately installed S2Arm on this phone. If S2Arm is installed inside LiveContainer, the computer can't see it or push to it. Install S2Arm on its own (directly with SideStore or a signing tool, or click \"Install S2Arm\"), then push this game to iPhone."
+ },
+ {
+  "source": "这台电脑缺 Apple 设备支持，认不出 iPhone / iPad：请从微软商店装 Apple Devices（或 iTunes）后重试。",
+  "en": "This computer is missing Apple device support, so it can't see your iPhone / iPad. Install Apple Devices (or iTunes) from the Microsoft Store, then try again."
  },
  {
   "source": "手机上的 S2Arm 不是这一版：先点「更新 S2Arm」，再把这款推到 iPhone。",
@@ -10502,6 +10550,10 @@
  {
   "source": "Apple ID 登录已过期，请重新登录后再装：在导出页点「打开 Impactor」→「设置」，选中你的 Apple ID 点「移除账号」，再点「添加账号」用同一个 Apple ID 重新登录（邮箱、密码、手机上的验证码，输入前切到英文输入法），然后回来点这台的「重试」。密码只在 Impactor 里输，S2Arm 不经手。",
   "en": "Your Apple ID sign-in has expired. Sign in again, then install: on the export page click Open Impactor → Settings, select your Apple ID and click Remove Account, then Add Account and sign in with the same Apple ID (email, password and the code on your devices; switch the keyboard to English first). Come back and click \"Retry\" for this device. You enter the password only in Impactor; S2Arm never sees it."
+ },
+ {
+  "source": "Apple ID 登录已过期：你点的「续签」用的是旧的登录状态，苹果已经不认（会提示 session expired），续签多少次都不会成。请做一次完整的重新登录——点「登录 Apple ID」，已登录的账号那一行写的是「换一个 Apple ID」（导出页、设置 →「签名身份」下面、失败这一行都有），用同一个 Apple ID 重新填邮箱和密码，并完成你苹果设备上弹出的双重认证验证码，再点这台的「重试」。密码只用于这次向 Apple 登录，S2Arm 不保存。",
+  "en": "Your Apple ID sign-in has expired. \"Renew\" reuses the old sign-in, which Apple no longer accepts (it reports \"session expired\"), so renewing will never succeed. Do a full re-sign-in instead: click \"Sign in with Apple ID\" — for an account already signed in the row reads \"Switch Apple ID\" (on the export page, under \"Signing identity\" in Settings, and on this failure row) — enter the email and password for the same Apple ID and complete the two-factor code on your Apple device, then click \"Retry\" for this device. The password is used only for this sign-in to Apple; S2Arm never stores it."
  },
  {
   "source": "手机上已经有一个用别的签名装的 S2Arm（包名相同、签名不同），系统不让覆盖。二选一：继续用你原来的签名工具更新它；或者在 iPhone 上长按 S2Arm 删掉它（里面的存档会一起删，先在 S2Arm 里导出存档），再点「推到 iPhone」。",
@@ -11204,6 +11256,10 @@
   "en": "{0} places in this game's code can't be converted yet and were left as they are; the game may go wrong where it uses them. Please report it if you run into problems."
  },
  {
+  "source": "包已出好，可以玩；部分画面首次出现时可能卡一下，已自动记进诊断",
+  "en": "Your package is ready and you can play. Some scenes may stutter briefly the first time they appear; this has already been recorded in diagnostics automatically."
+ },
+ {
   "source": "这款的着色器没能提前编好，第一次进新场景会卡一下，遇到请反馈",
   "en": "This game's shaders were not prebuilt, so it will stutter briefly the first time you enter a new scene. Please report it if you notice this."
  },
@@ -11212,8 +11268,8 @@
   "en": "Some of this game's shaders were not prebuilt, so it may stutter briefly the first time you enter a new scene. Please report it if you notice this."
  },
  {
-  "source": "这次没带上 {0} 的随包管线：这台电脑的 Metal 开发工具版本不支持",
-  "en": "Prebuilt pipelines for {0} were not included this time: the Metal developer tools on this computer do not support it"
+  "source": "这次没带上 {0} 的随包管线：这台电脑的 Metal 开发工具还不支持这个系统版本，这些设备首次进游戏时会现编画面、卡一会儿；要完整的随包管线，请用 Mac 或 Linux 出包",
+  "en": "Prebuilt pipelines for {0} were not included this time: the Metal developer tools on this computer do not support that system version yet, so on those devices the game compiles graphics on first launch and stutters for a while. For complete prebuilt pipelines, export on a Mac or Linux"
  },
  {
   "source": "这次没带上 {0} 的随包管线：出包时没编成",
@@ -11412,6 +11468,10 @@
   "en": "The iPhone's install service rejected “{0}”. Check that failed: {1}. Your profile uses an explicit App ID; when several games are pushed together, S2Arm keeps each app's own bundle ID ({2}) so they can be installed side by side. The App ID in the signature then differs from the one in the profile, and this device enforces that check, so it won't accept this kind of signing."
  },
  {
+  "source": "这台设备不认按原包名单独装「{0}」（系统安装服务拒了，校验项：{1}），只能用描述文件的包名 {3} 装，会顶掉手机上的{2}：点「仍然继续」照装；不想顶掉就换一份通配描述文件（App ID 以 .* 结尾）。",
+  "en": "This device won't install “{0}” as a separate app under its own bundle ID (the install service rejected it; check that failed: {1}). It can only be installed with your profile's bundle ID {3}, which replaces {2} on the device. Tap “Continue anyway” to install it; to avoid replacing, use a wildcard profile (an App ID ending in .*)."
+ },
+ {
   "source": "请让证书发放人给通配（*）的描述文件（App ID 形如「团队号.*」），在出包页重新导入后再推：每款独立 App 各起包名，可以同时装。也可以一次只推一款：只用描述文件那一个包名，装一个会顶掉另一个。",
   "en": "Ask whoever issued the certificate for a wildcard (*) profile (an App ID like “TEAMID.*”), import it again on the export page, then push: every Standalone App gets its own bundle ID and they can be installed side by side. Or push one game at a time: it uses the profile's single bundle ID, and installing one replaces the other."
  },
@@ -11502,10 +11562,6 @@
  {
   "source": "资源传输中断（{0}）：{1} 太大，这次无法无线传输。请用数据线把 iPhone 连到 Mac，解锁后重新装到 iPhone。已传部分核对一致后会续传。",
   "en": "Resource transfer interrupted ({0}): {1} is too large for this wireless transfer. Connect the iPhone to the Mac with a data cable, unlock it, and retry the installation. The transfer will resume if the part already copied matches."
- },
- {
-  "source": "withoutShaders 仅支持 Mac 打包（build）与打 iPhone 包（ipa）任务的布尔值。",
-  "en": "withoutShaders only accepts a boolean for Mac build (build) and iPhone package (ipa) tasks."
  },
  {
   "source": "所选本体文件不完整（只有 {0} MB，缺游戏主程序）：出包读不到游戏程序，不是这款不支持。",
@@ -11670,5 +11726,37 @@
  {
   "source": "没找到 darling-run（bin/darling-run + libexec/darling）；缺它出的 iPhone 包不带离线着色器",
   "en": "darling-run not found (bin/darling-run + libexec/darling); iPhone packages built without it won't include offline shaders"
+ },
+ {
+  "source": "Impactor 签名要用的第三方登录辅助服务器现在出故障了：S2Arm 刚探过，这台电脑能连上苹果的服务器，那台服务器却回错误或不回应。不是你的网络或设置的问题，换网络、换 DNS、开关代理都没用。等它恢复后再点一次「推到 iPhone」。手机、已装的 App 和存档都没动。",
+  "en": "The third-party sign-in helper server that Impactor needs for signing is down right now: S2Arm just checked, and this computer can reach Apple's servers, but that server answers with an error or not at all. This is not your network or settings, so switching networks, changing DNS or toggling a proxy will not help. Once it is back, click \"Push to iPhone\" again. Your phone, installed apps and saves were not touched."
+ },
+ {
+  "source": "签名用的第三方服务器暂时故障",
+  "en": "The third-party signing server is down"
+ },
+ {
+  "source": "Impactor 签名前要连的第三方登录辅助服务器回错误或不回应，而这台电脑能连上苹果的服务器：是那台服务器的故障，不是这台电脑的网络。",
+  "en": "The third-party sign-in helper server Impactor contacts before signing answers with an error or not at all, while this computer can reach Apple's servers: the fault is on that server, not this computer's network."
+ },
+ {
+  "source": "在 App Store 把 Xcode 更新到支持这台手机 / 平板系统版本的最新版，打开一次 Xcode 等它装好开发者组件，再对这款点一次「推到 iPhone」，会接着已传的部分继续；App Store 里更新不到支持的系统版本时，先更新 macOS 或换一台 Xcode 够新的 Mac。手机上已装好的 App、存档和电脑上已出好的包都不受影响。",
+  "en": "Update Xcode from the App Store to the latest version that supports this phone's / tablet's iOS version, open Xcode once and let it finish installing the developer components, then push this game to the iPhone again; the transfer continues from where it stopped. If the App Store offers no update that supports that iOS version, update macOS first or use a Mac with a newer Xcode. The app already installed on the device, your saves, and the package already built on this computer are not affected."
+ },
+ {
+  "source": "Xcode 比设备系统旧：电脑上的 Xcode 找不到这台手机 / 平板系统版本需要的开发组件。",
+  "en": "Xcode is older than the device's iOS version: the Xcode on this computer does not have the developer components for this phone's / tablet's iOS version."
+ },
+ {
+  "source": "这款游戏的着色器没能编出来（{0} 个），包照常生成，但装上后画面可能是黑屏；已记日志，诊断时请附上。原因：{0}",
+  "en": "This game's shaders could not be built ({0} of them). The package was still created, but the screen may stay black after you install it. This was logged; please include it in a diagnostic report. Reason: {0}"
+ },
+ {
+  "source": "这款游戏的着色器没能编出来，包照常生成，但装上后画面可能是黑屏；已记日志，诊断时请附上。原因：{0}",
+  "en": "This game's shaders could not be built. The package was still created, but the screen may stay black after you install it. This was logged; please include it in a diagnostic report. Reason: {0}"
+ },
+ {
+  "source": "包已经生成、能装上，但这款游戏的着色器没能编出来，装上后画面可能是黑屏（声音照常）。请导出诊断附上反馈给我们，修好后重新出包。",
+  "en": "The package was created and can be installed, but this game's shaders could not be built, so the screen may stay black after you install it (sound still plays). Please export a diagnostic report and send it to us; once it is fixed, export the game again."
  }
 ]

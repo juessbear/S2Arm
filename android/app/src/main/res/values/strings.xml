@@ -17,6 +17,10 @@
     <string name="import_save_access_failed">Close the game if it is running and check that the backup is readable.</string>
     <string name="import_save_failed">Save import failed. %1$s</string>
     <string name="import_save_done">Save restored (%1$d files). Open the game to continue.</string>
+    <string name="import_save_pick_file">Choose a backup file (ZIP or .s2asave)…</string>
+    <string name="import_save_pick_folder">Choose a save folder…</string>
+    <string name="import_save_community_summary">For %1$s: a save from another emulator or tool was recognized (%2$d files, %3$d bytes). After you confirm, your current save is backed up first, then this save is placed for the game to load the next time you start it.</string>
+    <string name="import_save_pending_done">Save placed for %1$s (%2$d files). Start the game to load it; your previous save was backed up first.</string>
     <!-- Save export (#528 item 12): the first eight are verbatim iOS save.* strings (ios/l10n/en.lproj), checked by SaveExportTest -->
     <string name="export_save">Export current save…</string>
     <string name="export_save_backup">Export pre-restore backup…</string>
@@ -81,12 +85,21 @@
     <string name="ldn_test_failed">Could not connect to %1$s:30456 within 3 seconds, or the connection was refused. Start the relay game, keep it in the foreground, and check the VPN/network and firewall. You can still save and try later.</string>
     <string name="ldn_saved">Saved. Fully exit the app and reopen to apply.</string>
     <string name="ldn_help">All players must use the same relay. Keep the relay app in the foreground. Use a reachable public, LAN or externally configured VPN IPv4; no VPN is included. Fixed TCP port 30456 must be reachable. Hosting listens on all network interfaces and opens port 30456 to reachable peers; use trusted networks only. Manual mode does not discover or elect a relay. Fully exit the app and reopen after changes; returning to a running game keeps its previous settings.</string>
-    <string name="fps_overlay_show">Show FPS, memory and temperature (FPS = successful frame submissions)</string>
-    <string name="quality_high">High quality</string>
-    <string name="quality_saver">Battery saver</string>
-    <string name="quality_note">High quality turns on edge-adaptive spatial upscaling and similar features for a sharper picture.</string>
+    <string name="fps_overlay_show">Show performance overlay (choose items below; FPS = successful frame submissions)</string>
+    <string name="scaling_filter">Picture quality</string>
+    <string-array name="scaling_filter_labels">
+        <item>Standard</item>
+        <item>For 2D games</item>
+        <item>Sharp upscaling</item>
+        <item>FSR</item>
+    </string-array>
+    <string name="scaling_filter_note">Sharp upscaling and FSR add a little GPU time every frame, so frame rate and battery use may be slightly affected.</string>
     <string name="fps_overlay_description">Successful game frame submissions per second, not the screen refresh rate; this app\'s memory, updated every 5 seconds; battery temperature and the system heat level, updated every second</string>
     <!-- In-game overlay line; verbatim S2A_UI_HUD_BRIEF_EN (runtime/include/s2a_ui_text.h) with %llu / %s as %1$s / %2$s (#528 item 15) -->
+    <string name="fps_overlay_fps">%1$s FPS</string>
+    <string name="fps_overlay_item_fps">Frame rate</string>
+    <string name="fps_overlay_item_memory">Memory</string>
+    <string name="fps_overlay_item_temperature">Temperature</string>
     <string name="fps_overlay_brief">%1$s FPS · %2$s</string>
     <string name="fps_overlay_thermal">Battery %1$s · Heat %2$s</string>
     <string-array name="thermal_levels">
@@ -189,6 +202,10 @@
     <string name="ingame_settings">Settings</string>
     <string name="touch_menu_edit_positions">Edit button positions</string>
     <string name="touch_menu_restore_default">Restore default layout</string>
+    <string name="touch_global_following">This game: uses the default layout for all games</string>
+    <string name="touch_global_own">This game: its own layout</string>
+    <string name="touch_global_make">Make default for all games</string>
+    <string name="touch_global_not_saved">The default layout wasn\'t saved</string>
     <string name="touch_menu_show_pad">Show on-screen controller</string>
     <string name="touch_menu_hide_pad">Hide on-screen controller</string>
     <string name="touch_passthrough_on">Touch passthrough: on (tap to turn off)</string>
@@ -225,6 +242,8 @@
     <string name="player_err_other_next">Tap \"Report a Problem…\" in the library to upload diagnostics, then send us the code you get.</string>
     <string name="player_err_vulkan10">This device\'s GPU only supports Vulkan 1.0, which is outside the range S2Arm for Android supports.</string>
     <string name="player_err_vulkan10_next">Supported: Snapdragon 8 Gen 2 or Dimensity 9000 and newer on Android 14+ (Vulkan 1.1+); Adreno 6xx–7xx, Dimensity 8000 series, Turnip and Samsung Xclipse are best effort.</string>
+    <string name="player_err_32bit">This is a 32-bit game, which isn\'t supported yet.</string>
+    <string name="player_err_32bit_next">Reinstalling or switching phones won\'t help.</string>
     <string name="library_game_starting">The game is still starting; it opens in a moment…</string>
     <string name="library_current_game">the game that is running</string>
     <string name="library_switch_title">Switch game</string>
@@ -232,6 +251,8 @@
     <string name="library_switch_confirm">Close and start</string>
     <string name="library_switch_waiting">Closing %1$s…</string>
     <string name="library_switch_timeout">The running game did not close within 20 seconds. Wait a moment and tap again.</string>
+    <string name="library_relaunch_waiting">Restarting %1$s…</string>
+    <string name="library_relaunch_timeout">%1$s asked to restart, but the previous run did not close within 20 seconds. Tap the game again to start it.</string>
     <string name="library_switch_cancel">Cancel</string>
     <string name="library_delete">Delete game</string>
     <string name="library_delete_cancel">Cancel</string>
@@ -372,6 +393,7 @@
     <!-- 金手指面板（CheatsPanel，同 iOS ios/vpad_cheats.m）：逐字同 iOS ios/l10n 的 cheats.*（%@ 写成 %1$s、%2$s），cheats_delete 同 common.delete -->
     <string name="cheats_title">Cheats</string>
     <string name="cheats_import">Import .txt</string>
+    <string name="cheats_import_any">Import .txt / .zip</string>
     <string name="cheats_footer">Turn entries on one by one; each takes effect in about a second, no restart. Cheats can affect saves, so back up first.</string>
     <string name="cheats_footer_build_id">This game’s version (first 16 digits of the build ID): %1$s. Cheat files are usually named after it; files with other names won’t take effect.</string>
     <string name="cheats_delete_file">Delete this file</string>
@@ -399,8 +421,10 @@
     <string name="cheats_shared_warn_title">Cheat shared by another player</string>
     <string name="cheats_shared_warn_message">This cheat was shared by another player and hasn\'t been checked by S2Arm. It could make the game misbehave or damage your save. Turn it on anyway?</string>
     <string name="cheats_shared_warn_on">Turn on anyway</string>
+    <string name="cheats_memw_warn_title">This cheat writes to game memory</string>
+    <string name="cheats_memw_warn_message">This cheat writes data into the game\'s memory. It could corrupt your save, and a corrupted save can\'t be repaired. Turn it on anyway?</string>
     <!-- 安卓自己的三条：iOS 的 cheats.footer.empty 说「点右上角」、cheats.status.modifiesCode 教玩家重出 iPhone 包，在安卓上都不对；文件 · 状态的格式 iOS 写在代码里 -->
-    <string name="cheats_footer_empty">No cheat files yet. Tap “Import .txt”.</string>
+    <string name="cheats_footer_empty">No cheat files yet. Tap “Import .txt / .zip”.</string>
     <string name="cheats_status_modifies_code">Changes game code, so it can\'t run when imported on the phone</string>
     <string name="cheats_file_status">%1$s · %2$s</string>
     <!-- Player sentences (what did not work + why + what to do); raw errors and codes go to the log only. library_installed follows iOS "Installed – have fun!"; dguard_title / dguard_go are S2A_DGUARD_TITLE_EN / S2A_DGUARD_GO_EN, save_atomic_notice is S2A_DPROMPT_SAVE_ATOMIC_TITLE_EN + _IOS_EN (runtime/include) -->
@@ -422,16 +446,28 @@
     <string name="dguard_copy">Copy diagnostics</string>
     <string name="dguard_go">Start anyway</string>
     <string name="save_atomic_notice">Save warning: This storage can\'t save safely: force-quitting while saving may leave a half-written save. Wait for the game to finish saving before you quit.</string>
+    <string name="pad_wait_title">Connect controllers</string>
+    <string name="pad_wait_body">The game needs %1$d controllers and %2$d are connected. Reconnect the controller that dropped and the game will continue.</string>
+    <string name="pad_wait_cancel">Cancel</string>
     <string name="keyboard_title">Enter text</string>
     <string name="keyboard_ok">OK</string>
     <string name="keyboard_cancel">Cancel</string>
     <string name="keyboard_invalid">Check the length and the allowed characters</string>
     <!-- Loading page in the game (iOS ios/loadpage.m); library: App settings / Game settings sections and the controllers chip (iOS "Game settings", "Controllers", "No controllers connected") -->
     <string name="load_starting">Starting…</string>
+    <string name="load_restarting">Restarting…</string>
     <string name="settings_app_section">App settings</string>
     <string name="settings_game_section">Game settings</string>
     <string name="controllers_title">Controllers</string>
     <string name="controllers_none">No controllers connected</string>
+    <string name="assign_menu">Assign Players…</string>
+    <string name="assign_title">Assign Players</string>
+    <string name="assign_hint">Starting with P1, press any button on each player’s controller in turn. Controllers you don’t assign stay connected but don’t get a player.</string>
+    <string name="assign_waiting">Press any button on a controller</string>
+    <string name="assign_restart">Start Over</string>
+    <string name="assign_automatic">Back to Automatic (connection order)</string>
+    <string name="assign_save_failed">Couldn’t save the assignment. Please try again.</string>
+    <string name="assign_ok">OK</string>
     <!-- 首次进入游戏库的引导（FirstRunGuide，同 iOS S2ArmGuideView 三页） -->
     <string name="guide_kicker_settings">Settings</string>
     <string name="guide_kicker_cheats">Cheats</string>
@@ -442,7 +478,7 @@
     <string name="guide_settings_app">**Gear at the top right**: settings for the whole app, such as picture quality, local wireless and reporting a problem.</string>
     <string name="guide_settings_game">**Select a game, then the sliders button at the top (Game settings)**: this game\'s saves, community patches, language and mods.</string>
     <string name="guide_settings_ingame">**In a game, the gear at the top left** opens the in-game menu at any time: button positions, cheats and more.</string>
-    <string name="guide_cheats_import">Add cheat files with **Import .txt** in the Cheats panel; they start **off**.</string>
+    <string name="guide_cheats_import">Add cheat files with **Import .txt / .zip** in the Cheats panel; they start **off**.</string>
     <string name="guide_cheats_ingame">In a game: **top-left gear → Cheats**, then switch on the ones you want. Each takes effect in about a second.</string>
     <string name="guide_report_where">**Gear at the top right → Report a problem** at the bottom.</string>
     <string name="guide_report_code">Add a sentence about what happened (required) and upload. You get a short code starting with **D-**; paste it in the group chat or a GitHub issue.</string>

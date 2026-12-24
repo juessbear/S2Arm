@@ -6,8 +6,10 @@
 #include "nvn2_cmd.h"   // p_multi_draw
 
 const char *rp_op_name(uint32_t op);   // 录制命令名（"OP_DRAW" …）；范围外返回 "OP_?"
+// 一行给出游戏看到的地址、宿主后备地址以及两侧都合法的长度。只在锁内枚举，不外借池对象。
+struct rp_pool_range { uint64_t guest, cpu, bytes; };
+int rp_pool_ranges(struct rp_pool_range *out, int cap, uint64_t *epoch);
 int rp_pool_count(void);                // 已登记的内存池个数
-uint64_t rp_pool_fast_hits(void);       // 调用线程的快路命中累计（只读；测试与调优观测点）
 void rp_pool_memo_stats(uint64_t *hits, uint64_t *lookups);   // 池查找的线程内备忘（rp_entry.c）：调用线程自己的累计命中数、查找数
 int rp_tex_live_n(void);                // 活贴图对象个数（只是登记数，不等于已建图的个数）
 int rp_tex_is_live(uint64_t serial);    // 贴图对象当前是否存活（未 Finalize）
@@ -35,6 +37,9 @@ uint64_t rp_buf_epoch(void);       // 同一段地址解析出的结果可能变
 uint64_t rp_buf_alias_seq(void);   // 虚拟池别名发布序号，奇数表示发布中（rp_buf.c）
 int rp_buf_reuse_ok(void);
 int rp_buf_has_aliases(void);      // 当前是否存在活跃的虚拟池连续物理别名（rp_buf.c）
+// [addr, addr+len) 在虚拟池别名表里的落点：0 = 不碰任何别名段（地址就是它自己）；1 = 整段在一个别名段里，*phys = 背后物理页的地址；
+//   -1 = 跨段 / 只有一部分在别名段里（判不出）。取 g_bmu：调用方不持它（同 buf_address）
+int rp_buf_alias_span(uint64_t addr, uint64_t len, uint64_t *phys);
 int rp_buf_resolve_multi(int n, const uint64_t *addr, const uint64_t *len, nvn_gpu_buf *buf, uint64_t *off, unsigned char *ok);   // 一次抢锁解析多段
 // 回放窗口 = 一次提交的回放（nvn_be_sub_begin → nvn_be_sub_commit，开窗口的线程是回放线程）。窗口开着时别的线程销毁池（MapVirtual 改 run、MemoryPoolFinalize），
 // 镜像缓冲不当场放（回放线程手里可能已有 rp_buf_resolve 取到、后端还没 cmd_ref 的句柄），推迟到窗口收尾；窗口外或同线程销毁照旧当场放。
@@ -45,6 +50,7 @@ uint64_t rp_write_mark(void);
 int rp_write_touched(uint64_t mark, uint64_t addr, uint64_t len);
 void rp_write_note(uint64_t addr, uint64_t len);   // 记一笔「回放自己在 CPU 上改了游戏内存这一段」：段内切片表按它作废；不受写跟踪的池里对应的镜像页也按它作废（rp_buf.c）
 void rp_buf_stats(uint64_t *bytes, uint64_t *runs);   // 累计同步字节数 / 段数
+void rp_buf_progress(uint64_t *bytes, uint64_t *runs, uint64_t *last_addr, uint64_t *last_len);   // 同上加最近一段，不取锁（回放线程持锁卡住时也能读）
 int rp_buf_mirrors(void);                             // 现有镜像个数
 // 缓冲类命令（rec = 命令记录地址，只进未接日志）
 void rp_op_update_ub(const void *a, const void *rec);
@@ -55,6 +61,7 @@ void rp_op_copy_t2b(nvn_gpu_cmd c, const p_copy_b2t *o, const void *rec);
 void rp_op_copy_t2t(nvn_gpu_cmd c, const p_copy_t2t *o, const void *rec);
 void rp_op_clear_tex(nvn_gpu_cmd c, const p_clear_tex *o, const void *rec);
 void rp_op_draw_tex(nvn_gpu_cmd c, const p_draw_tex *o, const void *rec);   // OP_DRAW_TEX（rp_draw_tex.c，#1452）：后端有 NVN_GPU_CAP_DRAW_TEX 才画，否则记未接
+void rp_op_dlss(nvn_gpu_cmd c, const p_dlss *d, const void *rec);   // OP_DLSS：DLSS 求值 → 输入色空间放大写进输出色（rp_dlss.inc）
 
 // 会话四件套（前端按名字调，上沿头文件里没有声明）
 void nvn_be_begin_session(void);
@@ -137,6 +144,10 @@ struct rp_tex_clear_access {
 // 兑现相交的待清项，并返回传输是否必须在主段排在清除之后。
 int rp_pass_tex_clear_xfer(nvn_gpu_cmd c, const struct rp_tex_clear_access *access);
 void rp_pass_flush_copy(nvn_gpu_cmd c);
+// 通道外操作前按资源落地挂起清除（rp_pass.c，开关 nvk_park_byres）：收通道，只落地这次操作可能读写的挂起目标所在的组。
+//   texs / ntex：操作读写的贴图；spans / nspan：缓冲一侧读写的游戏内存，[lo, hi) 成对放；reads / nread：后端贴图 / 整池快照。
+//   ntex < 0 = 身份列不全 → 全部落地；三样都空 = 不碰任何贴图存储（只收通道）。
+void rp_pass_flush_for(nvn_gpu_cmd c, const tex_t *const *texs, int ntex, const uint64_t *spans, int nspan, const rp_pass_read *reads, int nread);
 void rp_pass_reset(void);
 int rp_pass_is_open(void);
 int rp_pass_draws(void);      // 当前通道已画的笔数（通道没开 = 0）
@@ -147,6 +158,15 @@ float rp_pass_rscale(void);            // 内部分辨率：当前开着的通�
 // ---------- 上屏（rp_present.c）----------
 void rp_present_set_surface(nvn_gpu_surface s, int display_hz);   // 平台件：窗口挂上（s 非空）/ 摘下（NULL）
 void rp_present_stats(uint64_t *shown, uint64_t *dropped);
+// B′ GL 直通（安卓 / 鸿蒙）：上屏一张外部图——nvn_gpu_tex_import_native 导入的平台原生缓冲的视图（视图归调用方，本函数不放）。
+//   wait_fd：GL 侧这一帧画完的同步 fd，所有权交出（-1 = 已等过）；done_fd 非空时回一个同步 fd，GL 侧复用这张缓冲前等它
+//   （-1 = 已读完或这帧没读这张图，可直接复用：后端导不出 fd 时已在主机上等合成段做完）。
+//   寿命：GL 侧再往这张缓冲写，要先等它最后一次的 done_fd（这是唯一要守的次序）。视图 / 贴图任何时候都能放：合成段对源视图持引用，
+//   段完成才真正销毁；导入的显存对原生缓冲持引用，GL 侧删 EGLImage / 缓冲也不会让在途的读失效。
+//   与回放上屏（nvn_be_present）走同一条上屏路（铺满方式、触点换算、节拍、帧率行都同），只是源换成外部图；一个会话里两条入口只能用一条。线程：[上屏]。
+uint64_t rp_present_external(nvn_gpu_view v, uint32_t w, uint32_t h, int wait_fd, int *done_fd, double period_s);
+// 会话开时由平台件定：1 = 本会话只收外部图（GL 直通），补帧线程不起；0 = NVN 回放会话（补帧照开关）。挂窗口之前调。线程：[平台]
+void rp_present_external_only(int on);
 void rp_present_reset(void);
 uint64_t rp_present_ticket_now(void);       // 即时存档：已发出的出图票号
 void rp_present_snap_set(uint64_t ticket);   // 即时存档恢复：票号回拨到存档时，(ticket - 256, ticket] 记「丢了」
@@ -204,7 +224,9 @@ enum { RP_PERF_SUBMIT_NS, RP_PERF_COMMIT_NS, RP_PERF_SUBS, RP_PERF_WAIT_NS, RP_P
        RP_PERF_WAIT_FAKED_N,   // 实验开关 nvk_sync_lag 下「没真等」的等待次数（量重叠上限用，画面可能错）
        RP_PERF_SPLIT_IDLE,     // 显卡空着时提早交的段数（nvk_split_idle）
        RP_PERF_SPLIT_PASS,     // 显卡空着时在通道中间交的段数（nvk_split_pass）
-       RP_PERF_SPLIT_PASS_FB,  // 想在通道中间交、因为反馈快照沿用中没交的次数
+       RP_PERF_SPLIT_PASS_FB,  // 想在通道中间交、被后端挡住没交的合计次数（兼容旧读数口径）
+       RP_PERF_SPLIT_PASS_BLK_FB, RP_PERF_SPLIT_PASS_BLK_XFB, RP_PERF_SPLIT_PASS_BLK_OTHER,
+       RP_PERF_SPLIT_PASS_BLK_SHAPE, RP_PERF_SPLIT_PASS_BLK_CAP, RP_PERF_SPLIT_PASS_BLK_MID,   // 通道中间交段空等期阻断分账：借快照 / 变换反馈 / 其他（含不在通道或弱符号退回）；形态不符 / 切分达上限 / 中间值不足
        RP_PERF_IDLE_GAME_NS, RP_PERF_IDLE_REPLAY_NS, RP_PERF_IDLE_SUBMIT_NS,   // 显卡空着的时间（CPU 侧估计）按原因分：等游戏发下一次提交 / 等回放录到交段 / 交后端（清空录制队列 + vkQueueSubmit）
        RP_PERF_TEX_LOG_N, RP_PERF_TEX_LOG_EV, RP_PERF_TEX_LOG_FALLBACK,   // CPU 贴图内容按脏页日志核对的次数 / 读到的事件数 / 日志不可用、退回整张逐页比的次数
        RP_PERF_TEX_UNARMED,    // CPU 贴图上传时有页加保护没落地（被并发的解保护挡住）：这次上传不算同步，下一次必重传
@@ -222,7 +244,7 @@ enum { RP_PERF_SUBMIT_NS, RP_PERF_COMMIT_NS, RP_PERF_SUBS, RP_PERF_WAIT_NS, RP_P
        RP_PERF_SUBMIT_CPU_NS, RP_PERF_WAIT_CPU_NS, RP_PERF_SUB_TID_SAME, RP_PERF_SUB_TID_OTHER,   // 三条时间线：提交里本线程 CPU / 等 GPU（同步 + Finish）时本线程 CPU / 提交线程与上屏线程同 / 不同的次数
        RP_PERF_P_TRIM, RP_PERF_LAND_PREFIX_N, RP_PERF_LAND_PREFIX_SAVED,
        RP_PERF_P_THIN_CLR, RP_PERF_P_THIN_CLR_LOADS,   // 薄通道 b：纯清除通道改通道外清的个数、省掉的白载入面数（rp_pass.c thin_clear_outside）
-       RP_PERF_P_LAND_SUBMIT, RP_PERF_P_LAND_OUT, RP_PERF_P_LAND_READ, RP_PERF_P_LAND_ALIAS, RP_PERF_P_LAND_FULL,   // 挂起清除没被下一个通道吃掉、单独落地的组数，按原因：提交收尾 / 通道外操作 / 被读 / 换到别名目标 / 挂起表满   // 生效读数：clear-only 通道裁掉附件（nvk_clear_only_attachments）；计算写边界只回写前缀的次数与少回写的字节（nvk_land_bound）
+       RP_PERF_P_LAND_SUBMIT, RP_PERF_P_LAND_OUT, RP_PERF_P_LAND_READ, RP_PERF_P_LAND_ALIAS, RP_PERF_P_LAND_FULL, RP_PERF_P_LAND_SPARED,   // SPARED：通道外操作按资源放过、留着挂起的组次（rp_pass_flush_for）。 挂起清除没被下一个通道吃掉、单独落地的组数，按原因：提交收尾 / 通道外操作 / 被读 / 换到别名目标 / 挂起表满   // 生效读数：clear-only 通道裁掉附件（nvk_clear_only_attachments）；计算写边界只回写前缀的次数与少回写的字节（nvk_land_bound）
        RP_PERF_AR_GAP_NS, RP_PERF_AR_OVL1_NS, RP_PERF_AR_OVL2_NS, RP_PERF_WAIT_LATEST_N,   // 异步回放估算（docs/harmony/异步回放设计.md §4.1，只读）：同一线程两次提交之间游戏自己的墙钟 / 1 档可重叠 / 2 档上限 / 等的是最近一次提交的栅栏
        RP_PERF_P_DSNONE, RP_PERF_P_DSNONE_KB,   // 深度按需（nvk_ds_none）：没挂深度模板附件的通道数 / 因此省掉的载入 + 保存千字节（按深度图那一级的像素数 × 每像素字节，rp_pass.c）
        RP_PERF_D_TOTAL, RP_PERF_PSPLIT_NS,   // 一笔绘制 rp_draw 进门到出门的墙钟（九步之外还有多少）；绘制命令前 pass_split 的耗时（帧回放分项拆「绘制类命令」用，开 nvk_tm_full / nvk_exec_tm）
@@ -236,7 +258,18 @@ enum { RP_PERF_SUBMIT_NS, RP_PERF_COMMIT_NS, RP_PERF_SUBS, RP_PERF_WAIT_NS, RP_P
          // 直写证明（nvk_mirror_direct_exact）：成立 / 区间记不全 / 历史挤出 / 与本提交相交 / 与还没做完的提交相交   // 池镜像同步没能直写、录成 GPU 拷贝的段数，按原因（rp_buf.c sync_cpu_run）：本次提交已用过这几页（上一次用它的提交已完成）/ 上一次用它的提交没完成 / 两者都是 / 正在落地 / 待折清图重叠；KB：录拷贝的总量
        RP_PERF_UBO_PREP_HIT,   // 常量缓冲发绑定直接用本笔准备时的「无待写回」结论、不再现查的次数（rp_draw.c cbuf_mirror；#2975 快路生效读数）
        RP_PERF_N };   // P_CONT：同目标续接命中的 SET_RT 次数；P_CLEARONLY：一笔绘制都没有的通道数；P_PARK：记进挂起表的待折清除条数；BIND_FAST：整组绑定直接沿用没重建；TEX_EPOCH：贴图内容检查按纪元跳过的次数；PC_HIT/MISS：后端开通道缓存命中 / 新建   /* FX_*：做完时要写回游戏内存的提交数，和各类回写的个数（事件 / 计数器报告 / 遮挡事件 / 显卡写缓冲） */   // TEX_UP_*：贴图整张上传的次数与千字节；BUF_SYNC_KB：池镜像同步的千字节   // P_*：通道的构成（见 rp_pass.c rp_pass_end）   // D_*：一笔绘制里各步（见 rp_draw.c）
+// 完整回放链接时在调用点读一次模式。独立编译的组件仍可只提供原来的计数接口。
+#ifdef S2A_REPLAY_LINKED
+#include <stdatomic.h>
+extern _Atomic unsigned rp_perf_mode __attribute__((visibility("hidden")));
+void rp_perf_add_enabled(int i, uint64_t v, unsigned mode);
+static inline void rp_perf_add(int i, uint64_t v) {
+    const unsigned mode = atomic_load_explicit(&rp_perf_mode, memory_order_relaxed);
+    if (__builtin_expect(mode != 0, 0)) rp_perf_add_enabled(i, v, mode);
+}
+#else
 void rp_perf_add(int i, uint64_t v);
+#endif
 // 分时读数抽样（#1103）：一笔绘制取 10 次时钟 + 9 次原子加、一次贴图解析取 3 次、一个通道取 5 次，世界稳态每帧合计约 2.2 万次取时钟，占回放线程约 3%。
 // 改成每 rp_tm_stride() 帧只完整计 1 帧（缺省 32）：采样帧里逐步计时照旧，其余帧一次时钟都不取；纯计数的项不动、每帧都记。
 // 另按时间保底：离上一个采样帧开始满 1 秒，下一帧也计（低帧率 / 停帧时每帧都计，见 rp_draw.c g_tm_floor_ns；调试开关 nvk_tm_floor_ms，0 = 不保底）。
@@ -252,6 +285,8 @@ void rp_exec_dump_ops(char *b, size_t n);   // 逐命令类型耗时前几名（
 void rp_lrw_note(uint64_t addr, uint64_t len);   // 回写读时等（开关 nvk_lwb_readwait，缺省关）：线性回写已编进这次提交时调（提交线程，rp_res.c）
 void rp_lrw_present(void);   // 回写读时等：上屏之后调，每 600 帧一行读数（开关关时直接返回）
 #ifdef S2A_TEST_LRW
+extern uint64_t rp_test_wait_now;   // 非零时用虚拟时钟校验各次等待的剩余预算
+uint64_t rp_test_lag6_release(void);
 uint64_t rp_test_lrw_wait_n(void);   // 放行前因线性回写落地等的次数（不保护的那几类）
 uint64_t rp_test_fx_wait_n(void);    // 放行前因事件 / 计数器 / 遮挡 / 显卡写缓冲等的次数
 uint64_t rp_test_fx_ring_ovf_n(void);// 环溢出保守等的次数
@@ -288,8 +323,11 @@ extern int rp_split_pass_draws, rp_split_pass_max;   // 超长通道中途先交
 uint64_t rp_seg_serial(void);   // 第几个后端段：段里的暂存内容（arena 切片）只在同一段里能复用
 uint64_t rp_present_draw_count(void);   // 进程累计绘制笔数（帧级账同源）：[上屏] 交给后端回写暂存自动选择（nvn_gpu_land_auto_present）
 void rp_exec_totals(uint64_t *exec_ns, uint64_t *subs);   // 进程累计：最外层回放用时 / 提交次数（与帧级账同源，只读）
+void rp_pool_overlap_stats(uint64_t out[6]);   // [查池] rp_entry.c：嵌套池数 / 字节、部分重叠池数 / 交叠字节、改答外层次数、两个外层池都盖住次数
+void rp_buf_xobj_stats(uint64_t out[6]);   // rp_buf.c：虚拟池跨段绑定（同一批字节两个对象）的计数，口径见 rp_present.c S2A_POOLSTATS
 void rp_pool_stats_frame(void);   // [上屏] 帧边界：读一次开关；开着时每 1024 帧打一行 S2A_POOLSTATS
 void rp_pool_stats_end(void);     // 会话收尾：开着就再打一行（why=end）并关掉
+void rp_wait_totals(uint64_t *ns, uint64_t *n);   // 等围栏的进程累计纳秒 / 次数（常开；慢帧行按帧取差）
 void rp_frame_take(uint64_t *exec_ns, uint64_t *draws, uint64_t *subs);   // 取走本帧的回放耗时 / 绘制笔数 / 提交次数（长帧日志用）
 // 逐帧分项账（长帧归因，开关 nvk_hitch_log）：5 秒窗口的 rp_perf 混了多帧，回答不了「这一帧的时间花在哪」。
 // 这一组只在帧边界由上屏线程取走一次（取即清零），累计点与 rp_perf 的 D_* 同源（见 rp_exec.c 的 fr_perf_project）。
@@ -313,6 +351,8 @@ void rp_draw_log_arm(int lines);   // 接下来的 lines 笔绘制（含被跳�
 nvn_gpu_cmd rp_xfer_cmd(uint64_t *last_sub);
 // 把前置段先交出去，返回它的栅栏值；没有前置段 / 不在提交里 / 中间值用完 / 交失败返回 0。之后的传输另开前置段，仍排在本段之前（rp_res.c gland_sync 用）
 uint64_t rp_pre_flush(void);
+extern uint64_t rp_pre_stg_cap;   // 前置段暂存上限（字节，0 = 不按暂存量切）：到了就先交，见 rp_exec.c pre_cap_cut
+uint64_t rp_pre_cap_cuts(void);   // 累计按暂存上限先交了几次
 // 当前前置段（没有就开一个）；不在提交里或开不了返回 NULL（不像 rp_xfer_cmd 那样退回主段）
 nvn_gpu_cmd rp_pre_cmd(void);
 // 遮挡计数（rp_exec.c）：通道与绘制那边的接入点
@@ -398,7 +438,6 @@ double rp_gpu_frame_ms(uint64_t f);   // 第 f 帧的 GPU 时间（毫秒）；�
 
 // 时间线打点（平台可选件，弱引用）：鸿蒙宿主在 DEBUG_S2A_HITRACE=1 时用 HiTrace 实现，其余平台 / 开关关着时地址为空或内部直接返回。
 // 只在宿主栈上调用（回放入口、等待、上屏都经切栈桩进来；后端完成线程、录制线程是宿主线程）。
-//   弱链接登记在 rp_exec.c（tools/weak_link_decl.py 只扫 replay/*.c，写在这里 Mac 上链不过）
 void s2a_trace_begin(const char *name) __attribute__((weak));
 void s2a_trace_end(void) __attribute__((weak));
 void s2a_trace_count(const char *name, long long v) __attribute__((weak));

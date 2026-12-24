@@ -281,9 +281,27 @@ def members(full):
     return out
 
 
-def true_paths(repo, commit):
+def true_paths(repo, commit, local=None):
     """上游这次提交的真实文件树：git 内容号 → [路径]（大小写以上游为准）。镜像放在不分大小写的盘上时，上游只差大小写的两个目录会被合成一个
-    （11-13 实测 ShinySick：同一款的全大写与首字母大写两个目录），按本地路径拼下载地址 404。经 gh（我方生成索引的机器已登录）取；取不到回 None、按本地路径"""
+    （11-13 实测 ShinySick：同一款的全大写与首字母大写两个目录），按本地路径拼下载地址 404。
+    先读本地镜像的 git 对象（local = 镜像检出；浅克隆也有这次提交的整棵树，路径大小写照 git 里记的、不受盘影响）：12-18 剖析补丁整理
+    512 秒里 443 秒是逐仓 gh api 等网络（且在重活锁里）；63 个仓逐个比对，61 个与 gh 逐条相同，1 个 gh 回 truncated（树太大被截）少 20216 条、
+    本地全，1 个 gh 取不到。本地取不出（不是 git 检出 / 没有这个提交）才经 gh（我方生成索引的机器已登录）；都取不到回 None、按本地路径"""
+    if local and os.path.isdir(os.path.join(local, '.git')):
+        try:
+            out = subprocess.run(['git', '-C', local, 'ls-tree', '-r', '-z', '--full-tree', commit], capture_output=True, timeout=120)
+        except (OSError, subprocess.SubprocessError):
+            out = None
+        if out is not None and out.returncode == 0:
+            m = {}
+            for rec in out.stdout.split(b'\0'):
+                meta, _, path = rec.partition(b'\t')
+                f = meta.split()
+                if len(f) == 3 and f[1] == b'blob':   # 子模块（commit）与目录不算，同 gh 只取 type == blob
+                    m.setdefault(f[2].decode(), []).append(path.decode('utf-8', 'surrogateescape'))
+            return m
+    if os.environ.get('S2A_PATCH_INDEX_NO_GH') == '1':
+        return None
     try:
         out = subprocess.run(['gh', 'api', f'repos/{repo}/git/trees/{commit}?recursive=1', '--jq', '.tree[] | select(.type=="blob") | .sha + "\t" + .path'],
                              capture_output=True, text=True, timeout=120)
@@ -319,6 +337,34 @@ def companion(base, dirpath, dirs, roots):
             names = [os.path.relpath(os.path.join(d, f), dirpath).replace(os.sep, '/') for d, _, fs in os.walk(os.path.join(dirpath, x)) for f in fs]
             if romfs_roots(names):
                 roots.add(mod_root(os.path.relpath(os.path.join(dirpath, x, 'x'), base).replace(os.sep, '/')))
+
+
+DECLARED = re.compile(r'\b(TID|BID)\s*[=:]\s*([0-9A-Fa-f]{16,64})', re.I)   # 同 pack/jobs/cheats.py DECLARED
+WRONG_CHEATS = []   # (库, 路径, 挂的构建号, 声明的) 文件头声明与挂的构建号 / 程序号不符、不收的金手指
+
+
+def cheat_declared(data):
+    """金手指文件头声明的 {"TID": …, "BID": …}（同 pack/jobs/cheats.py declared）：第一行代码之前的方括号 / 花括号行都算文件头，
+    同一项取第一处；BID 取前 16 位。只看首行会漏掉标题、TID、BID 分行写的错版文件（D-EPVQ：1.0.28324 的文件挂在 1.1.33182 名下，
+    主代码把旧版指令写进新版代码，读空指针崩）"""
+    head = []
+    for line in data.decode('utf-8', 'replace').replace('\ufeff', '').split('\n'):
+        t = line.strip()
+        if t and t[0] not in '[{':
+            break
+        head.append(t)
+    out = {}
+    for k, v in DECLARED.findall('\n'.join(head)):
+        out.setdefault(k.upper(), (v[:16] if k.upper() == 'BID' else v).upper())
+    return out
+
+
+def cheat_mismatch(data, bid, gids):
+    """文件头声明的构建号不是挂的那个、或程序号不是路径里的那款（只比前 13 位）→ 声明的 {TID, BID}；对得上或没声明 → {}"""
+    d = cheat_declared(data)
+    if d.get('BID', bid[:16].upper()) != bid[:16].upper() or (gids and d.get('TID') and all(d['TID'][:13] != g[:13] for g in gids)):
+        return d
+    return {}
 
 
 HAMLET = re.compile(r'^cheats/(01[0-9A-Fa-f]{14})\.json$')   # 金手指汇总库：每款一份 JSON，键 = 构建号前 16 位，值 = {条目名: 整段代码}
@@ -432,7 +478,7 @@ def scan(mirror, keep_local=False, cheat_libs=False):
     """keep_local：每行另记 _local（镜像里的本地相对路径，tools/patch_pack.py 取字节用；不进索引）；汇总库 JSON 拆出的金手指另记 _data（内容是拼出来的，按路径取不回）。
     cheat_libs：金手指专门库（CHEAT_LIBS）的金手指也收（统一包用：11-13 起金手指也由我们的下载站分发，不再由出包端逐库去 GitHub 取）"""
     rows, pinned = [], {}
-    HALVES.clear(); UPRES.clear(); ADJUSTED.clear()
+    HALVES.clear(); UPRES.clear(); ADJUSTED.clear(); WRONG_CHEATS.clear()
     src = os.path.join(mirror, 'SOURCES.tsv')
     if os.path.isfile(src):
         for line in open(src, encoding='utf-8'):
@@ -460,6 +506,8 @@ def scan(mirror, keep_local=False, cheat_libs=False):
                 if repo in CHEAT_LIBS and not cheat_libs:
                     return
                 kind, cat, tfps, aspect, bids = 'cheat', 'cheat', '', '', [m.group(1).upper()]
+                if (bad := cheat_mismatch(data, bids[0], {g.upper() for g in GID.findall(rel + '/' + name)})):
+                    WRONG_CHEATS.append((repo, rel + ('!' + name if extra else ''), bids[0], bad)); return
             else:
                 kind = 'ips' if name.lower().endswith('.ips') else 'pchtxt'
                 text = data.decode('utf-8', 'replace') if kind == 'pchtxt' else ''
@@ -482,7 +530,7 @@ def scan(mirror, keep_local=False, cheat_libs=False):
             if keep_local:
                 rows.extend(nxnative_rows(root, commit, lic))
             continue
-        tree = true_paths(repo, commit) if os.environ.get('S2A_PATCH_INDEX_NO_GH') != '1' else None
+        tree = true_paths(repo, commit, root)
         if tree is None:
             print(f'{d}：取不到上游文件树，路径按本地（只差大小写的目录会 404）', file=sys.stderr)
         loose_roots = set()
@@ -535,6 +583,7 @@ def scan(mirror, keep_local=False, cheat_libs=False):
     gone = {h for _, _, h in HALVES} | {h for *_, h in UPRES} | {x[4] for x in ADJUSTED}   # 改过分辨率的：上游原内容在别处（被分成画面类等）原样出现也不收
     kept = [r for r in rows if r['kind'] == 'cheat' or r.get('adjusted') or (r['sha256'] not in gone and r['sha256'][:16] not in KNOWN_BAD)]   # 改过分辨率的行本身留（内容已变），别处同原内容的照去
     print(f'改内部渲染分辨率的满屏补丁：改回原生分辨率 {len(ADJUSTED)} 份，认不全不收 {len(UPRES)} 份', file=sys.stderr)
+    print(f'金手指文件头声明的构建号 / 程序号与挂的不符、不收：{len(WRONG_CHEATS)} 份' + ''.join(f'\n  {r} {p} 挂 {b} 声明 {d}' for r, p, b, d in WRONG_CHEATS), file=sys.stderr)
     print(f'已定因会崩的补丁（KNOWN_BAD）不收：{sum(1 for r in rows if r["sha256"][:16] in KNOWN_BAD)} 行', file=sys.stderr)
     print(f'配套是显存 / 堆配置、只能收到 exefs 半边的补丁不收：{len(HALVES)} 份（去掉 {len(rows) - len(kept)} 行，含别的库里同一份内容）', file=sys.stderr)
     return kept

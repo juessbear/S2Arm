@@ -208,6 +208,17 @@ class AppleLogin(unittest.TestCase):
                 apple_login.login(self.c)
         self.assertFalse(f.exists(), "密码错 = 苹果没拒收：冷却清零")
 
+    def test_refused_503_single_attempt_no_retry(self):
+        # 删掉启动器 #3374 按源 client_info 换源后：核账号前 GSA 503（苹果拒收 macOS; 源）→ 明确报 apple_login_refused，
+        # 只起一次 plumesign、不再换源重试（身份已在 omnisette 层 (b) 规整，换到旧机型源反而会 -23782）。期望只看「单次登录」。
+        with patch.dict(os.environ, {"FAKE_PLUME_MODE": "refused"}):
+            self.c.apple_password = PASSWORD
+            with self.assertRaises(Failure) as e:
+                apple_login.login(self.c)
+        self.assertEqual(e.exception.code, "apple_login_refused")   # 明确报错，不是卡住
+        self.assertFalse((Path(str(self.rec) + ".tries")).exists())   # 没有换源重试
+        self.assertEqual(self.keys, ["appleLogin"])   # 只起一次 plumesign
+
     def test_waits_out_cooldown_before_contacting_apple(self):
         import time
         f = self.t / "private/login/cooldown.json"; f.parent.mkdir(parents=True, exist_ok=True)

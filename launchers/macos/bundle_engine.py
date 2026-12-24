@@ -384,11 +384,16 @@ def bundle(destination, developer_dir):
     # 推资源包流式写手机（pack/devpush，Rust，只依赖 idevice MIT；11-06 维护者：玩家 Mac / Windows 两端都要）：tools/push_pack.py 见 S2A_PREBUILT_TOOLS/devpush/s2a-devpush 就用，
     #   不在就退回 devicectl copy。--locked：按仓库里的 Cargo.lock 取依赖，发版间不漂
     cargo = find_cargo() or str(Path.home() / ".cargo/bin/cargo")   # PATH → $HOME → 真实用户家目录（门禁步 HOME 是沙箱家目录；12-12）
+    # 12-23：显式按钉的 Rust 版本编（tools/rust_pin.py；RUSTUP_TOOLCHAIN 优先于机器的 rustup default），对不上就红，不吃缺省工具链
+    sys.path.insert(0, str(ROOT / "tools")); import rust_pin
+    rust_env = rust_pin.env()
+    if (why := rust_pin.verify(cargo, rust_env)):
+        raise SystemExit(f"【红】编 devpush / selfsign：{why}")
     c.run([cargo, "build", "--release", "--locked", "--manifest-path", ROOT / "pack/devpush/Cargo.toml", "--target-dir", ROOT / "build/devpush"],
-          c.logs / "devpush.log")
+          c.logs / "devpush.log", env=rust_env)
     # 电脑侧签程序库（pack/selfsign，Rust，只依赖 ring；0.6.0 通用壳：免费团队认的 dylib 签名系统 codesign 签不出，program_pack 用它签）
     c.run([cargo, "build", "--release", "--locked", "--manifest-path", ROOT / "pack/selfsign/Cargo.toml", "--target-dir", ROOT / "build/selfsign"],
-          c.logs / "selfsign.log")
+          c.logs / "selfsign.log", env=rust_env)
     c.run(["clang", "-ffile-prefix-map=%s=." % ROOT, "-fobjc-arc", "-O1", ROOT / "graphics/tools/shbake/gpu_arch.m", "-o", prepare / "gpu_arch",
            "-framework", "Metal", "-framework", "Foundation"], c.logs / "gpu-arch.log")
     destination.mkdir(parents=True)
@@ -503,8 +508,9 @@ def bundle(destination, developer_dir):
 #   但出包作业里 dmsh_chain 只读同目录的 .source_sha 与几个 dll 的哈希，翻译走 NativeAOT 的 dsh_batch，没有地方执行它
 #   （去 .NET 静态扫描点名它）。从仓库删会改直连库的键、所有款重编，拿出包更便宜
 BUILD_ONLY = ("translator/dmsh_xlate_bin/dmsh_xlate",)
-SNAP_KEYS = ("commit", "stageFilesKeys", "scanTree", "romfsIndexOids", "listed")
+SNAP_KEYS = ("commit", "stageFilesKeys", "stageFilesRawKeys", "scanTree", "romfsIndexOids", "listed")
 SNAP_STAGES = ("extract", "direct", "direct_seed", "direct_cpso")   # 玩家出包路径上调 stage_files_key 的阶段
+SNAP_RAW_STAGES = ("extract",)   # 还按 raw 调的阶段（不认条件等价行，pack/stage_extract.sh 给上次抽取有降级的款算键）
 ROMFS_WRITER = ("services/S2A.Services/RomFsIndex.cs", "services/romfs_index", "services/romfs_index.sh", "compat/tree/Directory.Packages.props")
 
 
@@ -537,9 +543,12 @@ def snapshot_fields(destination):
     for st in SNAP_STAGES:
         keys[st] = subprocess.run([_bash(), "-c", 'source "$1/pack/stage_keyfiles.sh" && stage_files_key "$2" "$1"', "_", str(destination), st],
                                   check=True, capture_output=True, text=True, env=env).stdout.strip()
+    raw = {st: subprocess.run([_bash(), "-c", 'source "$1/pack/stage_keyfiles.sh" && stage_files_key "$2" "$1" raw', "_", str(destination), st],
+                              check=True, capture_output=True, text=True, env=env).stdout.strip() for st in SNAP_RAW_STAGES}
     listed = _git_out(destination, "ls-files", "-co", "--exclude-standard", "-z").decode("utf-8", "surrogateescape").split("\0")
     return dict(commit=_git_out(destination, "rev-parse", "HEAD").decode().strip(),
                 stageFilesKeys=keys,
+                stageFilesRawKeys=raw,
                 scanTree=_git_out(destination, "rev-parse", "HEAD:graphics/widen/scan").decode().strip(),
                 romfsIndexOids=_git_out(destination, "rev-parse", *("HEAD:" + p for p in ROMFS_WRITER)).decode().split(),
                 listed=sorted({f for f in listed if f}))
@@ -563,7 +572,7 @@ def reader_values(destination):
     out = {}
     for name, call in (("sh_commit9", 'src_commit9 "$1"'), ("sh_scan", 'scan_tree "$1"'), ("sh_romfs", 'romfs_writer_oids "$1"'),
                        *((f"sh_key_{st}", f'stage_files_key {st} "$1"') for st in SNAP_STAGES),
-                       ("sh_root_src", 'source "$1/pack/roots.sh" && _root_head')):
+                       *((f"sh_rawkey_{st}", f'stage_files_key {st} "$1" raw') for st in SNAP_RAW_STAGES)):   # 产物根来源提交号（.root_src）只有 Python 一个读方（py_head）：pack/roots.sh 转调 pack/orch/roots.py
         p = subprocess.run([_bash(), "-c", 'source "$1/pack/stage_keyfiles.sh" && ' + call, "_", destination], capture_output=True, text=True,
                            env=env)
         out[name] = [p.returncode, p.stdout]

@@ -41,9 +41,11 @@ int dm_focus_now(void);
 uint64_t dm_focus_in_since(void);
 uint64_t now_ns(void);
 uint64_t s2a_nvn_pace_waits_self(void);   // hle_nvn.c 只读计数：本线程进入节拍等待（限帧睡眠 / 等显示链接拍）的次数
-void s2a_nvn_pace_stats(uint64_t *n, uint64_t *period_ns);   // hle_nvn.c 只读计数：取图里节拍器做过决定的次数、最近一次的节拍周期
-void s2a_gl_pace_stats(uint64_t out[5]);   // egl.m 只读计数：交换锁自己时钟一支的排拍次数 / 周期 / 多跨的刻度 / 真睡 / 单次最长要睡
-static uint64_t gl_pace0[5], gl_pace1[5], nv_pace0, nv_pace1, nv_period;   // 计时窗口（第 48 帧到第 48+samples 帧）两端的读数
+void s2a_nvn_pace_stats(uint64_t *n, uint64_t *period_ns);
+void s2a_vk_pace_stats(uint64_t *n, uint64_t *period_ns);   // hle_vk.m 只读计数：取图（vkAcquireNextImageKHR）里节拍器做过决定的次数、最近一次的周期   // hle_nvn.c 只读计数：取图里节拍器做过决定的次数、最近一次的节拍周期
+void s2a_gl_pace_stats(uint64_t out[5]);
+void s2a_link_pace_stats(uint64_t out[4]);   // nvn_mtl.m 只读计数：显示链接节拍器做过决定的次数 / 最近一次要等的拍数 / 按的链接频率 / 各次周期累加（ns）   // egl.m 只读计数：交换锁自己时钟一支的排拍次数 / 周期 / 多跨的刻度 / 真睡 / 单次最长要睡
+static uint64_t lk_pace0[4], lk_pace1[4], gl_pace0[5], gl_pace1[5], nv_pace0, nv_pace1, nv_period, vk_pace0, vk_pace1, vk_period;   // 计时窗口（第 48 帧到第 48+samples 帧）两端的读数
 
 static int checked, failed, interval, windowed, check_hud, dynamic, return_one, deactivate, samples = 60;
 static int focus_probe, focus_lost, focus_restored, stall_probe, flap;
@@ -97,7 +99,8 @@ static void window_state(int phase, int frame) {
 }
 static void mark(int frame) {
     if (frame >= 48) stamp[frame - 48] = clock_s();
-    if (frame == 48 || frame == 48 + samples) { uint64_t p; s2a_nvn_pace_stats(frame == 48 ? &nv_pace0 : &nv_pace1, &p); if (frame > 48) nv_period = p; s2a_gl_pace_stats(frame == 48 ? gl_pace0 : gl_pace1); }
+    if (frame == 48 || frame == 48 + samples) { uint64_t p; s2a_nvn_pace_stats(frame == 48 ? &nv_pace0 : &nv_pace1, &p); if (frame > 48) nv_period = p; s2a_gl_pace_stats(frame == 48 ? gl_pace0 : gl_pace1);
+        s2a_vk_pace_stats(frame == 48 ? &vk_pace0 : &vk_pace1, &p); if (frame > 48) vk_period = p; s2a_link_pace_stats(frame == 48 ? lk_pace0 : lk_pace1); }
     if (windowed && frame == 48) nvn_be_link_sample(&link_start_n, &link_start_ns);
     if (windowed && frame == 48 + samples) nvn_be_link_sample(&link_end_n, &link_end_ns);
     if (windowed && (frame == 47 || frame == 48 + samples)) window_state(0, frame);
@@ -106,7 +109,9 @@ static int slow_ms(void) { static int v = -1; if (v < 0) { const char *e = geten
 static void delay(int frame) {
     // FPS_TEST_SLOW_MS=<毫秒>：计时窗口里每帧游戏自己多花这么久（慢机 / 高负载的确定性替身，不在共享主机上造满载）。
     //   12 ms 复现 11-23 门禁机那次（GL 上限 120 均值 12.27 ms > 1.3 倍判红）：限帧器照样每帧排拍，只是帧本身比周期长
-    if (slow_ms() && frame > 48 && frame <= 48 + samples) { struct timespec s = {0, (long)slow_ms() * 1000000L}; nanosleep(&s, NULL); }
+    //   动态格按阶段内帧号（每阶段 109 帧，计时窗口同为第 49–108 帧）
+    int lf = dynamic ? frame % 109 : frame;
+    if (slow_ms() && lf > 48 && lf <= 48 + samples) { struct timespec s = {0, (long)slow_ms() * 1000000L}; nanosleep(&s, NULL); }
     // 停顿放在计时窗口（第 48 帧起）之前：仍在 HUD 的 10 秒环里产生慢帧，但不混进周期判据（#619：8.3 ms 周期下 60 个样本只有 0.5 秒，停顿 200 ms 会把均值撑出容差）
     if (check_hud && frame == 20) { struct timespec pause = {0, 200000000}; nanosleep(&pause, NULL); }
 }
@@ -116,7 +121,7 @@ static double median10(const double *v) {   // 10 个数的中位数（第 5、6
     for (int i = 1; i < 10; i++) for (int j = i; j > 0 && a[j - 1] > a[j]; j--) { double t = a[j]; a[j] = a[j - 1]; a[j - 1] = t; }
     return (a[4] + a[5]) / 2;
 }
-static void dynamic_result(int phase, const double *times, uint64_t first, double hz) {
+static void dynamic_result(int phase, const double *times, uint64_t first, double hz, uint64_t decisions, const uint64_t period[2]) {
     // 期望来自60Hz游戏vsync：2/60、3/60，以及逐帧2↔3的均值，不从被测实现反推。
     // 回 1 场景阶段 2 游戏间隔 1：没被抬高，上限 30 不压到原生 60 以下（11-25 #502），按 1/60
     const double expected[] = {1000.0 / 30, 50, return_one ? 1000.0 / 60 : 1000.0 / 30, 1000.0 / 24};
@@ -124,8 +129,20 @@ static void dynamic_result(int phase, const double *times, uint64_t first, doubl
     // 阶段 3（逐帧 2↔3）：30 / 20 Hz 链路给不出 50 / 33.3 ms 的整刻度，链路回 60 Hz，2、3 个 60 Hz 刻度交替，均值 41.7 ms；
     //   11-04 金刚真机：原先链路留在 30 Hz、间隔 3 取整成 2 刻度，均值 50 ms（1.2 倍）也落在旧的 1.3 倍容差里，所以本阶段上限收到 1.1 倍
     double hi = phase == 3 ? 1.10 : 1.30;
-    CHECK(mean >= expected[phase] * .90 && mean <= expected[phase] * hi,
-        "NVN动态阶段%d真实取图周期 %.3f ms，期望 %.3f ms（上限 %.2f 倍）", phase, mean, expected[phase], hi);
+    // 墙钟上沿量的是机器快不快（12-16 门禁机负载下回 1 格阶段 0 均值 44.444 ms = 1.33 倍、真实显示间隔 45.402 ms 判红、复跑绿，守望派单）。
+    //   照原生节拍格的做法按节拍器自己的决定判：窗口 60 帧每帧都做过节拍决定；第 107 / 108 帧用的周期 = 那一帧游戏间隔对应的期望周期
+    //   （期望由游戏 60 Hz vsync 算出、不读被测实现：阶段 3 第 107 帧间隔 3 = 50 ms、第 108 帧间隔 2 = 33.333 ms；其余阶段两帧同 expected；留 1 µs 取整）。
+    //   墙钟与真实显示间隔只判下沿（负载只会更慢；节拍器被拿掉时远低于周期）。阶段 3 原 1.1 倍上沿要拦的「链路留在 30 Hz」由下面的链接频率判据拦
+    const double want_ms[2] = {phase == 3 ? 50 : expected[phase], phase == 3 ? 1000.0 / 30 : expected[phase]};
+    CHECK(decisions == 60, "NVN动态阶段%d：计时窗口 60 帧里节拍器做过决定 %llu 帧（期望每帧都做）", phase, (unsigned long long)decisions);
+    for (int i = 0; i < 2; i++) {
+        uint64_t want = (uint64_t)(want_ms[i] * 1e6 + .5);
+        CHECK(period[i] + 1000 >= want && period[i] <= want + 1000, "NVN动态阶段%d第%d帧：节拍器用的周期 %llu ns，期望 %.3f ms", phase, 107 + i, (unsigned long long)period[i], want_ms[i]);
+    }
+    CHECK(mean >= expected[phase] * .90,
+        "NVN动态阶段%d真实取图周期 %.3f ms，期望 ≥ %.3f ms 的九成（只判下沿，上沿看节拍器读数）", phase, mean, expected[phase]);
+    // 慢调度注入那一格：先证注入真生效（均值确实超出旧判据的上沿，旧判据在这里必红），上面的节拍器判据照样要绿
+    if (slow_ms()) CHECK(mean > expected[phase] * hi, "NVN动态阶段%d慢调度注入生效：每帧多花 %d ms，均值 %.3f ms > %.3f ms（旧墙钟上沿判据在这里会红）", phase, slow_ms(), mean, expected[phase] * hi);
     const double rates[] = {30, 20, return_one ? 60 : 30};
     // Per-frame changes are asynchronous hints, not an instantaneous 24 Hz
     // callback clock. Keep exact stable rates and bound the mixed phase by
@@ -146,8 +163,8 @@ static void dynamic_result(int phase, const double *times, uint64_t first, doubl
         (unsigned long long)first, (unsigned long long)(first + 59), actual, discarded, unconfirmed);
     CHECK(actual >= 45, "NVN动态阶段%d真实显示%u/60", phase, actual);
     double shown = gaps ? sum * 1000 / gaps : 0;
-    CHECK(shown >= expected[phase] * .90 && shown <= expected[phase] * hi,
-        "NVN动态阶段%d实际显示周期 %.3f ms / %u次，期望 %.3f ms", phase, shown, gaps, expected[phase]);
+    CHECK(shown >= expected[phase] * .90,
+        "NVN动态阶段%d实际显示周期 %.3f ms / %u次，期望 ≥ %.3f ms 的九成（只判下沿）", phase, shown, gaps, expected[phase]);
 }
 
 static void nvn_frames(void) {
@@ -184,7 +201,7 @@ static void nvn_frames(void) {
     NV(nvnWindowBuilderSetPresentInterval)(&wb, interval);
     CHECK(NV(nvnWindowInitialize)(&window, &wb), "NVN 生产窗口初始化");
     double submit[60]; uint64_t present_pace = 0; double phase_stamp[4][61] = {0}, phase_hz[4] = {0}, transition[4][12] = {0};
-    uint64_t phase_n = 0, phase_ns = 0;
+    uint64_t phase_n = 0, phase_ns = 0, dyn_pace[4][2] = {{0}}, dyn_period[4][2] = {{0}};
     int frames = flap ? 360 : deactivate || focus_probe || stall_probe ? 139 : dynamic ? 4 * 109 : 49 + samples;
     uint64_t inactive_n = 0, inactive_ns = 0;
     for (int frame = 0; frame < frames; frame++) {
@@ -207,7 +224,8 @@ static void nvn_frames(void) {
         if (!dynamic && !flap) mark(frame);
         else if (dynamic && local >= 48) {
             phase_stamp[phase][local - 48] = clock_s();
-            if (local == 48) nvn_be_link_sample(&phase_n, &phase_ns);
+            if (local == 48) { nvn_be_link_sample(&phase_n, &phase_ns); uint64_t p; s2a_nvn_pace_stats(&dyn_pace[phase][0], &p); }
+            if (local == 107 || local == 108) s2a_nvn_pace_stats(&dyn_pace[phase][1], &dyn_period[phase][local - 107]);
             if (local == 108) { uint64_t n, ns; nvn_be_link_sample(&n, &ns); phase_hz[phase] = ns > phase_ns ? (n - phase_n) * 1e9 / (ns - phase_ns) : 0; }
         }
         if (dynamic && (local == 47 || local == 108)) window_state(phase, local);
@@ -215,6 +233,13 @@ static void nvn_frames(void) {
         //   前 10 帧每帧多 200 ms 时一定先于失焦凑满（12-14 门禁机满载下焦点格时红时绿的那种先后），判据按事件先后照样要绿
         { static int preslow = -1; if (preslow < 0) { const char *e = getenv("FPS_TEST_PRESLOW_MS"); preslow = e ? atoi(e) : 0; }
           if (focus_probe && preslow > 0 && frame < 10) { struct timespec s_ = {0, (long)preslow * 1000000L}; nanosleep(&s_, NULL); } }
+        // FPS_TEST_FOCUS_SYSTEM_RESIGN=1：模拟恢复后第 70 帧（约 0.75 秒）来一条「系统真实」失活通知（不经模拟器投递）——12-15 门禁机桌面有人切 App
+        //   时的确定性替身。生产失活处理按焦点读数判（模拟下读到 1）、本格照绿；生产无条件发布「没焦点」时恢复后那批凑不满，本格判红
+        if (focus_probe && frame == 70 && getenv("FPS_TEST_FOCUS_SYSTEM_RESIGN") && !strcmp(getenv("FPS_TEST_FOCUS_SYSTEM_RESIGN"), "1"))
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                printf("外来系统失活通知（模拟桌面有人切 App）\n"); fflush(stdout);
+                [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationDidResignActiveNotification object:NSApp];
+            });
         if (focus_probe && (frame == 10 || frame == 55)) {
             dispatch_sync(dispatch_get_main_queue(), ^{
                 NSWindow *window = nil;
@@ -312,7 +337,7 @@ static void nvn_frames(void) {
                 (unsigned long long)ticket, transition[phase][local]);
             if (a > 0 && b > a) printf("%.3f\n", (b - a) * 1000); else puts("未测");
         }
-        dynamic_result(phase, phase_stamp[phase], phase * 109 + 50, phase_hz[phase]);
+        dynamic_result(phase, phase_stamp[phase], phase * 109 + 50, phase_hz[phase], dyn_pace[phase][1] - dyn_pace[phase][0], dyn_period[phase]);
     }
     if (return_one) {
         // No presents remain in the queue: prove the cap in the production
@@ -437,8 +462,10 @@ static void run(void) {
         int pin30 = getenv("DM_FPS") && atoi(getenv("DM_FPS")) == 30;
         int pin60 = getenv("DM_FPS") && atoi(getenv("DM_FPS")) == 60;
         int auto20 = !strcmp(frontend, "nvn") && interval == 3 && !pin30 && !pin60;
-        if (windowed && auto20) CHECK(link_hz > 18 && link_hz < 22,
-            "interval3实际显示链接 %.3f Hz，期望20Hz（不以60Hz上出20帧代替）", link_hz);
+        // 20 Hz 档按链接节拍器用的档判（链接计数频率负载下只会更低，下沿是墙钟；12-11~13 门禁机负载下 link1 nvn itv3 红过）：
+        //   节拍器按 20 Hz 档、实测计数频率不超过 22 Hz（以 60 Hz 链接出 20 帧时计数约 60 Hz，照样红）
+        if (windowed && auto20) CHECK(lk_pace1[2] == 20 && link_hz < 22,
+            "interval3实际显示链接：节拍器按 %llu Hz 档、计数频率 %.3f Hz，期望20Hz（不以60Hz上出20帧代替）", (unsigned long long)lk_pace1[2], link_hz);
         if (windowed && !auto20 && atoi(getenv("DM_PRESENT_LINK")) == 2 && atoi(getenv("S2A_FPS")) != 30 && (link_hz < 110 || link_hz > 130)) {
             printf("UNTESTED 120 Hz 窗口场景：真实显示链接为 %.3f Hz，不能证明120支持\n", link_hz); exit(2);
         }
@@ -467,6 +494,38 @@ static void run(void) {
             }
             CHECK(mean >= target_ms * .90, "%s 真实时钟：%d 周期 %.3f ms、均值 %.3f ms；期望 ≥ %.3f ms 的九成（只判下沿，上沿看限帧器读数）", frontend, samples, elapsed_ms, mean, target_ms);
             // 慢调度注入那一格：先证注入真生效（均值确实超出旧判据的 1.3 倍上沿，旧判据在这里必红），上面的计数判据照样要绿
+            if (slow_ms()) CHECK(mean > target_ms * 1.30, "慢调度注入生效：每帧多花 %d ms，均值 %.3f ms > %.3f ms（旧墙钟上沿判据在这里会红）", slow_ms(), mean, target_ms * 1.30);
+        } else if (target_ms > 0 && !strcmp(frontend, "nvn") && hz > 0 && !nvn_be_link_active()) {
+            // NVN 原生节拍（交换间隔 ≥ 1、刷新率 > 0）、没有显示链接：节拍同样由取图里的节拍器睡出来，墙钟上沿同样量的是机器快不快
+            //   （12-16 门禁机负载下本测进程自己每帧卡 127–134 ms，nvn itv1 hz60 均值 23.77 ms > 1.3 倍判红、复跑绿，守望派单）。
+            //   照上面上限那支的做法：按节拍器自己的决定判——窗口里每帧都做过节拍决定、用的周期 = 目标周期（期望由参数算出：hz / 间隔，
+            //   不读被测实现；留 1 µs 取整）；墙钟只留下沿（负载只会让它更慢；节拍器被拿掉时均值远低于周期）。
+            uint64_t want = (uint64_t)(target_ms * 1e6 + .5), n = nv_pace1 - nv_pace0;
+            CHECK(n == (uint64_t)samples, "nvn 原生节拍：计时窗口 %d 帧里节拍器做过决定 %llu 帧（期望每帧都做）", samples, (unsigned long long)n);
+            CHECK(nv_period + 1000 >= want && nv_period <= want + 1000, "nvn 原生节拍：节拍器用的周期 %llu ns，期望 %.3f ms", (unsigned long long)nv_period, target_ms);
+            CHECK(mean >= target_ms * .90, "%s 真实时钟：%d 周期 %.3f ms、均值 %.3f ms；期望 ≥ %.3f ms 的九成（只判下沿，上沿看节拍器读数）", frontend, samples, elapsed_ms, mean, target_ms);
+            if (slow_ms()) CHECK(mean > target_ms * 1.30, "慢调度注入生效：每帧多花 %d ms，均值 %.3f ms > %.3f ms（旧墙钟上沿判据在这里会红）", slow_ms(), mean, target_ms * 1.30);
+        } else if (target_ms > 0 && !strcmp(frontend, "vk") && !nvn_be_link_active()) {
+            // VK 取图里的节拍器（hle_vk.m vkAcquireNextImageKHR，没有显示链接时自己睡到下一拍）：同上 NVN 那支按节拍器自己的决定判
+            //   （12-17 门禁机负载下 vk fps60 itv1 hz60 均值 21.729 ms > 1.3 倍上沿 21.667 ms 判红、复跑绿，守望派单）。
+            //   期望周期由参数算（目标帧率 → 周期，不读被测实现；留 1 µs 取整）；墙钟只留下沿（节拍器被拿掉时均值远低于周期）
+            uint64_t want = (uint64_t)(target_ms * 1e6 + .5), n = vk_pace1 - vk_pace0;
+            CHECK(n == (uint64_t)samples, "vk 节拍：计时窗口 %d 帧里节拍器做过决定 %llu 帧（期望每帧都做）", samples, (unsigned long long)n);
+            CHECK(vk_period + 1000 >= want && vk_period <= want + 1000, "vk 节拍：节拍器用的周期 %llu ns，期望 %.3f ms", (unsigned long long)vk_period, target_ms);
+            CHECK(mean >= target_ms * .90, "%s 真实时钟：%d 周期 %.3f ms、均值 %.3f ms；期望 ≥ %.3f ms 的九成（只判下沿，上沿看节拍器读数）", frontend, samples, elapsed_ms, mean, target_ms);
+            if (slow_ms()) CHECK(mean > target_ms * 1.30, "慢调度注入生效：每帧多花 %d ms，均值 %.3f ms > %.3f ms（旧墙钟上沿判据在这里会红）", slow_ms(), mean, target_ms * 1.30);
+        } else if (target_ms > 0 && nvn_be_link_active()) {
+            // 有显示链接（link1）：节拍由显示链接节拍器（nvn_mtl.m nvn_be_link_wait_tick）等拍定，墙钟上沿同样量的是机器快不快
+            //   （12-10 门禁机 gl fps30 itv1 均值 23.055 ms、12-11~13 门禁机 nvn / gl / vk link1 多格 > 1.3 倍判红、复跑绿）。
+            //   照上面三支的做法按节拍器自己的决定判：窗口里每帧都做过一次等拍决定；要等的拍数 ÷ 链接频率 = 目标周期
+            //   （期望由参数算：目标周期 × 链接频率取整成整拍，误差 ≤ 1%，不读被测实现）；墙钟只留下沿（节拍器被拿掉时均值远低于周期）
+            //   窗口均值用各次决定的周期累加 ÷ 次数（不只看最后一次：前面多数帧拍数错、最后一帧对也要红，12-18 复审）
+            uint64_t n = lk_pace1[0] - lk_pace0[0], step = lk_pace1[1], rate = lk_pace1[2];
+            double per_ms = n ? (lk_pace1[3] - lk_pace0[3]) / 1e6 / n : 0;
+            CHECK(n == (uint64_t)samples, "显示链接节拍：计时窗口 %d 帧里节拍器做过决定 %llu 帧（期望每帧都做）", samples, (unsigned long long)n);
+            CHECK(per_ms >= target_ms * .99 && per_ms <= target_ms * 1.01, "显示链接节拍：窗口内各次决定的周期均值 %.3f ms（最后一次 %llu 拍 @ %llu Hz），期望 %.3f ms",
+                per_ms, (unsigned long long)step, (unsigned long long)rate, target_ms);
+            CHECK(mean >= target_ms * .90, "%s 真实时钟：%d 周期 %.3f ms、均值 %.3f ms；期望 ≥ %.3f ms 的九成（只判下沿，上沿看节拍器读数）", frontend, samples, elapsed_ms, mean, target_ms);
             if (slow_ms()) CHECK(mean > target_ms * 1.30, "慢调度注入生效：每帧多花 %d ms，均值 %.3f ms > %.3f ms（旧墙钟上沿判据在这里会红）", slow_ms(), mean, target_ms * 1.30);
         } else CHECK(target_ms ? mean >= target_ms * .90 && mean <= target_ms * 1.30 : mean < 5,
             "%s 真实时钟：%d 周期 %.3f ms、均值 %.3f ms；期望 %.3f ms（上限0/无原生节拍时 <5 ms）", frontend, samples, elapsed_ms, mean, target_ms);
@@ -506,7 +565,8 @@ static void run(void) {
                 //   丢张多少由负载决定，只要过半张真实显示；每隔一张丢一张（呈现路径系统性重复入队）正好一半，仍判红。
                 CHECK(actual * 2 > samples, "真实 GPU 呈现回调 %d/%d，须过半（系统丢弃不算显示；负载下丢张只作读数）", actual, samples);
                 double shown = n1 > n0 ? (t1 - t0) * 1000 / (double)(n1 - n0) : 0;
-                CHECK(display_ms > 0 && shown >= display_ms * .90 && shown <= display_ms * 1.30,
+                //   12-18：上沿去掉——负载下游戏帧本身变慢，真实显示周期跟着变长（12-10 门禁机 gl fps30 itv1 hud1 红、复跑绿）；节拍对不对由上面显示链接节拍器读数判
+                CHECK(display_ms > 0 && shown >= display_ms * .90,
                     "实际显示周期 %.3f ms（票 %llu..%llu 真实显示时刻跨度 ÷ 票数；确认张间隔均值 %.3f ms / %u 次，读数）；期望 %.3f ms",
                     shown, (unsigned long long)n0, (unsigned long long)n1, intervals ? sum * 1000 / intervals : 0, intervals, display_ms);
             }

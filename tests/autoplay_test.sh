@@ -76,6 +76,7 @@ SCN=coop    run coop    FAKE_MAP='TITLE=A/2:A/A;MENU=A;GAME=LS_RIGHT:play' &
 SCN=pflash  run pflash  FAKE_MAP='TITLE=PLUS/A;MENU=A;GAME=LS_RIGHT:play;PAUSE=PLUS' S2A_AP_MAX_STEPS=16 &
 SCN=pmenu   run pmenu   FAKE_MAP='TITLE=PLUS/A;MENU=PLUS/A;GAME=LS_RIGHT:play' S2A_AP_MAX_STEPS=16 &
 SCN=cstay   run cstay   FAKE_MAP='TITLE=A;MENU=A;GAME=LS_RIGHT:play' FAKE_ESC_MAP='TITLE=X' S2A_AP_MAX_STEPS=12 &
+SCN=waitcur run waitcur FAKE_MAP='TITLE=WAIT;MENU=A;GAME=LS_RIGHT:play' S2A_AP_MAX_STEPS=30 &
 SCN=ok      run nokey   FAKE_MAP=$MAP_OK S2A_VISION_SH= S2A_VISION_BACKEND=or HOME=$T/nohome &
 # ⑨b 显式 cli 后端（本机 claude CLI）：PATH 上没有 claude（只放 timeout）→ 起步报红、不问；⑨c 驾驶员回「不可用」（退出 3 + unavailable）→ 红停、只问 1 次、收局理由带原因
 mkdir -p $T/nocli_bin; ln -sf "$(command -v timeout)" $T/nocli_bin/timeout
@@ -101,6 +102,12 @@ SCN=ok      run padbad  FAKE_MAP=$MAP_OK S2A_AP_PADREC=/nonexistent/pad.tsv@100 
 printf '90\t0x2\t0\t0\t0\t0\t0\n100\t0x1\t0\t0\t0\t0\t0\n250\t0\t0\t0\t0\t0\t0\n400\t0x2\t0\t0\t0\t0\t0\n99999\t0x2\t0\t0\t0\t0\t0\n' > $T/padlong.tsv
 SCN=ok      run padext   FAKE_MAP=$MAP_OK S2A_AP_PADREC=$T/padlong.tsv@100 S2A_RUN_S=20 S2A_RUN_EXTEND_MAX=300 S2A_AP_END_LEFT_S=2 S2A_AP_VIS_LEFT_S=2 &
 SCN=ok      run padshort FAKE_MAP=$MAP_OK S2A_AP_PADREC=$T/padlong.tsv@100 S2A_RUN_S=20 S2A_AP_END_LEFT_S=2 S2A_AP_VIS_LEFT_S=2 &
+# ㊿f 固定输入局（S2A_AP_FIXED=1，dev_run FIXED_S 自动带；12-18 #2560 交替局放完录像转了导航）：开机录像第 10 帧按 A、第 15 帧松开，末行 99999 全松开（不算长度）。
+#   假宿主标题 A → 菜单；假驾驶员在场、问了会答 A 进局。期望：放完停在菜单（state = MENU）、驾驶员 0 问、不打 MARK、局时用完才收局（小结写 ap_end.png）；
+#   同一份录像不带开关 = 原设计「放完再走常规导航」：驾驶员答 A 进局、打 MARK。两局局时都给 60 秒（够导航进局），停在菜单才是开关的作用、不是局时不够
+printf '10\t0x1\t0\t0\t0\t0\t0\n15\t0\t0\t0\t0\t0\t0\n99999\t0\t0\t0\t0\t0\t0\n' > $T/padboot.tsv
+SCN=ok      run padfix   FAKE_MAP=$MAP_OK S2A_AP_PADREC_BOOT=$T/padboot.tsv S2A_AP_FIXED=1 S2A_RUN_S=60 &
+SCN=ok      run padnav   FAKE_MAP=$MAP_OK S2A_AP_PADREC_BOOT=$T/padboot.tsv S2A_RUN_S=60 &
 # ㉗ 远程信箱（iOS 真机局：Mac 侧 tools/vision_bridge.sh 经 devicectl 答）：本机没有脚本也没有密钥；假桥只答本会话的请求、写 done；
 #   开局前放一份上一局残留（v01.done 旧会话 + v01.json 答 B），自动玩家要清掉、不认
 mkdir -p $T/remote/vision; echo old-1 > $T/remote/vision/v01.done; echo '{"keys": ["B"], "playable": false, "why": "残留"}' > $T/remote/vision/v01.json
@@ -201,6 +208,9 @@ def fake_open(self, req, data=None, timeout=None):
     if "openrouter" in url and body.get("model", "").startswith("anthropic/"): raise urllib.error.HTTPError(url, 403, "forbidden", {}, io.BytesIO(b""))
     auth = (req.headers.get("Authorization") or "") if hasattr(req, "headers") else ""
     if "relay.test" in url: open(os.environ["VO_LOG"], "a").write(f"钥匙对 {auth == 'Bearer rk'}\n")
+    if "relay.test" in url and os.environ.get("VO_FAIL1"):   # 第一次请求连接层出错（同实测 Broken pipe），之后正常
+        c = os.environ["VO_LOG"] + ".n"; n = int(open(c).read()) if os.path.exists(c) else 0; open(c, "w").write(str(n + 1))
+        if n == 0: raise urllib.error.URLError(BrokenPipeError(32, "Broken pipe"))
     u = {"prompt_tokens": int(os.environ.get("VO_PT", "5000"))} if "relay.test" in url else {}   # 中转站：输入 token 少于带图估计 = 丢图
     return io.BytesIO(json.dumps({"choices": [{"message": {"content": '{"keys":["A"],"playable":false,"why":"x"}'}}], "usage": u}).encode())
 urllib.request.OpenerDirector.open = fake_open
@@ -218,6 +228,10 @@ mkdir -p $T/vr/home/.s2arm/.secrets $T/vr/nourl/.s2arm/.secrets $T/vr/nokey; ech
 q1=$(VOB=relay vo q1 $T/vr/home); q2=$(VOB=relay VO_PT=10 vo q2 $T/vr/home); q3=$(VOB=relay vo q3 $T/vr/nokey); q4=$(VOB=relay vo q4 $T/vr/nourl)
 ck "㉔r 中转站后端：答出（$(tr '\n' ' ' < $T/vo/q1.log)）、退出 0（${q1}）；丢图 2 次 → 退出 1（${q2}；请求 $(grep -c relay.test $T/vo/q2.log) 次）；没钥匙 → 退出 3（${q3}）；没地址 → 退出 3（${q4}）、都不发请求" \
   '[ "$q1" = 0 ] && grep -q "\"A\"" $T/vo/q1.out && [ "$(tr "\n" " " < $T/vo/q1.log)" = "relay.test claude-sonnet-5 钥匙对 True " ] && grep -q "模型 中转站/claude-sonnet-5" $T/vo/q1.err && [ "$q2" = 1 ] && [ "$(grep -c relay.test $T/vo/q2.log)" = 2 ] && grep -q "判丢图" $T/vo/q2.err && [ "$q3" = 3 ] && grep -q "中转站后端不可用：没有钥匙" $T/vo/q3.err && [ ! -s $T/vo/q3.log ] && [ "$q4" = 3 ] && grep -q "中转站后端不可用：没有地址" $T/vo/q4.err && [ ! -s $T/vo/q4.log ]'
+# ㉔p 中转站第一份直接失败（连接层 Broken pipe）→ 立刻同题再发一份、答出、退出 0（修前：一次失败就退出 1、局末截图判成「判官不可用」）
+q5=$(VOB=relay VO_FAIL1=1 vo q5 $T/vr/home)
+ck "㉔p 中转站第一份 Broken pipe → 再发一份答出、退出 0（${q5}；请求 $(grep -c relay.test $T/vo/q5.log) 次）" \
+  '[ "$q5" = 0 ] && grep -q "\"A\"" $T/vo/q5.out && [ "$(grep -c relay.test $T/vo/q5.log)" = 2 ] && grep -q "这一份失败" $T/vo/q5.err'
 # ㉔c vision.sh：402 标记在 → 显式 Jev 后端也跳过 Jev；问 CLI，假 CLI 超时退出 124 → 日志记「超时」与 rc=124（修前管道末段 python 吞成 rc=0）、退出 1（偶发失败，不是不可用）
 mkdir -p $T/vc/bin; cp $H/autoplay/vision.sh $H/autoplay/nav_rules.txt $T/vc/; printf 'import sys; open(sys.argv[0] + ".called", "w").close(); sys.exit(1)\n' > $T/vc/vision_or.py; printf 'import sys; open(sys.argv[2] + ".jev", "w").close(); sys.exit(1)\n' > $T/vc/vision_jev.py
 printf '#!/bin/sh\ncat > /dev/null; exit 124\n' > $T/vc/bin/claude; chmod +x $T/vc/bin/claude; cp $H/autoplay/or402.py $T/vc/
@@ -312,6 +326,8 @@ ck "㊽ 弹窗页出口只回到进它的那一页（环，11-04 归族 A：Snip
 #   第 4 问升级（升级标记 0 0 0 1），升级后端答 X 进菜单，菜单 A 进局、打 MARK。修前：A 每次算「页内有进展」、上一问没推进的标记一直是 0，从不升级，12 步用完
 ck "㊾ 快档在页内打转不离开这页（11-04 c1104_r2 泰拉瑞亚角色创建页：haiku 连答 25 次 A、从没升级）：连续 3 问后升级，升级后端答 X 进菜单、打 MARK（标题升级标记 实为 $(grep '^TITLE' $T/cstay/vision_env.log 2> /dev/null | cut -d' ' -f2 | tr '\n' ' ')，要 0 0 0 1）" \
   '[ "$(grep "^TITLE" $T/cstay/vision_env.log | cut -d" " -f2 | tr "\n" " ")" = "0 0 0 1 " ] && [ "$(J cstay marked)" = True ]'
+ck "㊿w 带动画光标的等输入页（12-16 一款大型 3D 游戏开场等输入页：驾驶员一直答等、非 A 键每下都到页内新状态）：兜底按顺序轮到 A 进菜单、打 MARK（兜底按键 $(grep -ao '代码兜底按这页没试过的 [A-Z:.0-9]*' $T/waitcur/host.log 2> /dev/null | awk '{print $NF}' | tr '\n' ' ')；MARK $(J waitcur marked)）" \
+  '[ "$(J waitcur marked)" = True ] && [ "$(grep -ac "代码兜底按这页没试过的 DOWN" $T/waitcur/host.log)" -le 1 ]'
 ck "㊻ 协议末页图例「+ 同意 / B 返回」、驾驶员只答 A（11-03 火影 16/16 页）：代码兜底先按 +、不先按 B 退回，进菜单打 MARK" \
   'L agree | grep -q "代码兜底按这页没试过的 PLUS" && ! L agree | grep -q "\[游戏\] 进 PAUSE" && [ "$(J agree marked)" = True ]'
 ck "㊵ 读档确认「是 / 否」两项循环、高亮看不出（11-02 塞尔达智慧的再现真机：UP 判没变又重按一次挪回「否」、A 不按，自动玩家永远过不了）：方向键判没变不重按，下一问光标已在「是」、A 进菜单、打 MARK（标题问答 $(grep '^YES' $T/yesno/vision_calls.log 2> /dev/null | cut -d' ' -f2 | tr '\n' ' ')）" \
@@ -326,6 +342,8 @@ ck "㉟ 局内段回放 padrec：自第 100 帧起 5 行（录像 52 帧长）�
 pr=$(L padrel | sed -n 's/^\[游戏\] 局内 \([0-9]*\) 帧，A 最长连按 \([0-9]*\) 帧$/\1 \2/p'); pb=$(L padbad | sed -n 's/^\[游戏\] 局内 \([0-9]*\) 帧，A 最长连按 \([0-9]*\) 帧$/\1 \2/p')
 ck "㊿c 局时按录像长度定：末行不改状态不算长度（300 帧长、3 行）；要 22 秒 > 局时 20 秒，有顺延上限就顺延并放完，没有就当场报红给要设的局秒数" \
   'L padext | grep -q "自第 100 帧起 3 行（录像 300 帧长）" && L padext | grep -q "手柄录像放完要 22 秒，局时只剩 .* 秒：局时顺延" && L padext | grep -q "手柄回放放完" && L padshort | grep -q "【红】自动玩家：手柄录像放完要 22 秒.*起局把局时设到 ≥"'
+ck "㊿f 固定输入局：录像放完停在菜单（state $(cat $T/padfix/state 2> /dev/null)）、驾驶员 $(J padfix vision_asks) 问、MARK $(J padfix marked)、局时用完收局；不带开关同录像转导航进局（MARK $(J padnav marked)）" \
+  'L padfix | grep -q "手柄回放放完" && L padfix | grep -q "固定输入局，录像放完原地不动到局时用完" && [ "$(cat $T/padfix/state)" = MENU ] && [ "$(J padfix vision_asks)" = 0 ] && [ "$(J padfix marked)" = False ] && J padfix why | grep -q "录像放完、原地不动到局时用完" && [ -s $T/padfix/ap_end.png ] && [ "$(J padnav marked)" = True ]'
 ck "㊱ 相对路径 padrec/pad.tsv 按输出目录解析：放完、A 连按 ≥ 35 帧（实为 ${pr:-无}）" \
   'L padrel | grep -q "回放手柄 $T/padrel/padrec/pad.tsv 自第 100 帧起 5 行" && L padrel | grep -q "手柄回放放完" && [ "${pr#* }" -ge 35 ]'
 # ㊲ 局内有键帧数判 ≤ 5：菜单里进局那一下 A 的尾巴会落进局内头几帧；随机动作局几乎每帧都按着键（几十到上百帧）

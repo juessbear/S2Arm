@@ -100,7 +100,7 @@ if(ANDROID)
             native/nvn/nvgr_import_guard.c)
         target_compile_definitions(s2arm_android PRIVATE S2A_ANDROID_VK_BACKEND_NVK=1)
         # S2A_ANDROID_VK_BACKEND_NVN_VK 是历史名，代码里的含义是「不是已删除的 d2r 旧引擎」（vk_device.c 的必需特性表），照旧定义。
-        target_compile_definitions(s2arm_android PRIVATE S2A_ANDROID_VK_ENGINE=1 S2A_ANDROID_VK_BACKEND_NVN_VK=1)
+        target_compile_definitions(s2arm_android PRIVATE S2A_ANDROID_VK_ENGINE=1 S2A_ANDROID_VK_BACKEND_NVN_VK=1 S2A_REPLAY_LINKED=1)
     endif()
     # The JNI ABI this library is built against (native/jni_abi.py over the Java native declarations), a
     # build-time output: a change of either Java source regenerates it before bridge.cpp compiles.
@@ -357,8 +357,8 @@ else()
         set_tests_properties(android_savecommit_host android_savecommit_openread PROPERTIES TIMEOUT 30)
     endif()
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    # macOS ld64 不接受未定义弱引用（ELF 语义是「缺定义即空指针」）：androiddraw 场合
-    # 登记的弱符号由 tools/weak_link_decl.py（唯一来源）生成 Darwin 未定义弱符号放行参数
+    # macOS ld64 不接受未定义弱引用（ELF 语义是「缺定义即空指针」）：Darwin 未定义弱符号放行参数
+    # 由 tools/weak_link_decl.py 按源码里的弱声明推出（不用登记）
     # （与 android/tests/host_link.py 给 Python 侧宿主单测补链的是同一机制）。
     set(s2a_weak_u "")
     if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
@@ -372,7 +372,7 @@ else()
         separate_arguments(s2a_weak_u UNIX_COMMAND "${s2a_weak_u_out}")
     endif()
     # 放行参数给这之后的每个宿主单测：逐个目标写时漏一个，Linux 照样绿、只有 macOS 链接红（12-14 nvk_longframe_test）。
-    # 漏登记由末尾的 android_weak_refs 在 Linux 上查出来。
+    # 推导漏认的写法由末尾的 android_weak_refs 在 Linux 上查出来。
     add_link_options(${s2a_weak_u})
     add_test(NAME android_codec_archives
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/core-link/test_codec_archives.py"
@@ -420,6 +420,11 @@ else()
         target_link_libraries(memory_test PRIVATE s2arm_android_memory)
         add_test(NAME android_memory COMMAND memory_test)
     endif()
+    # 改写语义代数与起局就地补改（runtime/rewriter/rewrite_gen.h → native/module.c）：可移植，各宿主都跑
+    add_executable(rewrite_gen_test tests/rewrite_gen_test.c native/module.c)
+    target_include_directories(rewrite_gen_test PRIVATE native)
+    target_compile_options(rewrite_gen_test PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME android_rewrite_gen COMMAND rewrite_gen_test)
     add_executable(input_test tests/input_test.c native/input.c)
     target_include_directories(input_test PRIVATE native)
     target_compile_options(input_test PRIVATE -Wall -Wextra -Werror)
@@ -620,12 +625,24 @@ else()
     target_include_directories(gpu_turbo_policy_test PRIVATE native)
     target_compile_options(gpu_turbo_policy_test PRIVATE -Wall -Wextra -Werror)
     add_test(NAME android_gpu_turbo_policy COMMAND gpu_turbo_policy_test)
-    add_executable(gpu_turbo_test tests/gpu_turbo_test.c native/gpu_turbo.c native/system_tuning.c)
+    add_executable(gpu_turbo_test tests/gpu_turbo_test.c native/gpu_turbo.c native/system_tuning.c native/present_fps.c)
     target_include_directories(gpu_turbo_test PRIVATE native)
-    target_compile_definitions(gpu_turbo_test PRIVATE S2A_GPU_TURBO_TEST)
+    target_compile_definitions(gpu_turbo_test PRIVATE S2A_GPU_TURBO_TEST S2A_PRESENT_FPS_TEST)
     target_compile_options(gpu_turbo_test PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(gpu_turbo_test PRIVATE Threads::Threads)
     add_test(NAME android_gpu_turbo COMMAND gpu_turbo_test)
+    # 上屏帧率行：三条呈现路径同一函数、同一 5 秒窗口、同一格式，同一判据解析；三处上屏点接线核源码
+    add_executable(present_fps_test tests/present_fps_test.c native/present_fps.c)
+    target_include_directories(present_fps_test PRIVATE native)
+    target_compile_definitions(present_fps_test PRIVATE S2A_PRESENT_FPS_TEST)
+    target_compile_options(present_fps_test PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(present_fps_test PRIVATE Threads::Threads)
+    add_test(NAME android_present_fps COMMAND present_fps_test
+        "${CMAKE_CURRENT_SOURCE_DIR}/../graphics/nvn/replay/rp_present.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/direct_vk.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/native/direct_wsi.inc"
+        "${CMAKE_CURRENT_SOURCE_DIR}/core-runtime/AndroidGameRuntime.cs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../graphics/nvn/gfx/nvn/hle_nvn.c")
     # wsi_lease.c 用 pthread_condattr_setclock（Linux 专属）：同一门。
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(wsi_lease_test tests/wsi_lease_test.c native/wsi_lease.c)
@@ -839,7 +856,7 @@ else()
     # 金样可重现：rfx_gen 重出样例与提交的 samples/ 逐字节一致。
     add_test(NAME android_replay_fixture_repro
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/replay_fixture/run_test.sh")
-    # 弱引用只查链接（Linux）：ELF 允许弱引用缺定义，macOS 要有登记才链得过。扫本文件全部宿主单测产物，没登记的弱引用即红。
+    # 弱引用只查链接（Linux）：ELF 允许弱引用缺定义，macOS 要在放行集里才链得过。扫本文件全部宿主单测产物，源码推不出的弱引用即红。
     # 放在最后，前面建的目标都在内；macOS 上由链接器自己报。
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         get_property(s2a_host_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)

@@ -3,6 +3,7 @@
 """Host 组合层测试；合成端点不证明原生 guest 或 GPU 已运行。"""
 import argparse
 import json
+import os
 import pathlib
 import subprocess
 
@@ -28,13 +29,24 @@ cases = ["invalid", "long-path", "window", "selfcheck", "signals", "writers-init
          "service-error", "stop-load", "stop-services", "vk-prepare", "ready", "args", "source-ready", "source-no-npdm", "source-relative-npdm",
          "v2-invalid", "v2-generic", "v2-direct", "v2-direct-manual", "v2-leftover",
          "v2-frontend-missing", "v2-manual-direct-no-descriptor", "v2-bad-descriptor", "v2-manual-bad-descriptor",
-         "v2-title-mismatch", "v2-manual-title-mismatch", "v2-closure-stale", "v2-closure-same",
+         "v2-title-mismatch", "v2-manual-title-mismatch", "v2-closure-stale", "v2-closure-same", "v2-program",
+         "v2-source-gl", "v2-source-gl-direct", "v2-source-vk-old", "v2-source-vk-old-direct",
+         "v2-source-vk-generic", "v2-source-vk-generic-direct", "v2-dir-gl",
          "snap-none", "snap-ok", "snap-check-fail", "snap-restore-fail", "snap-stop-during", "snap-stop-before"]
 results = []
 for case in cases:
     r = subprocess.run([str(exe), case], capture_output=True, text=True, timeout=10)
     results.append(dict(case=case, returncode=r.returncode, stdout=r.stdout, stderr=r.stderr))
     print(f"{case}: {'PASS' if r.returncode == 0 else 'FAIL'}")
+# B′ GL 直通构建：EGL 层链着、provider 有 prepare_gl。三个 GL 客体例改走直连的 GL 一种；同三例在准备失败时报红停。
+glexe = out / "runtime_test_gles"
+subprocess.run(base + ["-DS2A_TEST_GLES_LAYER"] + [str(test), str(runtime), str(guest)] + [str(p) for p in direct] + ["-o", str(glexe)], check=True)
+for fail in ("0", "1"):
+    for case in ("v2-source-gl", "v2-source-gl-direct", "v2-dir-gl"):
+        r = subprocess.run([str(glexe), case], capture_output=True, text=True, timeout=10, env={**os.environ, "S2A_TEST_GL_PREPARE_FAIL": fail})
+        name = f"{case}+gles{'-prepare-fail' if fail == '1' else ''}"
+        results.append(dict(case=name, returncode=r.returncode, stdout=r.stdout, stderr=r.stderr))
+        print(f"{name}: {'PASS' if r.returncode == 0 else 'FAIL'}")
 # 没有桩的构建：弱符号为空，行为与没有这段校正时相同。
 nostub = out / "runtime_test_nostub"
 subprocess.run(base + ["-DS2A_TEST_NO_CLOSURE_STUB"] + [str(test), str(runtime), str(guest)] + [str(p) for p in direct] + ["-o", str(nostub)], check=True)
@@ -67,6 +79,16 @@ for item in results:
     if item["case"] in ("v2-closure-same", "v2-closure-nostub") and "【红】graphics descriptor closure" in item["stderr"]:
         item["returncode"] = 1
         print(f"{item['case']}: FAIL (unexpected red line)")
+    # #3328：旧包按模块符号表认出 Vulkan 款要有一行具名日志写明改选原因（期望串手写）；其余例不许有
+    VK_LINE = "[s2a] graphics selection: 包里没有 direct-vulkan.txt（旧包），按模块符号表认出 Vulkan 款，改走 Vulkan 直连（fixture Vulkan guest: subsdk1）"
+    if (item["case"] in ("v2-source-vk-old", "v2-source-vk-old-direct")) != (VK_LINE in item["stderr"]):
+        item["returncode"] = 1
+        print(f"{item['case']}: FAIL (Vulkan-by-imports log line {'missing' if 'vk-old' in item['case'] else 'unexpected'})")
+    # #3328：Vulkan 款但驱动换不掉要有一行具名日志写明走通用（期望串手写，原因串同桩）；其余例不许有
+    VK_GEN = "[s2a] graphics selection: Vulkan 款但驱动换不掉（fixture: driver supplies non-Vulkan import drv_helper to main），走通用 GPU 路径，不进 NVN 直连"
+    if (item["case"] in ("v2-source-vk-generic", "v2-source-vk-generic-direct")) != (VK_GEN in item["stderr"]):
+        item["returncode"] = 1
+        print(f"{item['case']}: FAIL (Vulkan-not-replaceable log line {'missing' if 'vk-generic' in item['case'] else 'unexpected'})")
 (out / "results.json").write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n")
 if any(r["returncode"] for r in results):
     raise SystemExit(1)

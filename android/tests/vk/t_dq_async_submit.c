@@ -18,12 +18,14 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <pthread.h>
+#include "../../../runtime/include/s2a_mono_wait.h"   // 测试里的等待截止按单调钟（12-22 去墙钟：WSL 墙钟约每 33 秒被校快 2 秒，按墙钟算的截止时刻会提前到）
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "nvn_backend.h"
 #include "vk_die.h"
@@ -38,6 +40,10 @@ extern uint64_t nvn_vk_dbg_dq_async_submits(void) __attribute__((weak));
 
 static pthread_t g_main_th;
 static int g_dq_on;
+extern void test_poll_dq(void);
+extern int test_inherited(nvn_gpu_cmd c);
+static int fault_sync;
+static _Atomic int polls, switch_off, switched;
 static int g_async_flag = 1;
 static _Atomic int g_observe;
 static _Atomic uint32_t g_submits_total, g_submits_off_main, g_submits_on_main;
@@ -67,9 +73,14 @@ VkResult __wrap_vkQueueSubmit(VkQueue q, uint32_t count, const VkSubmitInfo *sub
     }
     int expected = 1;
     if (atomic_compare_exchange_strong_explicit(&g_fault_arm, &expected, 0, memory_order_acq_rel, memory_order_relaxed)) {
+        if (fault_sync) {
+            // 等后继进入提交路径才让前驱失败，不能靠定长延时赌线程调度。
+            if (pthread_equal(pthread_self(), g_main_th)) _exit(2);
+            while (!atomic_load(&switched)) sched_yield();
+        }
         // 延迟 15ms，确保主线程已把后续 3..5 段也异步排进 DQ 环，真实验证时间线终态拦截在途后继段
         struct timespec ts = {0, 15000000L};
-        nanosleep(&ts, NULL);
+        if (!fault_sync) nanosleep(&ts, NULL);
         atomic_store_explicit(&g_fault_fired, 1, memory_order_release);
         return (VkResult)atomic_load_explicit(&g_fault_code, memory_order_relaxed);
     }
@@ -88,9 +99,21 @@ VkResult __wrap_vkResetCommandPool(VkDevice d, VkCommandPool p, VkCommandPoolRes
     return __real_vkResetCommandPool(d, p, flags);
 }
 
+static int batch_default = -1;
 int nvn_plat_flag(const char *name, int dflt) {
     if (!name) return dflt;
-    if (!strcmp(name, "nvk_dq")) return g_dq_on;
+    if (!strcmp(name, "nvk_dq_pub_batch")) {
+        batch_default = dflt;
+        const char *e = getenv("S2A_TEST_DQ_BATCH");
+        return e ? atoi(e) : dflt;
+    }
+    if (fault_sync && !strcmp(name, "nvk_pd_seg_inherit")) return 1;
+    if (!strcmp(name, "nvk_dq")) {
+        atomic_fetch_add(&polls, 1);
+        if (!atomic_load(&switch_off)) return g_dq_on;
+        atomic_store(&switched, 1);
+        return 0;
+    }
     if (!strcmp(name, "nvk_dq_async_submit")) return g_async_flag;
     // 本夹具数主线程上的整池 reset（异步提交下应全挪到录制线程、关着时全在主线程）；完成线程预重置（nvk_seg_cmd_prereset，
     // 缺省 1）把 reset 挪到第三个线程，两种情形都会记成「不在主线程」，关掉。预重置路径由 seg-cmd-prereset 夹具测
@@ -101,22 +124,26 @@ int nvn_plat_flag(const char *name, int dflt) {
 static _Atomic uint32_t g_loss_report_seen;
 static _Atomic uint32_t g_drain_stall_seen;
 
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
 void nvn_plat_log(int level, const char *cls, const char *text) {
     (void)level; (void)cls;
     if (text && strstr(text, "device-lost first site=queue-submit"))
         atomic_fetch_add_explicit(&g_loss_report_seen, 1, memory_order_relaxed);
     if (text && strstr(text, "drain waits over")) {
         atomic_fetch_add_explicit(&g_drain_stall_seen, 1, memory_order_relaxed);
-        fprintf(stderr, "[nvn_plat_log] %s\n", text);
+        s2a_test_logf("[nvn_plat_log] %s\n", text);
     }
 }
 
+// 判红即 _exit(1)，不回 main 走 exit()：此时设备没关，录制线程（dq=1）可能还在建管线（缺 BC 的档按需建计算解码管线），
+// exit() 跑 loader / 驱动的退出清理会和它抢，loader 报 Invalid device [VUID-…]、进程 abort。
+// 负对照按「日志无 VUID」判，这条抢跑会把预期的红判成「触发了 VVL」（12-15 CI fixtures-1of8 no_bc 档）。
 #define REQUIRE(cond) do { \
-    if (!(cond)) { fprintf(stderr, "【红】dq-async-submit failed line %d: %s\n", __LINE__, #cond); return 1; } \
+    if (!(cond)) { fprintf(stderr, "【红】dq-async-submit failed line %d: %s\n", __LINE__, #cond); fflush(NULL); _exit(1); } \
 } while (0)
 #define GPU(call) do { \
     nvn_gpu_rc rc_ = (call); \
-    if (!nvn_gpu_ok(rc_)) { fprintf(stderr, "【红】gpu failed line %d: rc=%d why=%s\n", __LINE__, rc_.code, err.why); return 1; } \
+    if (!nvn_gpu_ok(rc_)) { fprintf(stderr, "【红】gpu failed line %d: rc=%d why=%s\n", __LINE__, rc_.code, err.why); fflush(NULL); _exit(1); } \
 } while (0)
 
 enum { W = 8, H = 8, BYTES = W * H * 4, N_SEGS = 36 };
@@ -142,14 +169,10 @@ static void on_done_log(void *user, const nvn_gpu_done *d) {
 }
 
 static int wait_done_count(struct done_log *l, uint32_t want, uint64_t timeout_ms) {
-    struct timespec dl;
-    clock_gettime(CLOCK_REALTIME, &dl);
-    dl.tv_sec += (time_t)(timeout_ms / 1000);
-    dl.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
-    if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
+    struct timespec dl = s2a_mono_after_ns(timeout_ms * 1000000ull);
     pthread_mutex_lock(&l->mu);
     while (l->count < want) {
-        if (pthread_cond_timedwait(&l->cv, &l->mu, &dl) != 0) break;
+        if (s2a_cond_wait_mono(&l->cv, &l->mu, &dl) != 0) break;
     }
     uint32_t got = l->count;
     pthread_mutex_unlock(&l->mu);
@@ -188,6 +211,64 @@ static int record_clear_copy_seg(nvn_gpu_tex tex, nvn_gpu_view view, nvn_gpu_buf
     return 0;
 }
 
+// 只观察等待线程第一次持后端锁进入真实 timedwait。close 也拿同一把锁，
+// 所以它只能在等待已登记、解锁后开始关停，不靠定长延时猜测。
+static _Thread_local int waiting_ticket;
+static _Atomic int registered;
+int __real_pthread_cond_timedwait(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
+int __wrap_pthread_cond_timedwait(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *ts) {
+    if (waiting_ticket) atomic_store(&registered, 1);
+    return __real_pthread_cond_timedwait(cv, mu, ts);
+}
+static void *wait_pending(void *arg) {
+    waiting_ticket = 1;
+    *(nvn_gpu_rc *)arg = nvn_gpu_fence_wait(UINT64_MAX, UINT64_MAX, NULL);
+    return NULL;
+}
+
+// reject / closing 两档锁住回调，使合法的末票一直在途。提交和 close 均走生产入口。
+static int run_timeline(const char *mode) {
+    struct s2a_vk_device dev = {0};
+    char why[256] = "";
+    REQUIRE(s2a_vk_device_create(&dev, why, sizeof why) == 0);
+    nvn_gpu_open_desc od = {.host_device = &dev};
+    nvn_gpu_err err = {0};
+    GPU(nvn_gpu_open(&od, &err));
+    struct done_log log = {.mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+    const int reject = !strcmp(mode, "reject");
+    nvn_gpu_cmd a, b;
+    GPU(nvn_gpu_cmd_begin(NULL, &a, &err));
+    if (reject) GPU(nvn_gpu_cmd_begin(NULL, &b, &err));
+    pthread_mutex_lock(&log.mu);
+    GPU(nvn_gpu_cmd_commit(a, UINT64_MAX, on_done_log, &log, &err));
+    if (reject) {
+        REQUIRE(nvn_gpu_cmd_commit(b, 1, on_done_log, &log, &err).code == NVN_GPU_E_ARG);
+        REQUIRE(nvn_gpu_fence_wait(1, 0, &err).code == NVN_GPU_E_ARG);
+        REQUIRE(nvn_gpu_fence_wait(UINT64_MAX, 0, &err).code == NVN_GPU_E_TIMEOUT);
+        REQUIRE(nvn_gpu_fence_failed() == 0);
+        REQUIRE(nvn_gpu_cmd_begin(NULL, &b, &err).code == NVN_GPU_E_FAILED);
+    } else {
+        pthread_t th;
+        nvn_gpu_rc result;
+        REQUIRE(!pthread_create(&th, NULL, wait_pending, &result));
+        while (!atomic_load(&registered)) sched_yield();
+        REQUIRE(nvn_gpu_close(0, &err).code == NVN_GPU_E_TIMEOUT);
+        REQUIRE(nvn_gpu_fence_wait(UINT64_MAX, 0, &err).code == NVN_GPU_E_STOPPED);
+        REQUIRE(!pthread_join(th, NULL));
+        REQUIRE(result.code == NVN_GPU_E_STOPPED);
+    }
+    pthread_mutex_unlock(&log.mu);
+    if (reject) GPU(nvn_gpu_fence_wait(UINT64_MAX, S2A_TEST_FENCE_NS, &err));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &err));
+    REQUIRE(log.count == (reject ? 2u : 1u));
+    REQUIRE(log.sigs[0] == UINT64_MAX && log.statuses[0] == NVN_GPU_DONE_OK);
+    if (reject) REQUIRE(log.sigs[1] == 1 && log.statuses[1] == NVN_GPU_DONE_FAILED);
+    REQUIRE(nvn_gpu_fence_wait(1, 0, &err).code == NVN_GPU_E_STOPPED);
+    s2a_vk_device_destroy(&dev, 1);
+    printf("dq-async-submit mode=%s dq=%d callbacks=%u\n", mode, g_dq_on, log.count);
+    return 0;
+}
+
 static int run_multi_seg(const char *mode, int expect_async) {
     struct s2a_vk_device dev = {0};
     char why[256] = "";
@@ -195,6 +276,7 @@ static int run_multi_seg(const char *mode, int expect_async) {
     nvn_gpu_open_desc od = {.host_device = &dev};
     nvn_gpu_err err = {0};
     GPU(nvn_gpu_open(&od, &err));
+    REQUIRE(batch_default == 0);
 
     nvn_gpu_tex_desc td = {0};
     td.d.width = W; td.d.height = H; td.d.depth = 1; td.d.levels = 1;
@@ -339,13 +421,38 @@ static int run_fault_inject(const char *mode, VkResult inject_err) {
     atomic_store_explicit(&g_fault_code, (int)inject_err, memory_order_relaxed);
     atomic_store_explicit(&g_fault_arm, 1, memory_order_release);
 
-    for (uint32_t i = 1; i <= 4; i++) {
+    // committed = 实际交了 commit 的段数（段 2 起）。begin 已看到失败状态时 break，后面的段没交、不会有回调：
+    //   注入的失败在段 2 提交后 15ms 触发，主线程通常赶在它前面交完段 2..5，但机器忙时失败先到、begin 先失败
+    //   （12-19 main 0dbdfb6e5 门禁 02fc14bf：这里原先固定等 5 次回调，10 秒超时红）。之后的判据都按 committed 算。
+    const unsigned last = fault_sync ? 3u : 5u;
+    nvn_gpu_rc fallback = {0};
+    if (fault_sync) {
+        int before = atomic_load(&polls);
+        while (atomic_load(&polls) == before) test_poll_dq();
+        for (int i = 0; i < 62; ++i) test_poll_dq();
+    }
+    uint32_t committed = 0;
+    for (uint32_t i = 1; i < last; i++) {
         // 段 2..5 中前几段可能异步返回 OK，后面的可能已观察到 failed_state 直接返回 E_FAILED；两者均合法
+        // 慢 begin 档（夹具第二遍）：段 3 起等注入的失败真触发、再等 20ms 让失败状态传开，确定性地走「begin 先失败」那条路
+        if (i >= 2 && getenv("S2A_TEST_DQ_ASYNC_SLOW_BEGIN")) {
+            const struct timespec ms1 = {0, 1000000}, ms20 = {0, 20000000};   // 夹具按 _POSIX_C_SOURCE=200809L 编，没有 usleep
+            for (int t = 0; t < 2000 && !atomic_load_explicit(&g_fault_fired, memory_order_acquire); t++) nanosleep(&ms1, NULL);
+            nanosleep(&ms20, NULL);
+        }
         nvn_gpu_cmd_desc cd = {0};
         nvn_gpu_cmd cmd = NULL;
         nvn_gpu_rc brc = nvn_gpu_cmd_begin(&cd, &cmd, &err);
         if (!nvn_gpu_ok(brc)) {
             REQUIRE(brc.code == NVN_GPU_E_FAILED || brc.code == NVN_GPU_E_DEVICE);
+            break;
+        }
+        if (fault_sync && i == 2) {
+            REQUIRE(test_inherited(cmd));
+            atomic_store(&switch_off, 1);
+            fallback = nvn_gpu_cmd_commit(cmd, 3, on_done_log, &log, &err);
+            REQUIRE(atomic_load(&switched));
+            committed++;
             break;
         }
         nvn_gpu_pass_desc pass = {
@@ -357,24 +464,30 @@ static int run_fault_inject(const char *mode, VkResult inject_err) {
         nvn_gpu_pass_end(cmd);
         nvn_gpu_rc crc = nvn_gpu_cmd_commit(cmd, (uint64_t)i + 1u, on_done_log, &log, &err);
         REQUIRE(nvn_gpu_ok(crc) || crc.code == NVN_GPU_E_FAILED || crc.code == NVN_GPU_E_DEVICE);
+        committed++;
     }
+    // 段 2 的 begin 在注入失败之前（失败要段 2 提交后才触发），所以至少交了段 2
+    REQUIRE(committed >= 1u);
+    if (fault_sync) REQUIRE(committed == 2u);
+    if (getenv("S2A_TEST_DQ_ASYNC_SLOW_BEGIN")) printf("dq-async-submit mode=%s dq=%d committed=%u（慢 begin 档）\n", mode, g_dq_on, committed);
 
-    // 至少段 2 与其后的在途段均须收到回调（因为延迟 15ms，段 2..5 全部进入 commit）
-    REQUIRE(wait_done_count(&log, 5, 10000));
+    // 段 1 + 交了 commit 的每一段（含被同步回退拒绝的段）都须收到回调
+    REQUIRE(wait_done_count(&log, 1u + committed, 10000));
     REQUIRE(atomic_load_explicit(&g_fault_fired, memory_order_acquire) == 1);
     const uint32_t after_fault = atomic_load_explicit(&g_submits_after_fault, memory_order_relaxed);
     printf("dq-async-submit mode=%s dq=%d done_count=%u submits_after_fault=%u\n",
            mode, g_dq_on, log.count, after_fault);
 
     REQUIRE(after_fault == 0u);
+    if (fault_sync) REQUIRE(fallback.code == NVN_GPU_E_FAILED);
     if (inject_err == VK_ERROR_DEVICE_LOST)
         REQUIRE(atomic_load_explicit(&g_loss_report_seen, memory_order_relaxed) == 1u);
-    REQUIRE(log.count == 5u);
-    for (uint32_t i = 1; i < 5u; i++) {
+    REQUIRE(log.count == 1u + committed);
+    for (uint32_t i = 1; i <= committed; i++) {
         REQUIRE(log.sigs[i] == (uint64_t)i + 1u);
         REQUIRE(log.statuses[i] == NVN_GPU_DONE_FAILED);
     }
-    for (uint64_t sig = 2; sig <= 5; sig++) {
+    for (uint64_t sig = 2; sig <= 1u + committed; sig++) {
         nvn_gpu_rc wrc = nvn_gpu_fence_wait(sig, S2A_TEST_FENCE_NS, &err);
         REQUIRE(wrc.code == NVN_GPU_E_FAILED);
     }
@@ -472,13 +585,14 @@ static int run_gmu_drain_abba_stress(void) {
 
 int main(int argc, char **argv) {
     if (argc != 3) {
-        fprintf(stderr, "usage: %s <on|off|fault|fault-lost|abba|withdraw> <dq:0|1>\n", argv[0]);
+        fprintf(stderr, "usage: %s <on|off|fault|fault-lost|fault-sync|abba|withdraw> <dq:0|1>\n", argv[0]);
         return 2;
     }
     g_main_th = pthread_self();
     const char *mode = argv[1];
     g_dq_on = atoi(argv[2]) != 0;
 
+    if (!strcmp(mode, "reject") || !strcmp(mode, "closing")) return run_timeline(mode);
     if (!strcmp(mode, "on")) {
         g_async_flag = 1;
         return run_multi_seg(mode, g_dq_on ? 1 : 0);
@@ -491,7 +605,8 @@ int main(int argc, char **argv) {
         g_async_flag = 0;
         return run_multi_seg(mode, 1);   // 负对照：开关关闭却按异步期望验收，必须报红
     }
-    if (!strcmp(mode, "fault")) {
+    fault_sync = !strcmp(mode, "fault-sync");
+    if (fault_sync || !strcmp(mode, "fault")) {
         g_async_flag = 1;
         return run_fault_inject(mode, VK_ERROR_OUT_OF_HOST_MEMORY);
     }

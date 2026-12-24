@@ -28,7 +28,7 @@ STAGE_INPUTS = (
     "pack/stage_inputs/equiv.tsv", "pack/patch_ship.sh", "pack/rewriter.py", "pack/cpatch.py", "pack/pkg_srcs.py",
     "pack/fn_match.py", "graphics/nvn/tools/lz4blk.py", "graphics/nvn/tools/nso_image.py",
     "pack/resource_input_key.py", "pack/rewrite_degrade.py", "pack/orch/current.py",
-    "runtime/rewriter/CMakeLists.txt", "runtime/rewriter/main.c", "runtime/rewriter/rewriter.c", "runtime/rewriter/rewriter.h",
+    "runtime/rewriter/CMakeLists.txt", "runtime/rewriter/main.c", "runtime/rewriter/rewriter.c", "runtime/rewriter/rewriter.h", "runtime/rewriter/rewrite_gen.h",
     "runtime/rewriter/prepare_deps.py", "runtime/rewriter/nro_to_nso.py",
     "runtime/src/caps.c", "runtime/src/cpatch.c", "runtime/src/fps.c", "runtime/src/widen.c",
     "graphics/metal/fit_judge.h", "graphics/metal/gal_present.m",
@@ -42,6 +42,8 @@ STAGE_INPUTS = (
     "tools/fps_generic.py", "tools/fps_relocate.py", "tools/fps_warehouse.py", "tools/nostall.py", "tools/nro_exports.py",
     "tools/nso_plain.py", "tools/pool_workers.py", "tools/progress.py", "tools/reglist.py", "tools/ue_cvar_loc.py", "tools/widen_accept.py",
 )
+# 产物根实现（pack/roots.sh 转调 pack/roots_cli.py）要的文件：唯一清单在 roots_cli.py
+STAGE_INPUTS += tuple(n for n in subprocess.check_output([sys.executable, str(ROOT / "pack/roots_cli.py"), "deps"], text=True).split() if n not in STAGE_INPUTS)
 
 
 def hashes(root):
@@ -299,7 +301,7 @@ class PackagingRewrite(unittest.TestCase):
         shutil.copy2(self.binary, binary)
         stamp = binary.with_name("s2a-rewrite.source")
         source = hashlib.sha256()
-        for name in ("CMakeLists.txt", "main.c", "rewriter.c", "rewriter.h", "prepare_deps.py"):
+        for name in ("CMakeLists.txt", "main.c", "rewriter.c", "rewriter.h", "rewrite_gen.h", "prepare_deps.py"):
             source.update(name.encode() + b"\0" + (ROOT / "runtime/rewriter" / name).read_bytes())
         stamp.write_text(source.hexdigest() + "\n")
         version = subprocess.run([str(binary), "--version"], capture_output=True, text=True, check=True)

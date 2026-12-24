@@ -7,12 +7,12 @@ NVN_REPLAY_DIR := graphics/nvn/replay
 NVN_REPLAY_CORE := $(NVN_REPLAY_DIR)/rp_exec.c $(NVN_REPLAY_DIR)/rp_copy_t2b.c $(NVN_REPLAY_DIR)/rp_clear_tex.c $(NVN_REPLAY_DIR)/rp_draw_tex.c $(NVN_REPLAY_DIR)/rp_state.c $(NVN_REPLAY_DIR)/rp_entry.c $(NVN_REPLAY_DIR)/rp_res.c $(NVN_REPLAY_DIR)/rp_buf.c $(NVN_REPLAY_DIR)/rp_pass.c $(NVN_REPLAY_DIR)/rp_present.c $(NVN_REPLAY_DIR)/rp_draw.c $(NVN_REPLAY_DIR)/rp_split.c $(NVN_REPLAY_DIR)/nvn_unimpl.c \
   graphics/nvn/gfx/nvn/nvn_tex.c graphics/nvn/gfx/tex/nvn_deswizzle.c
 # 回放核心对平台 / 后端的可选件写的是弱引用（缺实现 = 地址为空、走不到调用）。ELF 链接器认未定义弱符号，苹果 ld 默认不认：
-#   逐个列名允许缺，不用 dynamic_lookup 一刀切——真漏掉的强符号照样链接红。放行清单只从源码登记生成（「// 弱链接[replay]：符号」，见 tools/weak_link_decl.py）
-ifeq ($(shell uname -s),Darwin)
+#   逐个列名允许缺，不用 dynamic_lookup 一刀切——真漏掉的强符号照样链接红。放行清单按源码弱声明推出（tools/weak_link_decl.py；多放行的若被强引用而缺定义，同一单测的 Linux 链接照样红）
+ifeq ($(S2A_UNAME),Darwin)
 NVN_REPLAY_WEAK = $(shell S2A_GATE_STEP=0 python3 tools/weak_link_decl.py flags replay)   # 用到才求值（= 不是 :=）：本文件随 runtime 总 make 引入，iOS 出壳也会读到这行；立即求值会让出壳去扫安卓源码（壳输入表外 112 个文件）
 endif
 NVN_REPLAY_SCAN = perl -0pe 's\#/\*.*?\*/\#\#gs; s\#//[^\n]*\#\#g' $(NVN_REPLAY_DIR)/rp_*.c $(NVN_REPLAY_DIR)/rp_*.h $(wildcard $(NVN_REPLAY_DIR)/rp_*.inc) $(NVN_REPLAY_DIR)/nvn_unimpl.c $(NVN_REPLAY_DIR)/nvn_unimpl.h $(NVN_REPLAY_DIR)/nvn_plat.h
-NVN_REPLAY_TEST_FLAGS := -DS2A_TEST_ALIAS_POOL -DS2A_TEST_REPLAY_PERF -DS2A_TEST_ANDROID_SPLIT -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -DS2A_TEST_LRW -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR)
+NVN_REPLAY_TEST_FLAGS := -DS2A_REPLAY_LINKED=1 -DS2A_TEST_ALIAS_POOL -DS2A_TEST_REPLAY_PERF -DS2A_TEST_ANDROID_SPLIT -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -DS2A_TEST_SEL_MEMO -DS2A_TEST_LRW -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR)
 NVN_REPLAY_TEST_SRC := graphics/nvn/tests/t_nvn_replay.c graphics/nvn/tests/nvn_clear_view_unused.c $(NVN_REPLAY_CORE)
 .PHONY: native-test-nvn_replay
 native-test-nvn_replay:
@@ -25,12 +25,22 @@ native-test-nvn_replay:
 	timeout 30 $(BUILD)/tests/t_nvn_replay --dirty-log-serial-skip   # 弱序号符号缺席，仍逐次读日志
 	timeout 30 $(BUILD)/tests/t_nvn_replay --alias-pool-index
 	python3 graphics/nvn/tests/alias_pool_index_mutation_test.py -- $(CC) $(CFLAGS) $(NVN_REPLAY_TEST_FLAGS) $(NVN_REPLAY_TEST_SRC) $(NVN_REPLAY_WEAK) -lm
+	timeout 30 $(BUILD)/tests/t_nvn_replay --split-pass-occl
+	python3 graphics/nvn/tests/split_pass_occl_mutation_test.py -- $(CC) $(CFLAGS) $(NVN_REPLAY_TEST_FLAGS) $(NVN_REPLAY_TEST_SRC) $(NVN_REPLAY_WEAK) -lm
+	timeout 30 $(BUILD)/tests/t_nvn_replay --park-byres   # 通道外操作按资源落地挂起清除（nvk_park_byres）
+	python3 graphics/nvn/tests/park_byres_mutation_test.py -- $(CC) $(CFLAGS) $(NVN_REPLAY_TEST_FLAGS) $(NVN_REPLAY_TEST_SRC) $(NVN_REPLAY_WEAK) -lm
+	timeout 30 $(BUILD)/tests/t_nvn_replay --pool-scope   # 用例级池登记作用域：豁免表只许删 + 漏删 / 加豁免的变异必须报红点名
+	python3 graphics/nvn/tests/pool_scope_test.py -- $(CC) $(CFLAGS) $(NVN_REPLAY_TEST_FLAGS) $(NVN_REPLAY_TEST_SRC) $(NVN_REPLAY_WEAK) -lm
 	timeout 30 $(BUILD)/tests/t_nvn_replay --split-draws
 	timeout 30 $(BUILD)/tests/t_nvn_replay --split-idle
 	timeout 30 $(BUILD)/tests/t_nvn_replay docs/直连_Vulkan回放接线表.tsv
 	timeout 30 $(BUILD)/tests/t_nvn_replay --sync-reuse
 	timeout 30 $(BUILD)/tests/t_nvn_replay --sync-mid
 	timeout 30 $(BUILD)/tests/t_nvn_replay --lrw-readwait
+	@for mode in budget missing gland0 gland1 gland6 failed0 failed1 failed6; do timeout 30 $(BUILD)/tests/t_nvn_replay --sync-wait $$mode || exit 1; done
+	python3 graphics/nvn/tests/sync_wait_mutation_test.py -- $(CC) $(CFLAGS) $(NVN_REPLAY_TEST_FLAGS) $(NVN_REPLAY_TEST_SRC) $(NVN_REPLAY_WEAK) -lm
+	timeout 8 $(BUILD)/tests/t_nvn_replay --lrw-defer
+	T_GLAND_UNLOCK=0 timeout 8 $(BUILD)/tests/t_nvn_replay --lrw-defer
 	T_SYNC_MID=0 timeout 30 $(BUILD)/tests/t_nvn_replay --sync-mid
 	timeout 30 $(BUILD)/tests/t_nvn_replay --land-missing-write
 	T_VIEW_MEMO=0 timeout 30 $(BUILD)/tests/t_nvn_replay --ubo-dirty-split   # 数的是每笔绘制向后端取视图 / 采样器的次数：固定备忘关档（缺省开后备忘会接住一部分取用，次数不再是脏位拆分本身的读数）；备忘对不对由下面 T_VIEW_REUSE=2 整套逐次比对管
@@ -115,6 +125,9 @@ native-test-nvn_replay:
 	@if timeout 30 $(BUILD)/tests/t_nvn_replay_neg_passreset --frec-gputex > $(BUILD)/tests/t_nvn_replay_neg_passreset.out 2>&1; then echo "【红】 负对照（每遍开头不清落回账）没红"; cat $(BUILD)/tests/t_nvn_replay_neg_passreset.out; exit 1; \
 	  else grep -q 'frec-pass-reset: dropped=1 read=2 guest_zero=0' $(BUILD)/tests/t_nvn_replay_neg_passreset.out || { echo "【红】 负对照红了但不是 read=2 guest_zero=0（场景没成立）"; cat $(BUILD)/tests/t_nvn_replay_neg_passreset.out; exit 1; }; \
 	  echo "负对照：每遍开头不清落回账后 --frec-gputex 红（$$(grep -c '【红】' $(BUILD)/tests/t_nvn_replay_neg_passreset.out) 项，上一遍的 GPU 内容落回进游戏内存 read=2 guest_zero=0）"; fi
+	timeout 30 $(BUILD)/tests/t_nvn_replay --pipe-memo   # 回放私有管线备忘：同配方后端只取一次、换字段必重取、复位清空、失败不进表
+	@if T_PIPE_MEMO=0 timeout 30 $(BUILD)/tests/t_nvn_replay --pipe-memo > $(BUILD)/tests/t_nvn_replay_neg_pmemo.out 2>&1; then echo "【红】 负对照（关掉管线备忘）没红"; cat $(BUILD)/tests/t_nvn_replay_neg_pmemo.out; exit 1; \
+	  else grep -q 'backend gets 4 (expect 2)' $(BUILD)/tests/t_nvn_replay_neg_pmemo.out || { echo "【红】 负对照红了但不是 backend gets 4（场景没成立）"; cat $(BUILD)/tests/t_nvn_replay_neg_pmemo.out; exit 1; }; echo "负对照：关掉管线备忘后 --pipe-memo 红（A/B/A/B 后端取 4 次）"; fi
 	timeout 30 $(BUILD)/tests/t_nvn_replay --ds-none   # 开关 nvk_ds_none 开那一档（鸿蒙产品缺省）：清除开通道不吃绘制留下的「不用深度」意向
 	timeout 30 $(BUILD)/tests/t_nvn_replay --dirtylog-off docs/直连_Vulkan回放接线表.tsv   # 开关 nvk_buf_dirtylog 关那一档整套再跑一遍：逐页退回路径
 	@echo '✓ t_nvn_replay：回放核心状态继承 / 未接命令报名 / 一次提交一段 / 完成后回写 / 接线表与名字表一致 / 分层扫描'
@@ -163,7 +176,9 @@ native-test-lwb_readwait_default:
 	  $(CC) $$rw -DS2A_TEST_ANDROID_SPLIT -DT_EXPECT_READWAIT=128 -o $(BUILD)/tests/t_lwb_readwait_default_128 graphics/nvn/tests/t_lwb_readwait_default.c && $(BUILD)/tests/t_lwb_readwait_default_128 || { echo '【红】readwait 缺省：非安卓应为 0、安卓应为 128'; exit 1; }; \
 	  echo '【负对照开始】readwait 缺省期望写反'; \
 	  if $(CC) $$rw -DT_EXPECT_READWAIT=128 -fsyntax-only graphics/nvn/tests/t_lwb_readwait_default.c 2>/dev/null; then echo '【红】负对照没红：非安卓期望写成 128 也编过了'; exit 1; fi; \
-	  echo '【负对照结束】期望写反编不过（应有的红）'; echo '✓ t_lwb_readwait_default：缺省 非安卓 0 / 安卓 128'
+	  echo '【负对照结束】期望写反编不过（应有的红）'; \
+	  $(CC) $$rw -DNVK_LWB_READWAIT_DEFAULT=128 -DT_EXPECT_READWAIT=128 -fsyntax-only graphics/nvn/tests/t_lwb_readwait_default.c || { echo '【红】readwait 缺省：平台构建定的 128 没生效'; exit 1; }; \
+	  echo '✓ t_lwb_readwait_default：缺省 非安卓 0 / 安卓 128；平台构建可覆盖'
 TEST_TARGETS += native-test-lwb_readwait_default
 
 # native-test-nvn_res：资源池与绑定构造的省重（贴图内容纪元 / 整组绑定沿用 / 驱动段暂存按内容命中 / 换管线按布局立脏）。
@@ -276,6 +291,12 @@ native-test-rp_state:
 	timeout 30 $(BUILD)/tests/t_rp_state
 	@echo '✓ t_rp_state：长期回放状态跨线程延续（换线程接手续提交仍见前一线程的绑定与计数）'
 TEST_TARGETS += native-test-rp_state
+
+# 默认档校验顶点属性与页界，并验证两处错误变异能命中各自的断言。
+.PHONY: native-test-replay_ranges
+native-test-replay_ranges:
+	python3 graphics/nvn/tests/replay_ranges_test.py
+TEST_TARGETS += native-test-replay_ranges
 
 # native-test-gw_cover：写回覆盖游标与整表扫描逐查询等价（rp_gw_cover.h）。单独一个目标：runtime/gate.sh 按 graphics/nvn/tests/t_*.c 认构建目标
 .PHONY: native-test-gw_cover

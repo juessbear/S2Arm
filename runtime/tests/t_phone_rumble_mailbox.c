@@ -2,9 +2,11 @@
 // 为什么钉这个：HID 泵在 _rumbleLock 内同步调 s2a_pad_set_rumble*，compat/.../NpadDevices.cs:49 写明输出钩子
 //   不得回调 native 或等 transport IO；真机 A/B 里「首次震动那一刻」同步起 CHHapticEngine 抢 AVAudioSession →
 //   音频 stall 2049 ms → s2a_dump_threads thread_suspend 全线程 → 看门狗 SIGKILL。
-// 判据：提交返回时 apply 一次都没跑（同步零回调）+ 提交耗远低于一帧；消费不过来只保留最新值；STOP 压过 PLAY。
+// 判据：提交返回时 apply 一次都没跑（同步零回调）；消费不过来只保留最新值；STOP 压过 PLAY。
+//   「提交不等一帧」不量墙钟（12-17 墙钟上限普查：原判 < 2 ms）：提交时 apply 被挂住，提交里只要等 apply / 反馈线程就回不来（外层超时红）；返回了且 apply 0 次即证
 #include "phone_rumble_mailbox.h"
 #include <pthread.h>
+#include "../include/s2a_mono_wait.h"   // 测试里的等待截止按单调钟（12-22 去墙钟：WSL 墙钟约每 33 秒被校快 2 秒，按墙钟算的截止时刻会提前到）
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -36,20 +38,23 @@ static void hold(int on) { pthread_mutex_lock(&g_mu); g_hold = on; pthread_cond_
 static int calls(void) { pthread_mutex_lock(&g_mu); int c = g_calls; pthread_mutex_unlock(&g_mu); return c; }
 static int seen(int kind) { pthread_mutex_lock(&g_mu); int c = g_seen[kind]; pthread_mutex_unlock(&g_mu); return c; }
 
-static void ms_abs(struct timespec *ts, int ms) {
-    clock_gettime(CLOCK_REALTIME, ts);
-    ts->tv_sec += ms / 1000; ts->tv_nsec += (long)(ms % 1000) * 1000000L;
-    if (ts->tv_nsec >= 1000000000L) { ts->tv_sec++; ts->tv_nsec -= 1000000000L; }
+static void ms_abs(struct timespec *ts, int ms) { *ts = s2a_mono_after_ns((uint64_t)ms * 1000000ull); }
+static int wait_last_low(float want, int ms) {   // 等到 apply 收到的左侧低频值等于 want（合并后「最后一帧」到达）
+    struct timespec ts; ms_abs(&ts, ms);
+    pthread_mutex_lock(&g_mu);
+    while (g_last[0].low_amp != want) if (s2a_cond_wait_mono(&g_cv, &g_mu, &ts) != 0) break;
+    int ok = g_last[0].low_amp == want;
+    pthread_mutex_unlock(&g_mu);
+    return ok;
 }
 static int wait_seen(int kind, int want, int ms) {   // 等到某类 apply 出现够 want 次
     struct timespec ts; ms_abs(&ts, ms);
     pthread_mutex_lock(&g_mu);
-    while (g_seen[kind] < want) if (pthread_cond_timedwait(&g_cv, &g_mu, &ts) != 0) break;
+    while (g_seen[kind] < want) if (s2a_cond_wait_mono(&g_cv, &g_mu, &ts) != 0) break;
     int ok = g_seen[kind] >= want;
     pthread_mutex_unlock(&g_mu);
     return ok;
 }
-static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -58,11 +63,8 @@ int main(void) {
     // ① 同步零回调：挂住 apply 再提交，apply 计数必须还是 0，提交本身不得等一帧
     hold(1);
     s2a_pad_vibration v[2] = {{0.5f, 160, 0.5f, 320}, {0.25f, 240, 0, 0}};
-    double t0 = now_ms();
-    s2a_phone_rumble_mailbox_submit(v);
-    double dt = now_ms() - t0;
-    check(calls() == 0, "① 提交返回时 apply 一次都没跑（同步零回调）");
-    check(dt < 2.0, "① 提交耗时应 < 2 ms（远低于一帧）");
+    s2a_phone_rumble_mailbox_submit(v);   // apply 挂着：提交里等它就回不来
+    check(calls() == 0, "① 提交返回时 apply 一次都没跑（同步零回调，也没等反馈线程）");
     hold(0);
     check(wait_seen(S2A_PHONE_RUMBLE_PLAY, 1, 30000), "① 放行后 PLAY 到达反馈线程");
     { pthread_mutex_lock(&g_mu);
@@ -75,11 +77,13 @@ int main(void) {
     for (int i = 0; i < 500; i++) { v[0].low_amp = (float)i / 500.0f; s2a_phone_rumble_mailbox_submit(v); }
     hold(0);
     check(wait_seen(S2A_PHONE_RUMBLE_PLAY, c0 + 1, 30000), "② 500 次连续提交后仍会消费");
-    { pthread_mutex_lock(&g_mu); float got = g_last[0].low_amp; int extra = g_seen[S2A_PHONE_RUMBLE_PLAY] - c0;
-      pthread_mutex_unlock(&g_mu);
+    // 等「最后一帧」到达再判，不能只等第 1 次消费：线程可能在挂住前已取走较早的一帧、卡在 apply 里，放行后先送到的是那一帧，
+    //   紧接着才送最新一帧（12-20 main 13b472d85 在高负载 Linux 门禁台偶发红：wait_seen 等到 c0+1 就读值，读到的是早一帧）。
+    //   合并坏了（最新一帧没送到）→ 30 秒兜底后照判红
+    check(wait_last_low(499.0f / 500.0f, 30000), "② 最后送到 apply 的是最新一帧的值");
+    { pthread_mutex_lock(&g_mu); int extra = g_seen[S2A_PHONE_RUMBLE_PLAY] - c0; pthread_mutex_unlock(&g_mu);
       // 至多 2 次：线程可能在挂住前已取走一帧，放行后再取走「最后一帧」；绝不能是 500 次
-      check(extra <= 2, "② 多消费的次数 ≤ 2（不是 500）");
-      check(got == 499.0f / 500.0f, "② 最后送到 apply 的是最新一帧的值"); }
+      check(extra <= 2, "② 多消费的次数 ≤ 2（不是 500）"); }
 
     // ③ STOP 压过 PLAY：pair 连写不得把停止饿死在后面
     hold(1);

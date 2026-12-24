@@ -20,7 +20,8 @@
 #   S2A_LAVAPIPE_ICD   指定 lavapipe ICD json（默认找 ~/.local / /usr/share/vulkan/icd.d）
 #   S2A_VK_LAYER_DIR   指定 validation 层目录（默认找 ~/.local / /usr/share/vulkan/explicit_layer.d）
 #   S2A_VK_PART        默认档只跑一部分（模拟机型档分片用，见 sim_tiers.sh）：main = 除独立夹具外的全部；
-#                      fixtures:<k>/<n> = 独立夹具里序号 % n == k 的那些。main 与 n 份 fixtures 合起来恰好是整个默认档。不设 = 全跑
+#                      fixtures:<k>/<n> = 独立夹具按实测耗时装箱分成 n 份里的第 k 份（fixture_times.tsv，见 vk_fixture_shard）。
+#                      main 与 n 份 fixtures 合起来恰好是整个默认档。不设 = 全跑
 # 没装 lavapipe / validation 时不静默跳过（#784）：macOS 一律、Linux 宿主缺原生工具时进共享离线容器（tests/vulkan/），
 # 容器也没准备好才退出码 2（红）。
 # 默认档先在宿主跑真编译器链（android/tests/gs_compiler_chain_test.py → build/696-real-compiler）再跑后端用例。链要 dotnet
@@ -32,6 +33,12 @@ vk_fixture_reds=()   # 默认档独立夹具里红了的（见下面的夹具循
 
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
 mode=${1:-}
+# --tsan 档在 Linux 上关掉地址随机化把整个脚本重起一次（子进程继承）：mmap_rnd_bits 调高的内核（WSL2 / Ubuntu 24.04 为 32）上
+#   gcc 的 TSan 影子内存映射会撞上，起进程就 FATAL「unexpected memory mapping」，而且时好时坏；只改这一棵进程树，不动系统设置
+if [ "$mode" = --tsan ] && [ "$(uname -s)" = Linux ] && command -v setarch > /dev/null \
+    && [ $((0x$(cat /proc/self/personality) & 0x0040000)) -eq 0 ]; then
+    exec setarch "$(uname -m)" -R bash "$0" "$@"
+fi
 # 独立夹具：android/tests/vk/standalone/<模式名>.sh（模式名不带前导 --），单独 `--<模式名>` 只跑它，默认档逐个跑。
 #   新夹具只加一个文件，不改本脚本：原先每支 PR 都往下面的模式名单和分派段里加一行，同一天十几支在这几行上互相冲突。
 vk_part=${S2A_VK_PART:-}
@@ -39,12 +46,26 @@ if [ -n "$vk_part" ] && [ "$vk_part" != main ] && ! { [[ "$vk_part" =~ ^fixtures
     echo "S2A_VK_PART 要写成 main 或 fixtures:<k>/<n>（0 <= k < n）：${vk_part}" >&2; exit 64
 fi
 vk_fixtures=()   # 本次默认档要跑的独立夹具（文件路径）
+# 独立夹具分片：按实测耗时装箱（最长先放、每个放进当前最轻的一份；同耗时按名字，结果只由名单和用时表定）。
+#   原先按序号 % n 分：12-17 CI 一份分到的重夹具占全部用时的一半，十五档串行撞 40 分钟被掐，别的份只跑 7–12 分钟。
+#   用时表 fixture_times.tsv 由 fixture_times.py 从 CI 日志的「夹具用时表｜」行生成；表里没有的（新夹具）按表内该列中位数算。
+#   两列（12-22）：设 S2A_SIM_TIER（CI 模拟档，重夹具跳过反证段）用第 2 列模拟档平均，不设（门禁 / 单跑 / 基线）用第 3 列基线；
+#   原先一列各档平均，门禁按它装箱，libpack-ssbo-window 基线 248 秒记成 34 秒，fixtures7 一片实跑 400–1000 秒被掐
+vk_fixture_shard() {   # vk_fixture_shard <k> <n>：读标准输入的夹具名（每行一个），打出第 k 份的名字
+    local tbl="$repo/android/tests/vk/fixture_times.tsv" col=3
+    [ -z "${S2A_SIM_TIER:-}" ] || col=2
+    awk -F '\t' -v tbl="$tbl" -v c="$col" 'BEGIN { while ((getline l < tbl) > 0) { if (l ~ /^#/ || l == "") continue; split(l, a, "\t"); t[a[1]] = a[c] + 0; v[++nv] = a[c] + 0 }
+            for (i = 2; i <= nv; i++) { x = v[i]; for (j = i - 1; j >= 1 && v[j] > x; j--) v[j + 1] = v[j]; v[j + 1] = x }
+            med = nv ? v[int((nv + 1) / 2)] : 1 }
+         { print (($1 in t) ? t[$1] : med) "\t" $1 }' | LC_ALL=C sort -t "$(printf '\t')" -k1,1nr -k2,2 |
+    awk -F '\t' -v k="$1" -v n="$2" '{ b = 0; for (i = 1; i < n; i++) if (load[i] < load[b]) b = i; load[b] += $1; if (b == k) print $2 }'
+}
 if [ "$vk_part" != main ]; then
-    i=0
-    for f in "$repo"/android/tests/vk/standalone/*.sh; do
-        if [ -z "$vk_part" ] || [ $((i % ${vk_part#*/})) -eq "$(p=${vk_part#*:}; echo "${p%/*}")" ]; then vk_fixtures+=("$f"); fi
-        i=$((i + 1))
-    done
+    if [ -z "$vk_part" ]; then vk_fixtures=("$repo"/android/tests/vk/standalone/*.sh)
+    else
+        p=${vk_part#*:}; mine=" $(for f in "$repo"/android/tests/vk/standalone/*.sh; do b=${f##*/}; echo "${b%.sh}"; done | vk_fixture_shard "${p%/*}" "${p#*/}" | tr '\n' ' ')"
+        for f in "$repo"/android/tests/vk/standalone/*.sh; do b=${f##*/}; case "$mine" in *" ${b%.sh} "*) vk_fixtures+=("$f") ;; esac; done
+    fi
 fi
 part_main() { case "$vk_part" in fixtures:*) return 1 ;; esac; }   # 本次默认档含主套件
 part_has() { case " ${vk_fixtures[*]-} " in *"/standalone/$1.sh "*) return 0 ;; esac; return 1; }   # 本次默认档含这个独立夹具
@@ -53,12 +74,38 @@ if [ "$mode" = --list ]; then
     for f in ${vk_fixtures[@]+"${vk_fixtures[@]}"}; do basename "$f" .sh; done
     exit 0
 fi
+# 真编译器链产物（gs_compiler_chain_test.py）每次调用独立（12-16）：原先写死 build/696-real-compiler、链开头 rmtree 再建，
+#   同一棵树上并发的 run.sh（门禁几条 vk 步、test.sh 的链步）互删互读，红成「caps output already exists」/「Could not find file …caps-gs.json」。
+#   默认档主套件、调用方没指定 S2A_GS_CHAIN_OUT 时用 build/696-real-compiler.<pid>（相对仓根，容器里 /src 下同一路径），
+#   递归调起的 --gs-core / --gs-compiler 与离线容器沿用这个变量，本进程退出时删掉。模拟机型档（S2A_TBUF_REUSE=1）在自己的私有检出里连跑，照旧共用缺省目录
+gs_chain_own=
+if [ -z "$mode" ] && [ -z "${S2A_GS_CHAIN_OUT:-}" ] && [ -z "${S2A_VULKAN_IMAGE_ID:-}" ] && [ "${S2A_TBUF_REUSE:-0}" != 1 ] && part_main; then
+    export S2A_GS_CHAIN_OUT="build/696-real-compiler.$$"; gs_chain_own=1
+fi
+gs_out="$repo/${S2A_GS_CHAIN_OUT:-build/696-real-compiler}"
+shim_out=   # 窄 shim wrap 直通用例的输出目录（每次调用独立，见下）；退出时与链产物一起删
+# 夹具真实依赖（12-18）：ccshim/cc 把每次出可执行文件时编进去的 .c 与编译器报的头文件（-MMD）记进 S2A_VK_DEPS_DIR/<夹具>.deps；
+#   设垫片的最外层 run.sh 退出时每个夹具打一行「[vk 依赖] <夹具> <仓库内相对路径…>」（主套件记 main）。门禁按 main 上最近一次绿的这几行
+#   决定「本支改到某夹具编进去的文件 → 那一步合入前跑」，名单与夹具实际编链的同源，不另手写
+vk_deps_dump() {
+    [ "${S2A_VK_DEPS_OWNER:-}" = "$$" ] && [ -d "${S2A_VK_DEPS_DIR:-}" ] || return 0
+    local f
+    for f in "$S2A_VK_DEPS_DIR"/*.deps; do
+        [ -f "$f" ] || continue
+        echo "[vk 依赖] $(basename "$f" .deps) $(sort -u "$f" | tr '\n' ' ')"
+    done
+    rm -rf "$S2A_VK_DEPS_DIR"
+}
+gs_chain_drop() { vk_deps_dump; if [ -n "$gs_chain_own" ]; then rm -rf "$gs_out"; fi; if [ -n "$shim_out" ]; then rm -rf "$shim_out"; fi; }
+trap gs_chain_drop EXIT
 standalone_mode() { [ -n "$mode" ] && [ -f "$repo/android/tests/vk/standalone/${mode#--}.sh" ]; }
 # 窄 shim 的 wrap 直通用例（#1091 复审）：不设驱动时 5 个入口必须逐条落 __real_*。
 # 只依赖编译器与仓内 Vulkan 头，不需要 lavapipe / validation，放在容器分流之前无条件跑。
+# 输出目录每次调用独立（12-17）：原先固定 build/vk-loader-shim/，门禁 android_vk_fixtures0..7 / android_vk_test 同一棵树并行跑 run.sh，
+#   一份 cc -o 正在覆盖写，另一份正在执行它 → 「Text file busy」rc=126 随机假红（Linux 门禁机 4 路并行时 fixtures2 0 秒 rc=126）。
 if [ "$(uname -s)" = Linux ]; then
-    shim_out="$repo/build/vk-loader-shim"
-    mkdir -p "$shim_out"
+    mkdir -p "$repo/build"
+    shim_out=$(mktemp -d "$repo/build/vk-loader-shim.XXXXXX")
     cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror \
         -DS2A_ANDROID_VK_LOADER_SHIM=1 \
         -I "$repo/graphics/nvn/third_party/vulkan-headers/include" \
@@ -179,11 +226,12 @@ prep_hmma() {
 }
 if [ "$(uname -s)" = Darwin ]; then
     export S2A_VULKAN_CACHE="$repo/build/vulkan-cache"
-    if [ -z "$mode" ]; then python3 "$repo/android/tests/gs_compiler_chain_test.py"; fi
+    if [ -z "$mode" ] && part_main; then python3 "$repo/android/tests/gs_compiler_chain_test.py"; fi   # 只有主套件读链产物，夹具分片不出
     prep_ssbo_window_stages
     prep_adv_blend
     prep_hmma
-    exec bash "$repo/tests/vulkan/run.sh" android/tests/vk/run.sh "$@"
+    rc=0; bash "$repo/tests/vulkan/run.sh" android/tests/vk/run.sh "$@" || rc=$?   # 不 exec：退出时要删本次的链产物目录
+    exit "$rc"
 fi
 # 以下是 Linux：在宿主上（原生跑；缺原生工具时转容器，见下），或已在 tests/vulkan/run.sh 起的离线容器里（带 S2A_VULKAN_IMAGE_ID）。
 in_container=${S2A_VULKAN_IMAGE_ID:+1}
@@ -200,10 +248,13 @@ if [ "${S2A_VK_CC_REUSE:-1}" = 1 ] && [ -z "${S2A_VK_REAL_CC:-}" ] && [ -n "$vk_
     rm -rf "$vk_obj_root"   # 只放每次调用的临时目标文件（链接完即删），这里清掉上次被打断留下的
     S2A_VK_REAL_CC=$vk_cc; S2A_VK_OBJDIR="$vk_obj_root/$$"
     export S2A_VK_REAL_CC S2A_VK_OBJDIR PATH="$repo/android/tests/vk/ccshim:$PATH"
+    if [ -z "${S2A_VK_DEPS_DIR:-}" ]; then
+        S2A_VK_DEPS_DIR=$(mktemp -d "${TMPDIR:-/tmp}/s2a-vk-deps.XXXXXX") && S2A_VK_DEPS_OWNER=$$ && export S2A_VK_DEPS_DIR S2A_VK_DEPS_OWNER S2A_VK_REPO="$repo"
+    fi
 fi
-if [ -z "$mode" ] && part_main && [ ! -f "$repo/build/696-real-compiler/compiled/program.json" ]; then
+if [ -z "$mode" ] && part_main && [ ! -f "$gs_out/compiled/program.json" ]; then
     if [ -n "$in_container" ]; then
-        echo "【红】缺 build/696-real-compiler/compiled/program.json：真编译器链要 dotnet、NDK 29、首次联网还原 NuGet，离线容器里跑不了。" >&2
+        echo "【红】缺 ${gs_out#"$repo"/}/compiled/program.json：真编译器链要 dotnet、NDK 29、首次联网还原 NuGet，离线容器里跑不了。" >&2
         echo "     先在宿主上出链：python3 android/tests/gs_compiler_chain_test.py；或直接运行 bash android/tests/vk/run.sh（宿主出链、再进容器）。" >&2
         exit 2
     fi
@@ -229,10 +280,17 @@ find_icd() {
         [ -f "$f" ] && { printf '%s\n' "$f"; return; }
     done
 }
+. "$repo/android/tests/vk/vvl_ok.sh"
+# 低于门槛的验证层当没有：宿主只剩旧层时照「缺原生工具」走下面的共享离线容器（镜像里钉的是门槛版本），不拿旧层跑出假红
 find_layer() {
-    if [ -n "${S2A_VK_LAYER_DIR:-}" ]; then printf '%s\n' "$S2A_VK_LAYER_DIR"; return; fi
+    if [ -n "${S2A_VK_LAYER_DIR:-}" ]; then
+        if s2a_vvl_ok "$S2A_VK_LAYER_DIR"; then printf '%s\n' "$S2A_VK_LAYER_DIR"; else echo "S2A_VK_LAYER_DIR 不能用：${S2A_VVL_WHY}" >&2; fi
+        return
+    fi
     for d in "$HOME/.local/share/vulkan/explicit_layer.d" /usr/share/vulkan/explicit_layer.d; do
-        [ -f "$d/VkLayer_khronos_validation.json" ] && { printf '%s\n' "$d"; return; }
+        [ -f "$d/VkLayer_khronos_validation.json" ] || continue
+        if s2a_vvl_ok "$d"; then printf '%s\n' "$d"; return; fi
+        echo "跳过验证层：${S2A_VVL_WHY}" >&2
     done
 }
 
@@ -317,7 +375,7 @@ neg_relabel() {
          { print; fflush() }'
 }
 if standalone_mode; then
-    set +e; bash "$repo/android/tests/vk/standalone/${mode#--}.sh" | neg_relabel; r=${PIPESTATUS[0]}; set -e
+    set +e; S2A_VK_FIXTURE=${mode#--} bash "$repo/android/tests/vk/standalone/${mode#--}.sh" | neg_relabel; r=${PIPESTATUS[0]}; set -e
     exit "$r"
 fi
 if [ "$mode" = --copy-t2b-core ]; then
@@ -381,7 +439,7 @@ if [ -n "${S2A_VULKAN_IMAGE_ID:-}" ]; then vk_tmp=/tmp/s2a-vk-tests; else vk_tmp
 mkdir -p "$vk_tmp"
 export TMPDIR="$vk_tmp"
 out=$(mktemp -d "$TMPDIR/s2a-nvn-vk.XXXXXX")
-trap 'rm -rf "$out"' EXIT
+trap 'rm -rf "$out"; gs_chain_drop' EXIT
 mkdir -p "$out/shaders"
 if [ "$mode" != "--pipe-call-lifetime" ]; then
 for s in vs_store.vert vs_load.vert vs_clip.vert vs_cull.vert msaa_read.frag count_args.comp cs_exit_barrier.comp logic_float.frag logic_uint.frag logic_float_mrt.frag logic_uint_mrt.frag ubo_dyn.frag ubo_dyn9.frag ubo_dyn34.frag ubo_high.frag gs_probe.vert gs_probe.geom gs_probe.frag gs_tstrip.vert gs_tstrip.geom gs_tstrip.frag tri.vert tri.frag tri_combined.frag tri3.vert tri_solid.frag tri_invert.frag solid_green.frag solid_blue.frag out1_green.frag tex_u.frag quad.vert quad.frag inst.vert div.vert point.vert cube_at.comp quad2.frag arr.frag cube.frag cubearr.frag tex3d.frag comp.comp pushc.frag pushc.comp tbuf.comp itbuf.comp itbuf_unknown.comp itbuf_unknown_read.comp img.comp img_rgba8.comp tsamp.comp arr2.frag separate.vert samp_at.comp samp_at_i.comp samp_at_u.comp separate.frag; do
@@ -403,7 +461,7 @@ inc=(-I "$repo/android/tests/vkhost"
 # 计算派发前的屏障（#978 与其跟帖；真 rp_dispatch / rp_buf / 后端，开同步校验；臂的含义见 t_replay_dispatch_barrier.c 文件头）：
 #   --dispatch-barrier      传输写 → 游戏屏障 → 派发：读回 i*6，同步校验 0 条；
 #   --dispatch-barrier-neg  检测器负控：测试钩子关掉后端派发前那道屏障、也不发游戏屏障，同步校验必须报写后读冒险；
-#   --xfer-dispatch         不发游戏屏障的四臂（none / resync / xseg / dd）：同步校验 0 条、读回 i*6，派发前后端自己补了屏障、连续派发之间 0 道。
+#   --xfer-dispatch         不发游戏屏障的六臂（none / resync / xseg / cs-xseg / cs-inherit / dd）：同步校验 0 条、读回 i*6，派发前后端自己补了屏障、连续派发之间 0 道。
 # 原始日志不回显、只报条数（容器会把日志里的校验报错当成失败），留在 build/978-tests/。
 # 负对照档（模式名带 -neg）的原始输出按设计带 FAIL / 【红】：包进标记（门禁取红因跳过段内，neg_relabel 改写成预期行）；
 #   判定没击中的那句【红】在 neg_end 之后打，留在段外
@@ -411,17 +469,23 @@ neg_begin() { case "$mode" in *-neg*) echo '【负对照开始】' ;; esac; }
 neg_end() { case "$mode" in *-neg*) echo '【负对照结束】' ;; esac; }
 if [ "$mode" = "--dispatch-barrier" ] || [ "$mode" = "--dispatch-barrier-neg" ] || [ "$mode" = "--xfer-dispatch" ]; then
     "$glslc" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/bar_double.comp" -o "$out/shaders/bar_double.comp.spv"
-    src=("$repo/android/tests/vk/t_replay_dispatch_barrier.c")
+    src=("$repo/android/tests/vk/t_replay_dispatch_barrier.c" "$repo/android/tests/vk/replay_peek_absent.c")
     for f in graphics/nvn/replay/rp_draw.c graphics/nvn/replay/rp_buf.c graphics/nvn/replay/rp_state.c graphics/nvn/replay/nvn_unimpl.c android/native/nvn/backend_vulkan.c android/native/nvn/nvn_pipe_flight.c android/native/nvn/nvn_vk_pipe_once.c android/native/direct/vk_device.c android/native/direct/gs_path.c android/native/capprobe/capprobe_host.c android/native/nvn/nvn_vk_format.c graphics/nvn/gfx/nvn/nvn_fmt_expand.c android/native/nvn/nvn_vk_bcdec.c android/native/nvn/nvn_vk_driver_cache.c runtime/src/s2a_sha256.c; do src+=("$repo/$f"); done
     cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" -Wl,--gc-sections -Wl,--wrap=vkGetDeviceProcAddr -lvulkan -lpthread -lm -o "$out/dispatch-barrier"
     mkdir -p "$repo/build/978-tests"
+    # 新版层的 VK_LAYER_ENABLES 与设置文件互斥。显式启用着色器访存检查，撤掉依赖必须真报冒险。
+    unset VK_LAYER_ENABLES
+    cat > "$out/vk_layer_settings.txt" <<'SETTINGS'
+khronos_validation.validate_sync = true
+khronos_validation.syncval_shader_accesses_heuristic = true
+SETTINGS
     db_red=0
     db_arm() {   # $1 臂；$2 期望的写后读冒险：0 或 hit（≥1）；$3 额外的屏障数判据（awk 表达式，变量 before / between），可空
         local arm=$1 want=$2 cond=${3:-} rc raw other line before between tag=$1 reads
         [ -n "${db_log_off:-}" ] && tag="$1-dirtylog-off"   # db_log_off=1：开关 nvk_buf_dirtylog 关那一档（逐页退回路径）
         tag="dq$db_dq-$tag"   # 两级录制 nvk_dq 关 / 开两档都跑（夹具在 fence 之后按真实 vkCmd 快照数屏障，不靠关 DQ）
         set +e
-        VK_DRIVER_FILES="$icd" VK_LAYER_PATH="$layer" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \
+        VK_DRIVER_FILES="$icd" VK_LAYER_PATH="$layer" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_SETTINGS_PATH="$out/vk_layer_settings.txt" \
             env S2A_REPLAY_DB_DQ=$db_dq ${db_log_off:+S2A_REPLAY_DIRTYLOG_OFF=1} timeout 120 "$out/dispatch-barrier" "$out/shaders" "$arm" > "$out/db-$tag.log" 2>&1
         rc=$?
         set -e
@@ -449,8 +513,8 @@ if [ "$mode" = "--dispatch-barrier" ] || [ "$mode" = "--dispatch-barrier-neg" ] 
     case "$mode" in
         --dispatch-barrier) db_arm barrier 0 ;;
         --dispatch-barrier-neg) db_arm none-nobar hit 'before == 0' ;;
-        --xfer-dispatch) db_arm none 0 'before == 1'; db_arm resync 0 'before >= 2'; db_arm xseg 0 'before == 1'; db_arm dd 0 'before == 1 && between == 0'
-                         db_log_off=1; db_arm none 0 'before == 1'; db_arm xseg 0 'before == 1'; db_arm dd 0 'before == 1 && between == 0'; db_log_off= ;;   # 关那一档：受跟踪的三臂走逐页路径再跑一遍
+        --xfer-dispatch) db_arm none 0 'before == 1'; db_arm resync 0 'before >= 2'; db_arm xseg 0 'before == 1'; db_arm cs-xseg 0 'before == 1'; db_arm cs-inherit 0 'before == 1'; db_arm dd 0 'before == 1 && between == 0'
+                         db_log_off=1; db_arm none 0 'before == 1'; db_arm xseg 0 'before == 1'; db_arm cs-xseg 0 'before == 1'; db_arm cs-inherit 0 'before == 1'; db_arm dd 0 'before == 1 && between == 0'; db_log_off= ;;   # 关那一档：受跟踪的五臂走逐页路径再跑一遍
     esac
     done
     if [ "$db_red" -ne 0 ]; then echo "【红】$mode" >&2; exit 1; fi
@@ -487,7 +551,7 @@ case "$mode" in
     --asan) cflags+=(-fsanitize=address,undefined -fno-omit-frame-pointer) ;;
     --shown-only) cflags+=(-DS2A_C883_TEST=1) ;;
     --pipe-call-lifetime) cflags+=(-DS2A_BACKEND_PIPE_CALL_TEST=1) ;;
-    ""|--rp-dep-mode|--pipe-cache-tail|--pipe-creation-feedback|--high-binding|--index-only|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-up|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-occ|--gs-occ-neg|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--cmdpool-only|--cmdpool-neg|--clear-att-only|--fb-pool-only) ;;
+    ""|--rp-dep-mode|--pipe-cache-tail|--pipe-creation-feedback|--high-binding|--index-only|--pipe-creation-feedback-neg-valid|--sampler-minmax-only|--c63-same-view|--stencil8-only|--read-texels-core|--ds-upload-only|--gpu-deswizzle|--gpu-deswizzle-neg-height|--gpu-deswizzle-neg-stride|--gpu-deswizzle-neg-barrier|--msaa-only|--msaa-neg-pick|--msaa-neg-pipe|--msaa-neg-sampled|--msaa-neg-up|--msaa-neg-attachment|--present-only|--present-upscale|--separate-core|--separate-neg-sampler|--tbuf-core|--tbuf-compiler-core|--tbuf-neg-resolve|--tbuf-neg-format|--tbuf-neg-elements|--gs-only|--gs-compiler|--gs-core|--gs-no-cap|--gs-occ|--gs-occ-neg|--gs-neg-stage|--gs-neg-flags|--gs-neg-cap|--clear-capacity|--clear-capacity-neg|--land-readback|--compute-warm-core|--cmdpool-only|--cmdpool-neg|--clear-att-only|--host-size-only|--fb-pool-only) ;;
     *) echo "未知参数：${mode}（可用 --tsan / --asan）" >&2; exit 64 ;;
 esac
 # 撤改只写入临时源码副本；逐项必须红在指定行为断言。
@@ -946,6 +1010,23 @@ if [ "$mode" = "--clear-att-only" ]; then
     unset S2A_TEST_NVK_DQ
     exit 0
 fi
+if [ "$mode" = "--host-size-only" ]; then
+    for dq in 0 1; do
+        log="$out/host-size-dq$dq.log"
+        if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1; else unset S2A_TEST_NVK_DQ; fi
+        set +e
+        timeout 120 "$out/t_backend_vk" "$out/shaders" --host-size-only 2>&1 | tee "$log"
+        rc=${PIPESTATUS[0]}
+        set -e
+        if [ "$rc" -ne 0 ] || ! grep -qx 'HOST_SIZE failures=0' "$log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then
+            echo "【红】host_w/h 存储尺寸 DQ=${dq}（rc=${rc}，VVL/SyncVal 或像素不符）" >&2
+            exit 1
+        fi
+        echo "【绿】host_w/h 存储尺寸 DQ=${dq}：按存储尺寸建图、外清读回，负对照拒绝，VVL/SyncVal 零错误"
+    done
+    unset S2A_TEST_NVK_DQ
+    exit 0
+fi
 if [ "$mode" = "--fb-pool-only" ]; then
     log="$out/fb-pool.log"
     set +e
@@ -1137,9 +1218,9 @@ if [ "$mode" = "--shown-only" ]; then
 fi
 
 if [ "$mode" = "--gs-core" ]; then
-    rm -rf "$repo/build/696-real-compiler/core-compiler"
+    rm -rf "$gs_out/core-compiler"
     set +e
-    timeout 60 "$out/t_backend_vk" "$repo/build/696-real-compiler" 2>&1 | tee "$out/gs-log"
+    timeout 60 "$out/t_backend_vk" "$gs_out" 2>&1 | tee "$out/gs-log"
     rc=${PIPESTATUS[0]}
     set -e
     if [ "$rc" -ne 0 ] || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$out/gs-log"; then echo "【红】GS 核心整链 rc=$rc" >&2; exit 1; fi
@@ -1192,7 +1273,7 @@ if [ "$mode" = "--gs-neg-stage" ] || [ "$mode" = "--gs-neg-flags" ]; then
 fi
 if [ "$mode" = "--gs-only" ] || [ "$mode" = "--gs-compiler" ]; then
     shader_dir="$out/shaders"
-    if [ "$mode" = "--gs-compiler" ]; then shader_dir="$repo/build/696-real-compiler"; fi
+    if [ "$mode" = "--gs-compiler" ]; then shader_dir="$gs_out"; fi
     set +e
     timeout 60 "$out/t_backend_vk" "$shader_dir" "$mode" 2>&1 | tee "$out/gs-log"
     rc=${PIPESTATUS[0]}
@@ -1233,7 +1314,7 @@ suite_pids=
 suite_bg() { local name=$1; shift; env "$@" timeout 600 "$out/t_backend_vk" "$out/shaders" > "$out/$name" 2>&1 & suite_pids="$suite_pids $!"; printf -v "pid_$name" '%s' "$!"; }
 suite_wait() { local p="pid_$1"; set +e; wait "${!p}"; rc=$?; set -e; cat "$out/$1"; }
 #   陷阱里每条都兜住失败：set -e 下陷阱里 kill 一个已收掉的进程会让整步以 1 退出（12-02 影子跑全绿却 rc=1）。
-trap 'for p in $suite_pids; do kill "$p" 2> /dev/null || true; done; wait 2> /dev/null || true; rm -rf "$out"' EXIT
+trap 'for p in $suite_pids; do kill "$p" 2> /dev/null || true; done; wait 2> /dev/null || true; rm -rf "$out"; gs_chain_drop' EXIT
 suite_bg log_dq S2A_TEST_NVK_DQ=1
 suite_bg log_memo S2A_TEST_DESC_MEMO=0
 suite_bg log_dset0 S2A_TEST_DSET_REC=0
@@ -1261,6 +1342,10 @@ if ! grep -q "C697f 3D BC 按切片号上传：已核对" "$out/log"; then
     echo "【红】没跑到 C697f（缓冲 → 3D BC 现解贴图按切片号上传）" >&2
     exit 1
 fi
+if ! grep -q "C697g 3D BC CPU 上传按切片号：已核对" "$out/log"; then
+    echo "【红】没跑到 C697g（CPU 字节 → 3D BC 现解贴图按切片号上传）" >&2
+    exit 1
+fi
 if ! grep -q "C206 段内已引用句柄备忘：重复引用只记一次 / release 之后再用照样报错且报错的不进备忘 / 无关 release 作废备忘 / 归还次数对得上 / 新段不继承旧段的备忘 / 并发无竞争，缺省与对照两档已核对" "$out/log"; then
     echo "【红】没跑到 C206（段内已引用句柄备忘：重复引用只记一次、release 之后再用照样报错且报错的不进备忘、无关 release 作废备忘、归还次数对得上、新段不继承旧段的备忘、并发无竞争）" >&2
     exit 1
@@ -1285,10 +1370,12 @@ if ! grep -q "C207 诊断读数互不清零：近 300 帧读数与逐笔读数�
     echo "【红】没跑到 C207（诊断读数互不清零：近 300 帧读数与每 5 秒的逐笔读数读同一批累加器，各自读增量）" >&2
     exit 1
 fi
-if ! grep -q "C61s sRGB 贴图按 UNORM 视图存储写：16 像素逐字节相同，已核对" "$out/log"; then
-    echo "【红】没跑到 C61s（sRGB 贴图按同位宽 UNORM 视图当存储写：lavapipe 是 Vulkan 1.1+，后端该宣告 STORAGE_SRGB_ALIAS）" >&2
-    exit 1
-fi
+for c61s_fmt in RGBA8_SRGB BGRA8_SRGB; do
+    if ! grep -q "C61s ${c61s_fmt} 贴图按 UNORM 视图存储写：16 像素逐字节相同，已核对" "$out/log"; then
+        echo "【红】没跑到 C61s ${c61s_fmt}（sRGB 贴图按同位宽 UNORM 视图当存储写：lavapipe 是 Vulkan 1.1+，后端该宣告 STORAGE_SRGB_ALIAS）" >&2
+        exit 1
+    fi
+done
 bad=$(grep -cE "Validation Error|VUID-" "$out/log" || true)
 if [ "$bad" -ne 0 ]; then
     echo "【红】validation 报错 $bad 条：" >&2

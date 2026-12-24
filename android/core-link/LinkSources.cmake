@@ -12,12 +12,12 @@ endif()
 
 function(s2a_android_host_sources output)
     set(sources
-        native/s2a_savecommit.c native/system_tuning.c native/capacity_affinity.cpp native/adpf_hint.c native/idle_pace.c native/gpu_turbo.c
+        native/s2a_savecommit.c native/system_tuning.c native/capacity_affinity.cpp native/adpf_hint.c native/idle_pace.c native/gpu_turbo.c native/present_fps.c
         native/bridge.cpp native/lan_discovery.cpp ../runtime/src/lan_elect.c native/capture_jpeg.cpp native/touch_jni.cpp native/game_touch.c native/window.cpp native/presenter.cpp
         # 手机当掌机的六轴 / 震动（#528 第 10 项）：坐标换算、震动信箱、六轴来源仲裁用共用的 runtime/src 实现
         native/phone_feedback.c ../runtime/src/phone_axes.c ../runtime/src/phone_rumble_mailbox.c ../runtime/src/motion_pick.c
         native/wsi_lease.c native/input.c native/tsd.c native/module.c native/selftest.c native/selftest_gate.S
-        native/guest_signal.c native/redlog.c native/logpull.c native/redzone.S native/pcm_ring.c native/aaudio_sink.c native/hostapi.c native/screen_metrics.c
+        native/guest_signal.c native/redlog.c native/logpull.c native/stderr_logcat.c native/redzone.S native/pcm_ring.c native/aaudio_sink.c native/hostapi.c native/screen_metrics.c
         # 游戏音量（同 iOS，按款 0–100）：共用 runtime/src/game_volume.c 原样接进来，AAudio 会话每次写环前乘它（S2A_AUDIO_VOLUME 起局 / S2A_AudioSetVolume 局中）
         ../runtime/src/game_volume.c
         # #48 P8：dm_thermal_now / dm_low_power_now 的安卓强定义（盖过 fps.c / hle_nvn.c 的弱缺省）
@@ -114,6 +114,8 @@ function(s2a_android_nvk_sources output)
         ../graphics/nvn/replay/rp_res.c ../graphics/nvn/replay/rp_buf.c ../graphics/nvn/replay/rp_pass.c
         ../graphics/nvn/replay/rp_present.c ../graphics/nvn/replay/rp_draw.c
         ../graphics/nvn/replay/nvn_unimpl.c
+        # B′ GL 直通（GL 款画在系统 GLES 驱动里、帧经上屏器外部图入口合成）：GLES 层（装载入口 / EGL 层 / GL 名字规则）+ 平台宿主
+        ../graphics/nvn/gfx/gles/gles_entry.c ../graphics/nvn/gfx/gles/gles_egl.c ../graphics/nvn/gfx/gl/gl_names.c native/gfx_plat/gles_host.c
         # 安卓平台件
         native/gfx_plat/nvk_session.c native/gfx_plat/plat_nvn.c native/gfx_plat/plat_nvn_vk.c
         native/nvn/nvn_vsync_android.c native/nvn/nvn_vk_lifecycle.c native/nvn/poolahb_alias.c

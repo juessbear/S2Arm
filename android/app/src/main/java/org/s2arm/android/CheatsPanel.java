@@ -29,7 +29,7 @@ import java.util.TreeSet;
 /**
  * 游戏内「金手指」面板（同 iOS ios/vpad_cheats.m，四指菜单进入；游戏库不加入口——维护方定游戏页只放「更新」「导出」）。
  * <ul>
- * <li>只管文件：导入 txt 到这款的金手指目录、开关写 enabled.txt、每秒读服务层写的 status.txt 显示状态、删整份文件。
+ * <li>只管文件：导入 txt（或含 txt 的 zip）到这款的金手指目录、开关写 enabled.txt、每秒读服务层写的 status.txt 显示状态、删整份文件。
  *     执行在服务层 services/S2A.Services/Cheats.cs：:game 起宿主前经 {@link #configure} 登记金手指宿主、给目录，线程才起，开关约 1 秒内生效。</li>
  * <li>目录：这款起局交给原生层的 state 目录（GameSession.stateDir，资源替换 mod 的 mods/ 也在这一层）下的 cheats/，按款分开。</li>
  * <li>解析、版本口径、列哪些文件在 Cheats（纯逻辑）。</li>
@@ -43,6 +43,7 @@ final class CheatsPanel {
     static final Map<String, Integer> STATUS = new HashMap<>();
     static {
         STATUS.put("生效中", R.string.cheats_status_active);
+        STATUS.put("关（会写游戏内存）", R.string.cheats_status_off);   // = Cheats.OFF_MEMW
         STATUS.put("生效中（编进游戏）", R.string.cheats_status_packed);
         STATUS.put("地址未就绪", R.string.cheats_status_address_not_ready);
         STATUS.put("执行出错", R.string.cheats_status_exec_error);
@@ -104,7 +105,7 @@ final class CheatsPanel {
         ScrollView scroll = new ScrollView(activity);
         scroll.addView(content);
         dialog = new AlertDialog.Builder(activity).setTitle(R.string.cheats_title).setView(scroll)
-            .setNeutralButton(R.string.cheats_import, (d, w) -> pick.run())
+            .setNeutralButton(R.string.cheats_import_any, (d, w) -> pick.run())
             .setPositiveButton(android.R.string.ok, null).show();
         dialog.setOnDismissListener(d -> handler.removeCallbacksAndMessages(null));
         reload();
@@ -207,7 +208,7 @@ final class CheatsPanel {
         Runnable state = () -> {
             boolean enabled = on.contains(key);
             String st = status.get(key);
-            String d = enabled ? (st != null && !Cheats.OFF.equals(st) ? statusText(st) : activity.getString(R.string.cheats_status_pending)) : null;
+            String d = enabled ? (st != null && !st.startsWith(Cheats.OFF) ? statusText(st) : activity.getString(R.string.cheats_status_pending)) : null;
             if (f.fixed.contains(row.name)) {
                 String fixed = activity.getString(R.string.cheats_fixed_address);
                 d = d == null ? fixed : activity.getString(R.string.cheats_file_status, d, fixed);
@@ -221,8 +222,10 @@ final class CheatsPanel {
         refreshers.add(state);
         sw.setOnCheckedChangeListener((button, checked) -> {
             if (checked == on.contains(key)) return;
-            if (checked && Cheats.shared(f.name)) {   // 玩家分享、未验证：打开前提示一句，不拦
-                new AlertDialog.Builder(activity).setTitle(R.string.cheats_shared_warn_title).setMessage(R.string.cheats_shared_warn_message)
+            boolean memw = Cheats.OFF_MEMW.equals(status.get(key));   // 会写游戏内存的（同 iOS）单独提示；否则玩家分享、未验证的提示可能坏存档；都不拦
+            if (checked && (memw || Cheats.shared(f.name))) {
+                new AlertDialog.Builder(activity).setTitle(memw ? R.string.cheats_memw_warn_title : R.string.cheats_shared_warn_title)
+                    .setMessage(memw ? R.string.cheats_memw_warn_message : R.string.cheats_shared_warn_message)
                     .setPositiveButton(R.string.cheats_shared_warn_on, (d, w) -> toggle(key, true, sw, state))
                     .setNegativeButton(android.R.string.cancel, (d, w) -> sw.setChecked(false))
                     .setOnCancelListener(d -> sw.setChecked(false)).show();

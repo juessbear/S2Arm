@@ -45,6 +45,9 @@ static uint64_t g_ca_base, g_va_cap = 64ull << 30; static int g_ca_cut;   // 命
 static uint64_t g_snap_below;   // 即时存档（iOS）：命令记录区放在窗口下方宿主保留段底部时的长度（0 = 没放那里）。11-20 起不再为它从窗口里让、不扩宿主段，只在宿主段本来就够大时切（s2a_snap_arena_place）
 static uint64_t g_snap_out;     // 即时存档（iOS）、窗口放不下标准布局：命令记录区 + 虚拟池区放在窗口所在空洞之外的这处（0 = 没放）
 #endif
+#include "cmd_arena_cut.inc"   // CMD_ARENA、g_ca_used / g_va_used（已切出的字节；放在文件头：reserve_late_ 重占前要核「还没人切过」）/ g_ca_mu 与 s2a_cmd_arena_map 等 8 个函数（安卓窗口共用）
+#define VP_ARENA (64ull << 30)
+static int g_ca_done;   // cmd_arena_reserve 占过（只占一次；多款容器起宿主前放掉占位重占时连它一起放掉、清零重占，见 reserve_late_）
 static uint64_t g_snap_squeeze;   // 即时存档（iOS；Mac 不让，恒 0）：快照区让窗口时窗口少了多少（0 = 没让）。被让掉的那段 = [窗口末, 窗口末 + 它)，见 s2a_snap_needwin_hit
 static uint64_t g_keep_lo;   // 放不下标准布局时窗口下方留给宿主的那段起点（0 = 没有）：Mac 复现 iPhone 约束时不占它（iphone_va_fence）
 static uint64_t g_res;       // 起局时预留的大小（收尾部前的 g_size）：「还给系统 / 交尾部分配的那段」= [g_base + g_size, g_base + g_res)
@@ -1143,17 +1146,37 @@ __attribute__((weak)) void s2a_mem_guest_split(uint64_t *heap_lo, uint64_t *heap
 __attribute__((weak)) int s2a_disk_io(uint64_t *rd, uint64_t *wr, uint64_t *pageins) { (void)rd; (void)wr; (void)pageins; return -1; }   // 弱定义：没链 energy.c（单测）= 读不到；宿主里 energy.c 的强定义盖掉它
 static uint8_t *g_pf_st; static uint64_t g_pf_n;   // 每页一字节（窗口基址起，按块 × 每块页数）；块表重建时重分配
 static uint64_t g_pf[3][3], g_pf_hot[3];   // [区：0 堆 1 物理映射 2 其余][0 读回 1 其中再次读回 2 挤出] 页数（本次心跳间隔）；全程再次读回页数
-static void pf_chunk(uint64_t cl, uint64_t ch, const unsigned char *vec, size_t pg, uint64_t hl, uint64_t he, uint64_t al, uint64_t ae) {
-    uint64_t cut[6] = {cl, ch, hl, he, al, ae}, b[6]; int nb = 0;   // 块内按区边界切段
+// 块 [cl, ch) 按区边界（堆区当前段 [hl, he)、别名区 [al, ae)）切成至多 5 段，b 里是升序切点、回切点数
+static int region_cuts(uint64_t cl, uint64_t ch, uint64_t hl, uint64_t he, uint64_t al, uint64_t ae, uint64_t b[6]) {
+    uint64_t cut[6] = {cl, ch, hl, he, al, ae}; int nb = 0;
     for (int j = 0; j < 6; j++) if (cut[j] >= cl && cut[j] <= ch) { int k = nb++; while (k && b[k - 1] > cut[j]) { b[k] = b[k - 1]; k--; } b[k] = cut[j]; }
+    return nb;
+}
+static int region_of(uint64_t lo, uint64_t hl, uint64_t he, uint64_t al, uint64_t ae) { return lo >= hl && lo < he ? 0 : lo >= al && lo < ae ? 1 : 2; }
+static void pf_chunk(uint64_t cl, uint64_t ch, const unsigned char *vec, size_t pg, uint64_t hl, uint64_t he, uint64_t al, uint64_t ae) {
+    uint64_t b[6]; int nb = region_cuts(cl, ch, hl, he, al, ae, b);
     for (int j = 0; j + 1 < nb; j++) {
         uint64_t lo = b[j], hi = b[j + 1]; if (hi <= lo) continue;
-        int rg = lo >= hl && lo < he ? 0 : lo >= al && lo < ae ? 1 : 2;
+        int rg = region_of(lo, hl, he, al, ae);
         size_t k0 = (size_t)((lo - cl) / pg), k1 = (size_t)((hi - cl + pg - 1) / pg);
         uint64_t r = 0, r2 = 0, e = 0; s2a_pf_step(vec + k0, g_pf_st + (cl - g_base) / pg + k0, k1 - k0, &r, &r2, &e);
         g_pf[rg][0] += r; g_pf[rg][1] += r2; g_pf[rg][2] += e; g_pf_hot[rg] += r2;
     }
 }
+// 匿名块按区（12-18 D-MN9Q：一款大型 3D 游戏溢出模式「匿名块 4352 MB / 预算 2273 MB」，不知道落在客体哪一区、此刻有多少真在内存）。
+//   「匿名块」是第一次放开时定为匿名的块跨度（挖区块不受预算、定了不再变，游戏释放后那段已还页但块仍记匿名），不等于在内存的量；
+//   这里搭在心跳那遍 mincore 上逐页分区：acc[区：0 堆 1 物理映射 2 其余][0 跨度 1 在内存 2 已压缩换出] 字节。纯函数（t_guest_file_overflow ⑤e 测）
+void s2a_anon_region(uint64_t cl, uint64_t ch, const unsigned char *vec, size_t pg, uint64_t hl, uint64_t he, uint64_t al, uint64_t ae, uint64_t acc[3][3]) {
+    uint64_t b[6]; int nb = region_cuts(cl, ch, hl, he, al, ae, b);
+    for (int j = 0; j + 1 < nb; j++) {
+        uint64_t lo = b[j], hi = b[j + 1]; if (hi <= lo) continue;
+        int rg = region_of(lo, hl, he, al, ae);
+        size_t k0 = (size_t)((lo - cl) / pg), k1 = (size_t)((hi - cl + pg - 1) / pg);
+        acc[rg][0] += hi - lo;
+        for (size_t k = k0; k < k1; k++) { if (vec[k] & MINCORE_INCORE) acc[rg][1] += pg; else if (vec[k] & MINCORE_PAGED_OUT) acc[rg][2] += pg; }
+    }
+}
+static uint64_t g_an[3][3];   // 最近一次心跳扫到的匿名块按区（s2a_anon_region）
 static int g_heat_sync = -1;   // S2A_GUEST_HEAT_SYNC，首扫读一次
 static uint8_t *g_heat_hist; static uint64_t g_heat_n;   // 每块一字节：低 3 位 = 最近 3 次心跳是不是热块（文件块用）；块表重建（块数变）时重分配
 // 扫一遍：r[0] 文件块数、r[1] 文件脏字节、r[2] 热块、r[3] 常热块、r[4] 匿名块数、r[5] 已换出字节、r[6] 冷块、r[7] 可换位上限字节、
@@ -1164,10 +1187,11 @@ int s2a_guest_heat_scan(uint64_t r[10], uint64_t top[3], uint64_t topi[3]) {
     if (g_heat_n != g_gchunk_n) { free(g_heat_hist); g_heat_hist = calloc(g_gchunk_n ? g_gchunk_n : 1, 1); g_heat_n = g_heat_hist ? g_gchunk_n : 0; }
     if (!g_heat_hist) return 0;
     { uint64_t want = g_gchunk_n * (GCHUNK / (uint64_t)getpagesize()); if (g_pf_n != want) { free(g_pf_st); g_pf_st = calloc(want ? want : 1, 1); g_pf_n = g_pf_st ? want : 0; } }
-    uint64_t hl = 0, hn = 0, al = 0, an = 0, ph = 0; s2a_mem_guest_split(&hl, &hn, &al, &an, &ph);
+    uint64_t hl = 0, hn = 0, al = 0, an_len = 0, ph = 0; s2a_mem_guest_split(&hl, &hn, &al, &an_len, &ph);
     if (g_heat_sync < 0) { const char *e = getenv("S2A_GUEST_HEAT_SYNC"); g_heat_sync = e && *e && strcmp(e, "0"); }
     size_t pg = (size_t)getpagesize(); static unsigned char vec[GCHUNK / 4096];   // 心跳在后台串行队列里调，不并发
     uint64_t nf = 0, fdirty = 0, fhot = 0, fsteady = 0, na = 0, aout = 0, acold = 0, fs_alias = 0, ac_alias = 0, pf_pages = 0;
+    uint64_t an[3][3] = {{0}};
     for (uint64_t i = 0; i < g_gchunk_n; i++) {
         uint8_t st = gc_get(i) & 3; if (st != GC_FILE && st != GC_ANON) continue;
         if (!__atomic_load_n(&g_gtouch[i], __ATOMIC_RELAXED)) { g_heat_hist[i] = 0; continue; }
@@ -1178,15 +1202,16 @@ int s2a_guest_heat_scan(uint64_t r[10], uint64_t top[3], uint64_t topi[3]) {
         //   看不出谁在反复写；每 10 秒写回一次，下一次扫到的脏页就是这 10 秒里重新写过的——即「内核每 10 秒回收一遍」时的写回量上界。会多写盘，玩家局不开
         if (st == GC_FILE && g_heat_sync && d) msync((void *)(uintptr_t)cl, (size_t)(ch - cl), MS_ASYNC);
         if (st == GC_FILE) {
-            if (g_pf_st) { pf_chunk(cl, ch, vec, pg, hl, hl + hn, al, al + an); pf_pages += np; }
+            if (g_pf_st) { pf_chunk(cl, ch, vec, pg, hl, hl + hn, al, al + an_len); pf_pages += np; }
             nf++; fdirty += d; int hot = d * 8 >= np; fhot += hot;
             g_heat_hist[i] = (uint8_t)(((g_heat_hist[i] << 1) | hot) & 7);
             if (g_heat_hist[i] == 7) { fsteady++; fs_alias += nvn_be_pool_host_overlap(cl, ch) > 0; }
             for (int t = 0; t < 3; t++) if (d > top[t]) { for (int u = 2; u > t; u--) { top[u] = top[u - 1]; topi[u] = topi[u - 1]; } top[t] = d; topi[t] = i; break; }
-        } else { na++; aout += o; if (o * 2 >= np) { acold++; ac_alias += nvn_be_pool_host_overlap(cl, ch) > 0; } }
+        } else { na++; aout += o; if (o * 2 >= np) { acold++; ac_alias += nvn_be_pool_host_overlap(cl, ch) > 0; } s2a_anon_region(cl, ch, vec, pg, hl, hl + hn, al, al + an_len, an); }
     }
+    memcpy(g_an, an, sizeof g_an);
     { static int said; if (pf_pages && !said++) LOG("[缺页分区] 开始逐页记文件块读回 / 挤出：本次扫 %llu 页（%llu MB）；区界 堆 %#llx +%llu MB、物理映射区 %#llx +%llu MB（有读回的心跳才打分区行）",
-        (unsigned long long)pf_pages, (unsigned long long)(pf_pages * pg >> 20), (unsigned long long)hl, (unsigned long long)(hn >> 20), (unsigned long long)al, (unsigned long long)(an >> 20)); }
+        (unsigned long long)pf_pages, (unsigned long long)(pf_pages * pg >> 20), (unsigned long long)hl, (unsigned long long)(hn >> 20), (unsigned long long)al, (unsigned long long)(an_len >> 20)); }
     uint64_t fs_free = fsteady - fs_alias, ac_free = acold - ac_alias, swap = fs_free < ac_free ? fs_free : ac_free;
     r[0] = nf; r[1] = fdirty * pg; r[2] = fhot; r[3] = fsteady; r[4] = na; r[5] = aout * pg; r[6] = acold; r[7] = swap * GCHUNK; r[8] = fs_alias; r[9] = ac_alias;
     for (int t = 0; t < 3; t++) top[t] *= pg;
@@ -1230,6 +1255,19 @@ void s2a_guest_backing_log(void) {
         (unsigned long long)(sum[GC_FILE] >> 20), (unsigned long long)(sum[GC_CARVE] >> 20), (unsigned long long)(sum[GC_UNDEC] >> 20), g_hmin == UINT64_MAX ? -1ll : (long long)(g_hmin >> 20),
         (unsigned long long)g_flip_calls, g_flip_ns / 1e6, g_flip_ns_max / 1e6);
     s2a_guest_heat_log();
+    {   // 匿名块按区（见 s2a_anon_region）：日志有界——和上一条比，跨度变了或在内存 / 换出差 ≥ 16 MB 才打，一局最多 40 条
+        static uint64_t last[3][3]; static int logged; int due = logged == 0;
+        for (int r = 0; r < 3; r++) for (int k = 0; k < 3; k++) { uint64_t a = g_an[r][k], b = last[r][k], d = a > b ? a - b : b - a; if (k == 0 ? d != 0 : d >= (16ull << 20)) due = 1; }
+        if (due && logged < 40 && (g_an[0][0] | g_an[1][0] | g_an[2][0])) {
+            logged++; memcpy(last, g_an, sizeof last);
+            LOG("[客体后备] 匿名块按区（定为匿名的跨度 / 此刻在内存 / 已压缩换出）：堆 %llu / %llu / %llu MB、物理映射区 %llu / %llu / %llu MB、其余（代码 / 栈 / 共享内存等）%llu / %llu / %llu MB；"
+                "在内存合计 %llu MB（跨度里没在内存也没换出的 = 游戏已释放还页或从没写过）",
+                (unsigned long long)(g_an[0][0] >> 20), (unsigned long long)(g_an[0][1] >> 20), (unsigned long long)(g_an[0][2] >> 20),
+                (unsigned long long)(g_an[1][0] >> 20), (unsigned long long)(g_an[1][1] >> 20), (unsigned long long)(g_an[1][2] >> 20),
+                (unsigned long long)(g_an[2][0] >> 20), (unsigned long long)(g_an[2][1] >> 20), (unsigned long long)(g_an[2][2] >> 20),
+                (unsigned long long)((g_an[0][1] + g_an[1][1] + g_an[2][1]) >> 20));
+        }
+    }
     { static uint64_t lp; static int have, logged; uint64_t r = 0, w = 0, p = 0; int ok = !s2a_disk_io(&r, &w, &p);
       uint64_t dp = ok && have && p >= lp ? p - lp : 0; if (ok) { lp = p; have = 1; }
       uint64_t any = g_pf[0][0] + g_pf[1][0] + g_pf[2][0], pgsz = (uint64_t)getpagesize();
@@ -1288,6 +1326,7 @@ int s2a_window_session_reset(void) {
 }
 // 窗口之外还能给宿主大映射（Metal 大缓冲等）的地址：收尾还回的那段 + 窗口所在空洞其余部分（到 2^39 的空洞）。低区账按它判设不设限（lowva.c）
 static void holes_in(uint64_t lo, uint64_t hi, uint64_t *total, uint64_t *largest);
+static void diag_guard_squeeze(void);
 uint64_t s2a_window_spare(void) { uint64_t t = 0, l = 0; if (!g_ok) return 0; holes_in(g_base + g_res, 1ull << 39, &t, &l); return (g_res - g_size) + t; }
 
 // [lo, hi) 里的空洞用不可访问的保留占住（只占空洞，不盖已有映射：不带 MAP_FIXED 按提示放，落点不对就退还记 *bad）；累计段数 / 字节。
@@ -1568,12 +1607,14 @@ uint64_t s2a_window_need_or_placeholder(uint64_t need, int empty) { return !need
 //   窗口之上 29.6 GB 全被围成别名区伸出段，宿主只剩低区约 400 MB、GC 不设上限，开局即崩（D-XJC2 / D-35WP / D-BSA9 / D-634Z / D-C9GV，0.7.0–0.7.3）
 int s2a_window_ctr_placeholder(int ctr, int empty, uint64_t need, int astype, int late) { return !late && ctr && (empty || astype == CTR_AST_MIXED ? !need : need && astype == 3); }
 // 起宿主前核占位窗口（纯函数，t_vawin_container 测）：真实的款装进占位窗口行不行 → 1 = 留着（只换回真实需求），0 = 放掉按真实的款重占。
-//   36 位款要 2^36 一带的空洞（占位按 39 位占的）；真实应用池要窗口下方少留宿主（小内存 iPad：本可以多给窗口）——这两种按真实的款重占，同改动前；
-//   真实需求 0（还是没有可算的款）也留着，等下一次
+//   36 位款要 2^36 一带的空洞（占位按 39 位占的）→ 重占；真实需求 0（还是没有可算的款）留着，等下一次。
+//   类型 3：窗口下方宿主段按选中这款定（s2a_window_host_below_for_pool：本款学到的跨度、应用池），占位时留的（below_now，不含即时存档让出的那段）跟它不一样就重占。
+//   12-15 一款 Switch 2 大型 3D 游戏（池 9 GiB）：原判据只在「该留的更少」（小内存 iPad）时重占，该留的更多时照留占位——多款容器里它按本款该留 46080 MB、实际 9216 MB，
+//   游戏走整份标准布局（跨度 32829 MB；单款容器 13254 MB）、GC 落按需 704 MB 档；iPhone 实机同存档同场景多款容器 11–13 帧，单款容器 39–50 帧
 int s2a_window_late_keep(uint64_t now, int astype, uint64_t below_now, uint64_t below_real) {
     if (!now) return 1;
     if (astype != 3) return 0;
-    return below_real >= below_now;
+    return below_real == below_now;
 }
 static int astype_of(const char *npdm) {   // main.npdm 的地址空间类型（同 svc_mem.c npdm_read：+0x0C 位 1–3，只读头 16 字节）；读不到 / 不是 META 为 -1
     uint8_t h[0x10]; int fd = npdm && npdm[0] ? open(npdm, O_RDONLY) : -1; ssize_t n = fd >= 0 ? read(fd, h, sizeof h) : -1; if (fd >= 0) close(fd);
@@ -1833,6 +1874,11 @@ static void vawin_reserve(void) {
     if (!sz && g_fit >= MIN_WIN + HOST_BELOW) {
         uint64_t pool = s2a_window_container_pool();   // 多款容器在构造期逐款读过 NPDM；单款 0 = 不知道，照旧 3 GiB
         uint64_t below = s2a_window_host_below_for_pool(g_fit, g_span_learned, pool);
+        // 诊断（12-17 D-DS87 真机复现）：S2A_DIAG_HOST_BELOW_MB=<n> 宿主保留段直接定 n MB（窗口照少 n MB）。玩家那台按学到的跨度定出 21504 MB、
+        //   游戏库进程低区 18432 MB，两份 .NET 运行时都选总上限档；设备没学到跨度时固定 6144 MB，造不出那种布局。放不下（n + 窗口最小值 > 空洞）照旧不改
+        { const char *de = getenv("S2A_DIAG_HOST_BELOW_MB"); uint64_t d = de && *de ? strtoull(de, NULL, 10) << 20 : 0;
+          if (d && d + MIN_WIN <= g_fit) { LOG("【诊断】宿主保留段按 S2A_DIAG_HOST_BELOW_MB 定 %llu MB（本来 %llu MB）", (unsigned long long)(d >> 20), (unsigned long long)(below >> 20)); below = d; }
+          else if (d) LOG("【黄】【诊断】S2A_DIAG_HOST_BELOW_MB=%llu 放不下（空洞 %llu MB），不改", (unsigned long long)(d >> 20), (unsigned long long)(g_fit >> 20)); }
         if (!g_ctr && g_span_learned && below > s2a_window_host_floor(g_fit)) s2a_window_cap_try(NULL, g_ctor_pid, g_span_learned);   // 单款按已知跨度收窄了：记标记（多款容器选定游戏后按那款记，svc_mem.c）
         if (pool && below != s2a_window_host_floor(g_fit)) LOG("地址窗口：按本款应用池 %llu MB 定宿主保留 %llu MB（固定 %llu MB 时窗口放不下 SDK 开局要的堆）",
             (unsigned long long)(pool >> 20), (unsigned long long)(below >> 20), (unsigned long long)(s2a_window_host_floor(g_fit) >> 20));
@@ -1892,6 +1938,7 @@ static void vawin_reserve(void) {
         LOG("地址窗口压到 %llu MB（S2A_VA_CAP_MB）：窗口之后到 2^39 的空洞 %d 段 %llu GB 已占死%s", (unsigned long long)(want >> 20), fn, (unsigned long long)(ft >> 30), fb ? "【红】有段没占上" : ""); }
     cmd_arena_reserve();   // 要在 iPhone 地址围栏之前：围栏把 2^39 之上的空洞几乎全占死（11-05 旷野之息录 / 放都报「2^39 之上没有 1024 MB 的空洞」）
     snap_guard_take();     // 有快照的款：快照那局的窗口 / 命令记录区落点先占住，GC 与宿主的库进不去（要在 GC 上限重选之前）
+    diag_guard_squeeze();  // 诊断开关 S2A_DIAG_GUARD_LEFT_MB（没设什么都不做）
 #if TARGET_OS_OSX
     iphone_va_fence();
 #endif
@@ -1953,7 +2000,7 @@ static int reserve_late_(void) {
         uint64_t now = need_from_npdm();
         if (!now && g_ctr_empty) { LOG("地址窗口：起宿主前容器里仍没有可算的游戏，占位窗口留着"); return g_ok; }
         g_placeholder = 0;
-        uint64_t below_now = g_ok && g_base > g_keep_lo ? g_base - g_keep_lo : 0;
+        uint64_t below_now = g_ok && g_base > g_keep_lo + g_snap_squeeze ? g_base - g_keep_lo - g_snap_squeeze : 0;   // 不含即时存档让出的那段：重占时按同样规则再让
         uint64_t below_real = s2a_window_host_below_for_pool(g_fit, g_span_learned, s2a_window_container_pool());
         if (g_ok && s2a_window_late_keep(now, npdm_astype(), below_now, below_real)) {
             LOG("地址窗口：构造期占位占的窗口 %#llx +%llu MB 留着，导入的款要 %llu MB（下方宿主 %llu MB，按本款应 %llu MB），选了游戏再按本款学到的跨度收窄",
@@ -1963,8 +2010,22 @@ static int reserve_late_(void) {
         }
         LOG("地址窗口：构造期占位窗口不合导入的款（地址空间类型 %d、下方宿主 %llu MB、按本款应 %llu MB、%s），放掉按导入的款重占",
             npdm_astype(), (unsigned long long)(below_now >> 20), (unsigned long long)(below_real >> 20), g_ok ? "占位窗口占到了" : "占位窗口没占成");
+        // 命令记录区 + 虚拟池区（即时存档）构造期跟着占位窗口放在宿主段底部 / 窗口外：不放掉的话它把空洞切成两段，重占只能从它上面起，
+        //   宿主段剩 0（12-15 iPhone 实机：按本款应留 46080 MB，重占后 [C# 初始化后] 窗口下方只有这 3072 MB、空 0 MB，45 秒后游戏崩在 main+0x1116a4 取址 0x18）。
+        //   起宿主前还没人切过它就一起放掉，按重占后的布局再放；已切过（不该发生）就不重占，占位窗口照留
+        if (g_ca_base && (g_ca_used || g_va_used)) {
+            LOG("【红】地址窗口：命令记录区 %#llx 起宿主前已切过（命令 %llu、虚拟池 %llu 字节），不能跟着重占；占位窗口照留",
+                (unsigned long long)g_ca_base, (unsigned long long)g_ca_used, (unsigned long long)g_va_used);
+            g_need = now; return g_ok;
+        }
         if (g_ok) munmap((void *)g_base, g_res);
-        g_ok = 0; g_base = g_size = g_res = 0; g_need = 0;
+        if (g_ca_base) munmap((void *)g_ca_base, CMD_ARENA + g_va_cap);
+        if (g_snap_squeeze) { void (*band)(uint64_t, uint64_t) = (void (*)(uint64_t, uint64_t))dlsym(RTLD_DEFAULT, "s2a_far_squeeze_band"); if (band) band(0, 0); }
+        g_ok = 0; g_base = g_size = g_res = 0; g_need = 0; g_snap_squeeze = 0;   // 让不让、让多少按重占那次重定
+        g_ca_base = 0; g_ca_cut = 0; g_va_cap = VP_ARENA; g_ca_done = 0;
+#if !TARGET_OS_OSX
+        g_snap_below = g_snap_out = 0;
+#endif   // 命令记录区放哪也按重占那次重定（vawin_reserve 里 cmd_arena_reserve 再占）
         cap_dead_release(); snap_guard_drop(); vawin_reserve();
         return g_ok;
     }
@@ -1989,10 +2050,10 @@ static int reserve_late_(void) {
 //   块原先 mmap(NULL) 落在内核挑的低区，回放进程同址常被它自己的库 / 堆 / Metal 占着（7df29fdfc 后回放全红）；放窗口尾部也不够：窗口放不下标准布局的款没有尾部（11-05 哆啦A梦 1350 高，尾部 0 MB）。
 //   所以录 / 放两种进程（S2A_CMD_ARENA=1 也开，给单测用）在构造期、窗口之后再占一块 CMD_ARENA：2^39 之上（客体地址够不着）、地址上限以下最高的空洞，同一台机器同一个宿主两次起进程落在同一处。
 //   录的进程按顺序切块（s2a_cmd_arena_map）；放的进程只占不切（切了会占掉要放回的地址），回放按映射段 MAP_FIXED 放回。其余进程不占，命令记录照旧 mmap(NULL)
-#include "cmd_arena_cut.inc"   // CMD_ARENA、g_ca_used / g_va_used / g_ca_mu 与 s2a_cmd_arena_map 等 8 个函数（安卓窗口共用）
+// CMD_ARENA 与切块的 8 个函数（s2a_cmd_arena_map 等）在 cmd_arena_cut.inc，文件头 include（reserve_late_ 也用）
 // 紧接着同一块保留里再放 VP_ARENA 给虚拟池（graphics/nvn hle_nvn.c vpool_reserve）：虚拟池各有一段自己的地址（贴图 / 缓冲地址 = 池基址 + 偏移，写在游戏内存里），
 //   原先 mmap(NULL) 落在内核挑的低区，回放进程同址占不回（11-05 旷野之息唯一的虚拟池 0x131310000+0x7300000，回放读到别的映射或 SIGBUS 在 pkg_upload）。只给地址、不建页
-#define VP_ARENA (64ull << 30)
+// VP_ARENA 定义在文件头
 // 即时存档开关与快照清单读取的弱缺省（快照关、没有清单）：宿主与 iOS 壳链着 snapsw.c / snapshot.c，用它们的正式定义；
 //   只编 vawin.c 的地址窗口单测（runtime/tests/mk/vawin*.mk、guest_file*.mk、ios_prewarm.mk 共 18 份）不链快照模块，取这里的缺省（同 egl.m s2a_gl_first_use 的写法）
 __attribute__((weak)) int s2a_snap_mode(void) { return 0; }
@@ -2049,6 +2110,41 @@ static void snap_guard_take(void) {
         }
     }
 }
+// 诊断（12-17 D-7XX8 真机复现）：S2A_DIAG_GUARD_LEFT_MB=<n> 按快照落点护栏同样的方式（只占地址、记进 g_sg、开局 / 出包时同样放）把低区里
+//   大于 n MB 的空洞从底部占掉、每块只留顶端 n MB：护栏占着时低区最大一块 = n MB，放掉后回原样。玩家那台 iPad 护栏占着时最大一块 1413 MB；
+//   设备上没有那种快照布局也能造。snap_guard_take 之后调（真护栏占完再压）；占不到就停，日志写压到多少
+static void diag_hole_max(uint64_t lo, uint64_t hi, uint64_t *b, uint64_t *n) {   // [lo, hi) 里最大的空洞（同 holes_in 的扫法）
+    uint64_t top = s2a_va_top();
+    if (top && hi > top) hi = top;
+    if (lo >= hi) return;
+    uint64_t prev = lo; vm_address_t a = lo;
+    for (;;) {
+        vm_size_t sz = 0; vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
+        int ok = vm_region_64(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) == KERN_SUCCESS;
+        uint64_t ge = ok && a < hi ? a : hi;
+        if (ge > prev && ge - prev > *n) { *b = prev; *n = ge - prev; }
+        if (!ok || a >= hi) break;
+        prev = a + sz; a += sz;
+    }
+}
+static void diag_guard_squeeze(void) {
+    const char *e = getenv("S2A_DIAG_GUARD_LEFT_MB"); uint64_t left = e && *e ? strtoull(e, NULL, 10) << 20 : 0;
+    if (!left || s2a_snap_restoring()) return;
+    int n0 = g_sg_n; uint64_t took = 0, b = 0, n = 0;
+    while (g_sg_n < SG_MAX) {
+        b = n = 0;
+        diag_hole_max(0x100000000ull, g_ok ? g_base : 1ull << 39, &b, &n);
+        if (g_ok) diag_hole_max(g_base + g_size, 1ull << 39, &b, &n);
+        if (n <= left) break;
+        uint64_t len = (n - left) & ~0x3FFFull; if (!len) break;
+        void *p = mmap((void *)b, len, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p != (void *)b) { if (p != MAP_FAILED) munmap(p, len); break; }
+        g_sg[g_sg_n].b = b; g_sg[g_sg_n++].e = b + len; took += len;
+    }
+    uint64_t t = 0, l = 0; s2a_low_holes(&t, &l);
+    LOG("【诊断】S2A_DIAG_GUARD_LEFT_MB=%llu：按快照落点护栏的方式另占 %d 段 %llu MB，低区最大一块现在 %llu MB（护栏放掉后回原样）",
+        (unsigned long long)(left >> 20), g_sg_n - n0, (unsigned long long)(took >> 20), (unsigned long long)(l >> 20));
+}
 static void snap_guard_drop(void) {
     for (int i = 0; i < g_sg_n; i++) munmap((void *)g_sg[i].b, g_sg[i].e - g_sg[i].b);
     g_sg_n = 0;
@@ -2062,6 +2158,15 @@ int s2a_snap_guard_release_for_play(void) {
     int n = g_sg_n; if (!n || s2a_snap_restoring()) return 0;
     snap_guard_drop();
     LOG("即时存档：普通开局，点开始时就放快照落点护栏（%d 段），GC 上限按放掉后的低区重选（之后进服务层会拉起 C# 运行时，GC 按那时的档定死）", n);
+    void (*gc)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "s2a_gc_limit_reapply"); if (gc) gc();
+    return n;
+}
+// 手机出包（12-17 D-7XX8）：出包要起两份 .NET 运行时（出包库、宿主），各自开局按 GC 档一次保留一整块低区；护栏占着 6144 MB 时低区最大一块只剩约 1 GB，
+//   出包库那份保留走 870 MB 后宿主那份放不下 → .NET 运行时初始化失败。出包不起游戏，护栏没用：出包一开始就放（回到那一刻的进程不出包，照旧留）
+int s2a_snap_guard_release_for_pack(void) {
+    int n = g_sg_n; if (!n || s2a_snap_restoring()) return 0;
+    snap_guard_drop();
+    LOG("即时存档：手机出包，开始时就放快照落点护栏（%d 段），GC 上限按放掉后的低区重选（出包库、宿主两份 C# 运行时之后各按那时的档定死）", n);
     void (*gc)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "s2a_gc_limit_reapply"); if (gc) gc();
     return n;
 }
@@ -2168,7 +2273,7 @@ int s2a_window_replay_retake(void) {   // host_main.c 在帧回放分支（Mac�
     return win_retake(mwb, mws, 0, 0, "帧回放", "录像", "回放会报红退出");
 }
 static void cmd_arena_reserve(void) {   // 占窗口那一步在围栏前调；窗口没占到提前返回的路径由 vawin_boot 补调（只占一次）
-    static int done; if (done++) return;
+    if (g_ca_done++) return;
 #if !TARGET_OS_OSX
     // 开关读数放在最前（11-22 0.6.8 候选冒烟 ③f）：下面「窗口外 / 宿主段底部」两条放法都提前返回，原先这行只在通用路径打，快照真开着的局反而没有读数
     LOG("即时存档：开关 %s（依据 %s）", s2a_snap_mode() ? "开" : "关", s2a_snap_source());
@@ -2688,6 +2793,48 @@ void s2a_window_probe(const char *when) {
     else LOG("窗口探测 [%s]：未占窗口，窗口内别人的映射 %d 段 %llu MB%s", when, n, (unsigned long long)(covered >> 20), buf);
 }
 
+// 进程实占按类拆（D-MN9Q 12-18：一款足球游戏 iPhone 局进程 7.6 GB 顶到上限被系统结束，要知道哪一块最大；xctrace 挂上去会把 App 弄死，改宿主自己记）。
+//   系统账本（TASK_VM_INFO）：实占 / 实占峰值 / 离上限剩余 / 图形实占（Metal 私有存储、管线、驱动内部都在这里，它们不映射进进程地址空间，走 vm_region 看不到）；
+//   宿主 Metal 另占 = 设备已分配 − 零拷贝缓冲（s2a_gpu_alloc_bytes，nvn_mtl.m；只链本文件的单测取不到记 0），图形实占减它 ≈ 管线 / 驱动内部；
+//   走一遍 vm_region（不进子映射）：每段脏页 + 被压缩的页，按「图形映射（已含在图形里，不另加）」「malloc 各区」「在游戏窗口内的匿名 / 文件」「其他匿名」归类。
+//   其余 = 实占 − 图形 − 各段合计：文件块的脏页不进实占时它是负的（就是这样看出游戏窗口的文件后备算不算实占）
+// 图形内存映射进进程地址空间的那几类标签（共享存储的 Metal 缓冲 / IOSurface / IOKit 映射）：它们的页已算在系统账本的图形实占里，
+//   再按段加一遍就重复（12-18 一款 Switch 2 赛车游戏 iPhone 局「其余」-860 ~ -1083 MB，比游戏窗口文件块 590 MB 还负，就是这里重复了）
+static int mem_split_gfx_tag(unsigned tag) { return tag == VM_MEMORY_IOACCELERATOR || tag == VM_MEMORY_IOSURFACE || tag == VM_MEMORY_IOKIT; }
+static int mem_split_malloc_tag(unsigned tag) { return (tag >= VM_MEMORY_MALLOC && tag <= VM_MEMORY_MALLOC_LARGE_REUSED) || tag == VM_MEMORY_MALLOC_NANO || tag == VM_MEMORY_MALLOC_MEDIUM; }
+void s2a_mem_split(s2a_mem_split_t *r) {
+    memset(r, 0, sizeof *r);
+    task_vm_info_data_t vi; mach_msg_type_number_t vc = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &vc) == KERN_SUCCESS) {
+        r->foot = vi.phys_footprint;
+        if (vc >= TASK_VM_INFO_REV4_COUNT) r->peak = (uint64_t)vi.ledger_phys_footprint_peak;
+        if (vc >= TASK_VM_INFO_REV6_COUNT) { r->remain = vi.limit_bytes_remaining; r->gfx = (uint64_t)(vi.ledger_tag_graphics_footprint + vi.ledger_tag_graphics_footprint_compressed); }
+    }
+    uint64_t (*ga)(void) = (uint64_t (*)(void))dlsym(RTLD_DEFAULT, "s2a_gpu_alloc_bytes"); if (ga) r->host_metal = ga();
+    const uint64_t pg = vm_kernel_page_size, wb = g_base, we = g_base + g_size;
+    for (vm_address_t a = 0;;) {
+        vm_size_t sz = 0; natural_t depth = 0; vm_region_submap_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (vm_region_recurse_64(mach_task_self(), &a, &sz, &depth, (vm_region_recurse_info_t)&info, &cnt) != KERN_SUCCESS) break;
+        uint64_t d = ((uint64_t)info.pages_dirtied + info.pages_swapped_out) * pg;
+        if (d) {
+            int in_win = g_size && a >= wb && a < we;   // malloc 标签先认：窗口尾部的统一尾部分配里也有宿主 malloc 的大块（iPhone 地址约束）
+            if (mem_split_gfx_tag(info.user_tag)) r->gfx_mapped += d;
+            else if (mem_split_malloc_tag(info.user_tag)) r->malloc_b += d;
+            else if (in_win) { if (info.external_pager) r->win_file += d; else r->win_anon += d; }
+            else if (!info.external_pager) r->other_anon += d;
+        }
+        if (a + sz < a) break; a += sz;
+    }
+    r->rest = (int64_t)r->foot - (int64_t)(r->gfx + r->win_anon + r->win_file + r->malloc_b + r->other_anon);
+}
+static void mem_split_log(int t) {
+    s2a_mem_split_t m; s2a_mem_split(&m);
+    LOG("[内存分类] 第 %d 秒：进程实占 %llu MB（峰 %llu，离上限剩 %llu）= 图形 %llu（其中宿主 Metal 另占 %llu、管线 / 驱动内部约 %lld；映射进地址空间的 %llu 不另加）+ 游戏窗口匿名 %llu + 游戏窗口文件 %llu"
+        " + 宿主 malloc %llu + 其他匿名 %llu + 其余 %lld（脏页 + 压缩页；负数 = 文件块不进实占）", t, (unsigned long long)(m.foot >> 20), (unsigned long long)(m.peak >> 20),
+        (unsigned long long)(m.remain >> 20), (unsigned long long)(m.gfx >> 20), (unsigned long long)(m.host_metal >> 20), (long long)(((int64_t)m.gfx - (int64_t)m.host_metal) / 1048576), (unsigned long long)(m.gfx_mapped >> 20),
+        (unsigned long long)(m.win_anon >> 20), (unsigned long long)(m.win_file >> 20), (unsigned long long)(m.malloc_b >> 20), (unsigned long long)(m.other_anon >> 20), (long long)(m.rest / 1048576));
+}
+
 // 地址余量走势（诊断，每 30 秒一行）：低区空洞合计 / 最大块 + 渲染器地址账——看低区是缓涨到顶还是有界
 static void *va_watch(void *a) { s2a_thread_name("s2a-va-watch");
     (void)a; void (*gn)(char *, size_t) = (void (*)(char *, size_t))dlsym(RTLD_DEFAULT, "nxgal_va_note");
@@ -2697,7 +2844,8 @@ static void *va_watch(void *a) { s2a_thread_name("s2a-va-watch");
         uint64_t c1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); int hn = g_holes_n; char g[1400] = ""; if (gn) gn(g, sizeof g); uint64_t c2 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         LOG("地址余量 第 %d 秒：低区空洞合计 %llu MB、最大一块 %llu MB；%s", t, (unsigned long long)(ht >> 20), (unsigned long long)(hl >> 20), g);
         uint64_t c3 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (rr) rr(); uint64_t c4 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);   // 直连模式：资源行（s2a_res_report_register 登记），跟着地址余量每 30 秒一次
-        LOG("地址余量巡检耗时 第 %d 秒：走映射 %.2f ms（vm_region %d 次）、GAL 地址账 %.2f ms、资源行 %.2f ms", t, (c1 - c0) / 1e6, hn, (c2 - c1) / 1e6, (c4 - c3) / 1e6); }
+        uint64_t c5 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); mem_split_log(t); uint64_t c6 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        LOG("地址余量巡检耗时 第 %d 秒：走映射 %.2f ms（vm_region %d 次）、GAL 地址账 %.2f ms、资源行 %.2f ms、内存分类 %.2f ms", t, (c1 - c0) / 1e6, hn, (c2 - c1) / 1e6, (c4 - c3) / 1e6, (c6 - c5) / 1e6); }
     return NULL;
 }
 void s2a_va_watch_start(void) { static int started; if (started) return; pthread_t th; if (!pthread_create(&th, NULL, va_watch, NULL)) { started = 1; pthread_detach(th); } }

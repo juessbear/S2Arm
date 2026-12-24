@@ -11,7 +11,8 @@ extension S2ArmLauncherModel {
     var consoleSelected: Bool { selectedID == Self.consoleID }
 
     func refreshPhoneOverview(probe: Bool = false) {
-        Task { await loadPhoneOverview(probe: probe) }
+        backgroundReads += 1
+        Task { await loadPhoneOverview(probe: probe); backgroundReads -= 1 }
     }
 
     func loadPhoneOverview(probe: Bool) async {
@@ -60,8 +61,10 @@ extension S2ArmLauncherModel {
             let given = p.actions.compactMap(ConsoleAction.init).filter { !shell.contains($0) }
             return (given.isEmpty ? [.exportShellIpa, .pushS2arm, .exportS2arm, .handOverIdentity] : given) + change
         }
-        // 还没装 S2Arm：只给「安装 S2Arm」——交签名身份、更新所选都要手机上先有 S2Arm，列出来新手会以为要先点它们
-        if !p.installed { return [.installShell] + change }
+        // 还没装 S2Arm：只给「安装 S2Arm」——交签名身份要手机上先有 S2Arm，列出来新手会以为要先点它。
+        //   已装着启动器装的独立 App（apps 非空）再加「更新所选」：独立 App 推送不要通用壳（作业 push_selected 所选全是独立 App 时走 phone_for），
+        //   显式描述文件的玩家靠它一次推多款、每款保留原包名（#2714 D-A538，12-18；Windows 同款没装 S2Arm 也出更新所选）
+        if !p.installed { return [.installShell] + (p.apps.isEmpty ? [] : [.updateSelected]) + change }
         return [!p.shellCurrent ? .updateShell : .renewShell, .handOverIdentity, .updateSelected] + change
     }
 

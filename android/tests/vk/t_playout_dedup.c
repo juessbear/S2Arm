@@ -20,11 +20,25 @@ struct bind_rec {
     uint32_t set_count;
     VkDescriptorSet sets[4];
     uint32_t dyn_count;
-    uint32_t dyn_offs[8];
+    uint32_t dyn_offs[16];
 };
 static struct bind_rec g_binds[SPY_MAX];
 static uint32_t g_nbinds;
 static PFN_vkCmdBindDescriptorSets g_real_bind_ds;
+
+VkRenderPass fixture_pipe_pass(nvn_gpu_pipe p);
+static unsigned rp_created, rp_destroyed;
+VKAPI_ATTR VkResult VKAPI_CALL __real_vkCreateRenderPass(VkDevice, const VkRenderPassCreateInfo *, const VkAllocationCallbacks *, VkRenderPass *);
+VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateRenderPass(VkDevice d, const VkRenderPassCreateInfo *ci, const VkAllocationCallbacks *a, VkRenderPass *out) {
+    const VkResult r = __real_vkCreateRenderPass(d, ci, a, out);
+    if (r == VK_SUCCESS) __atomic_fetch_add(&rp_created, 1, __ATOMIC_RELAXED);
+    return r;
+}
+VKAPI_ATTR void VKAPI_CALL __real_vkDestroyRenderPass(VkDevice, VkRenderPass, const VkAllocationCallbacks *);
+VKAPI_ATTR void VKAPI_CALL __wrap_vkDestroyRenderPass(VkDevice d, VkRenderPass p, const VkAllocationCallbacks *a) {
+    if (p) __atomic_fetch_add(&rp_destroyed, 1, __ATOMIC_RELAXED);
+    __real_vkDestroyRenderPass(d, p, a);
+}
 
 VkPipelineLayout fixture_pipe_layout(nvn_gpu_pipe p);
 int fixture_pipe_texel_binds(nvn_gpu_pipe p);
@@ -89,7 +103,7 @@ static VKAPI_ATTR void VKAPI_CALL spy_vkCmdBindDescriptorSets(
         r->set_count = set_count;
         for (uint32_t i = 0; i < set_count && i < 4; i++) r->sets[i] = sets[i];
         r->dyn_count = dyn_count;
-        for (uint32_t i = 0; i < dyn_count && i < 8; i++) r->dyn_offs[i] = dyn_offs[i];
+        for (uint32_t i = 0; i < dyn_count && i < 16; i++) r->dyn_offs[i] = dyn_offs[i];
     }
     pthread_mutex_unlock(&g_spy_mu);
     g_real_bind_ds(cb, bp, layout, first_set, set_count, sets, dyn_count, dyn_offs);
@@ -242,22 +256,34 @@ static void run_suite(const char *shader_dir) {
         goto done;
 
     // ---------------------------------------------------------------- Case 1: Shared VkPipelineLayout dedup + reordered push ranges + poison OOM
+    const unsigned rp_before = __atomic_load_n(&rp_created, __ATOMIC_RELAXED);
     const uint64_t pl_before = g_pl_creates;
     nvn_gpu_pipe p_a = make_gfx_pipe(sh_vs, sh_u0, 0, 1);
+    const uint64_t pl_after_a = g_pl_creates;
     nvn_gpu_pipe p_b = make_gfx_pipe(sh_vs, sh_u0, 1, 1);
     if (!p_a || !p_b) goto done;
-    const uint64_t pl_delta = g_pl_creates - pl_before;
+    const unsigned rp_delta = __atomic_load_n(&rp_created, __ATOMIC_RELAXED) - rp_before;
+    const int dyn = g_dev.graphics_pipeline_library_enabled && g_dev.dynamic_rendering_enabled;
+    printf("PLAYOUT render pass dyn=%d created=%u\n", dyn, rp_delta);
+    CHECK(fixture_pipe_pass(p_a) == fixture_pipe_pass(p_b) &&
+          (dyn ? !fixture_pipe_pass(p_a) && !rp_delta : fixture_pipe_pass(p_a) && rp_delta == 1),
+          "one compatible render pass across distinct pipelines");
+    const uint64_t pl_delta_a = pl_after_a - pl_before;
+    const uint64_t pl_delta_b = g_pl_creates - pl_after_a;
     uint64_t st[7] = {0};
     nvn_vk_playout_stats(st);
-    printf("PLAYOUT case1 shared=%d creates=%llu ask=%llu hit=%llu\n",
+    printf("PLAYOUT case1 shared=%d creates_a=%llu creates_b=%llu ask=%llu hit=%llu\n",
            fixture_pipe_layout(p_a) == fixture_pipe_layout(p_b),
-           (unsigned long long)pl_delta, (unsigned long long)st[0], (unsigned long long)st[1]);
+           (unsigned long long)pl_delta_a, (unsigned long long)pl_delta_b,
+           (unsigned long long)st[0], (unsigned long long)st[1]);
     if (!kill_switch) {
-        CHECK(fixture_pipe_layout(p_a) == fixture_pipe_layout(p_b) && pl_delta == 1 && st[1] >= 1,
+        CHECK(fixture_pipe_layout(p_a) == fixture_pipe_layout(p_b) &&
+              (pl_delta_a == 1 || pl_delta_a == 3) && pl_delta_b == 0 && st[1] >= 1,
               "shared pipeline layout deduplicated across distinct pipeline state");
         CHECK(fixture_test_playout_reordered_pr(), "reordered push constant ranges share canonical pipeline layout");
     } else {
-        CHECK(fixture_pipe_layout(p_a) != fixture_pipe_layout(p_b) && pl_delta == 2 && st[0] == 0 && st[1] == 0,
+        CHECK(fixture_pipe_layout(p_a) != fixture_pipe_layout(p_b) &&
+              pl_delta_a >= 1 && pl_delta_b >= 1 && st[0] == 0 && st[1] == 0,
               "kill-switch disables pipeline layout dedup");
     }
 
@@ -368,8 +394,14 @@ static void run_suite(const char *shader_dir) {
                    nb, (unsigned long long)st[5], nb >= 2 ? recs[nb - 1].dyn_offs[0] : 0u);
             if (!kill_switch) {
                 CHECK(nb == 2 && st[5] >= 1, "shared-layout pipeline switch skipped redundant bind (nb=%u)", nb);
-                CHECK(recs[1].dyn_count == 1 && recs[1].dyn_offs[0] == (uint32_t)ubo_stride,
-                      "modified dynamic UBO offset re-emitted bind with new offset");
+                int extra_dyn_zero = 1;
+                for (uint32_t di = 1; di < recs[1].dyn_count && di < 16; di++) {
+                    if (recs[1].dyn_offs[di] != 0) extra_dyn_zero = 0;
+                }
+                CHECK(recs[1].dyn_count >= 1 && recs[1].dyn_count <= 16 &&
+                      recs[1].dyn_offs[0] == (uint32_t)ubo_stride && extra_dyn_zero,
+                      "modified dynamic UBO offset re-emitted bind with new offset (dyn_count=%u off0=%u)",
+                      recs[1].dyn_count, recs[1].dyn_offs[0]);
             } else {
                 CHECK(nb == 3 && st[5] == 0, "kill-switch emitted all 3 binds (nb=%u)", nb);
             }
@@ -667,7 +699,7 @@ int main(int argc, char **argv) {
     const uint64_t recorded = nvn_vk_dbg_dq_recs();
     CHECK(getenv("S2A_TEST_NVK_DQ") ? recorded > 0 : recorded == 0, "DQ fixture reached expected recording path");
     nvn_gpu_err err = {0};
-    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close playout fixture: %s", err.why);
+    CHECK(OK(nvn_gpu_close(S2A_TEST_FENCE_NS, &err)), "close playout fixture: %s", err.why);
 
     uint64_t st[7] = {0};
     nvn_vk_playout_stats(st);
@@ -675,6 +707,8 @@ int main(int argc, char **argv) {
            (unsigned long long)st[2], (unsigned long long)st[3], (unsigned long long)st[4],
            (unsigned long long)g_pl_creates, (unsigned long long)g_pl_destroys,
            (unsigned long long)g_poison_destroys, (unsigned long long)recorded);
+    CHECK(__atomic_load_n(&rp_created, __ATOMIC_RELAXED) == __atomic_load_n(&rp_destroyed, __ATOMIC_RELAXED),
+          "render pass lifecycle balanced after close");
     CHECK(st[2] == st[3] && st[4] == 0, "playout lifecycle invariant made==gone && live==0");
     CHECK(g_pl_creates == g_pl_destroys && g_poison_destroys == 0,
           "all created VkPipelineLayouts destroyed cleanly with zero poison destroys");

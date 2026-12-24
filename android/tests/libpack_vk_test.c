@@ -109,6 +109,14 @@ static const char *PS_SEPSAMP_C2_JSON =
     "{\"msl_name\":\"fp_t_cb196610_1056805A\",\"kind\":\"tex\",\"reg\":128,\"arg_id\":1},"
     "{\"msl_name\":\"fp_t_cb196610_1056805ASmplr\",\"kind\":\"samp\",\"reg\":0,\"arg_id\":3},"
     "{\"msl_name\":\"fp_i0\",\"kind\":\"img\",\"reg\":2,\"arg_id\":2}]}";
+// #3457：0x2000405A = 类型 2，贴图 c2 字 90（分离贴图 #128）、采样器号在 c10 字 1；cb720898 = 2 | (10 + 1) << 16。
+//   采样器半边 samp_ubo：UBO 槽 7（c10 − 3）、字节偏移 4（字 1 × 4）、sid（类型 2 = 采样器号）。
+static const char *PS_C2UBO_JSON =
+    "{\"key\":\"1032547698badcfe_b\",\"stage\":\"ps\",\"dm_ctl\":\"1032547698badcfe\",\"bindings\":["
+    "{\"msl_name\":\"fp_c3\",\"kind\":\"cbuf\",\"reg\":0,\"arg_id\":0},"
+    "{\"msl_name\":\"fp_t_cb720898_2000405A\",\"kind\":\"tex\",\"reg\":128,\"arg_id\":1},"
+    "{\"msl_name\":\"fp_t_cb720898_2000405ASmplr\",\"kind\":\"samp_ubo\",\"reg\":7,\"off\":4,\"sid\":true,\"arg_id\":3},"
+    "{\"msl_name\":\"fp_i0\",\"kind\":\"img\",\"reg\":2,\"arg_id\":2}]}";
 
 static const char *VS_BUFFER_JSON =
     "{\"key\":\"0123456789abcdef_b\",\"stage\":\"vs\",\"dm_ctl\":\"0123456789abcdef\",\"bindings\":["
@@ -393,6 +401,79 @@ static void c0_patch_spv(uint32_t *w, size_t nw, int what) {
 }
 
 #include "libpack_fout_cases.h"
+#include "libpack_snum_cases.h"
+
+static void sampled_case_test(enum snum_case mode, int cls) {
+    const char *names[] = {
+        "2D", "3D", "2D array", "Buffer", "direct Buffer", "multisample", "two same-class images", "Uint and Sint",
+        "UBO", "separate", "typed neighbor", "multiple fetches", "query only", "warm", "stage", "bank", "word", "implicit", "explicit", "call", "access",
+        "copy", "phi", "select", "store", "depth", "half", "storage", "vec3", "gather", "read",
+        "image call", "loaded call", "late use", "decoration", "descriptor array", "conflict", "bad mask"
+    };
+    _Static_assert(sizeof names / sizeof *names == SN_COUNT, "case names");
+    uint32_t spv[320];
+    size_t bytes = snum_fragment(spv, mode);
+    int both = mode == SN_BOTH || mode == SN_MIXED || mode == SN_TYPED || mode == SN_CONFLICT;
+    struct s2a_libpack_sampled_numeric facts[] = {
+        {.stage=mode == SN_STAGE ? 0 : 1, .cls=cls, .cbuf_slot=mode == SN_UBO ? 6 :
+            mode == SN_BANK || mode == SN_SEPARATE ? 2 : -1,
+         .handle=mode == SN_UBO ? 92 : mode == SN_SEPARATE ? 90 : mode == SN_WORD ? 12 : 8},
+        {.stage=1, .cls=mode == SN_BOTH ? cls : mode == SN_MIXED ? 5-cls : 3, .cbuf_slot=-1, .handle=mode == SN_CONFLICT ? 8 : 10},
+    };
+    struct s2a_libpack_gfx gfx = {.sampled_numeric=mode == SN_WARM ? NULL : facts,
+                                 .sampled_numeric_count=mode == SN_WARM ? 0 : 1 + both};
+    char meta[384], why[192] = "";
+    const char *binding = mode == SN_UBO ? "\"tex_ubo\",\"reg\":3,\"off\":368" :
+        mode == SN_SEPARATE ? "\"tex\",\"reg\":128" :
+        mode == SN_BUFFER || mode == SN_DIRECT ? "\"tbuf\",\"reg\":0" : "\"tex\",\"reg\":0";
+    snprintf(meta, sizeof meta, "{\"stage\":\"ps\",\"dm_ctl\":\"1032547698badcfe\",\"bindings\":["
+             "{\"msl_name\":\"fp_t0\",\"arg_id\":0,\"kind\":%s},"
+             "{\"msl_name\":\"fp_t1\",\"arg_id\":1,\"kind\":\"tex\",\"reg\":1}]}", binding);
+    uint8_t *json = NULL;
+    size_t size = 0;
+    struct fd_program parsed = {0};
+    int rc = c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, meta, spv, bytes,
+                        &json, &size, why, sizeof why);
+    int ok = !rc && !nvn_vk_program_parse_graphics(json, size, &parsed, why, sizeof why);
+    CHECK(ok, names[mode]);
+    if (ok) {
+        struct fd_stage *s = &parsed.stage[1];
+        const uint32_t *w = (const uint32_t *)s->spirv;
+        size_t n = s->spirv_bytes / 4;
+        if (mode >= SN_WARM) {
+            CHECK(s->spirv_bytes == bytes && !memcmp(w, spv, bytes), names[mode]);
+        } else {
+            const struct fd_image_declaration *a = nvn_vk_image_declaration(s, 0, 4);
+            const struct fd_image_declaration *b = nvn_vk_image_declaration(s, 0, 10);
+            CHECK(a && a->cls == cls-1 && b && b->cls == (both ? facts[1].cls-1 : 0), names[mode]);
+            unsigned casts = 0;
+            for (size_t j = 5; j < n && w[j] >> 16; j += w[j] >> 16) {
+                if ((w[j] & 65535) != SpvOpImageFetch) continue;
+                size_t k = j + (w[j] >> 16);
+                if (k+4 <= n && w[j+2] >= 80 && w[j+2] < w[3] && w[k] == (4u<<16 | SpvOpBitcast) &&
+                    w[k+1] == 4 && w[k+2] == (mode == SN_MULTI && casts ? 62 : 50+casts) && w[k+3] == w[j+2]) casts++;
+            }
+            unsigned want = mode == SN_QUERY ? 0 : mode == SN_MULTI || mode == SN_BOTH || mode == SN_MIXED ? 2 : 1;
+            CHECK(casts == want, "fetch uses a fresh ID then bitcasts into original vec4 result");
+        }
+        nvn_vk_program_free(&parsed);
+    }
+    free(json);
+}
+
+static void sampled_adapt_test(const char *root) {
+    snprintf(g_dir, sizeof g_dir, "%s/snum", root);
+    if (mkdir(g_dir, 0700)) { CHECK(0, "make sampled adapt fixture"); return; }
+    for (enum snum_case mode = 0; mode < SN_COUNT; mode++) {
+        sampled_case_test(mode, 2);
+        if (mode < SN_WARM) sampled_case_test(mode, 3);
+    }
+    char path[sizeof g_dir + 16];
+    snprintf(path, sizeof path, "%s/lib.idx", g_dir); unlink(path);
+    snprintf(path, sizeof path, "%s/lib.000.pak", g_dir); unlink(path);
+    rmdir(g_dir);
+    snprintf(g_dir, sizeof g_dir, "%s", root);
+}
 
 // Pin the inode across atomic publication, then shorten that same inode in place.
 static void shard_lifetime(void) {
@@ -431,6 +512,373 @@ static void shard_lifetime(void) {
           len == 3 && !memcmp(bytes, "new", 3), "reopened library sees new inode");
     free(bytes);
     s2a_libpack_close(lp);
+}
+
+// 合成片元程序。两条链分别用 UMin 限制索引，再把独立采样器与深度无关的 2D 图像组合。
+// 故意让旧数组长同时做 UMin 左操作数，原地覆盖常量会改掉与数组长度无关的使用点。
+static const uint32_t pool_fs[] = {
+    0x7230203, 0x10300, 0x70000, 0x26, 0x0,
+    0x20011u, 1,
+    0x6000bu, 1, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0,
+    0x3000eu, 0, 1,
+    0x5000fu, 4, 2, 0x6e69616du, 0,
+    0x30010u, 2, 7,
+    0x70005u, 3, 0x745f7066u, 0x635f6432u, 0x345f3062u, 0x30303030u, 0x303030u,
+    0x70005u, 4, 0x735f7066u, 0x3062635fu, 0x3030345fu, 0x30303030u, 48,
+    0x40047u, 3, 34, 0,
+    0x40047u, 3, 33, 16,
+    0x40047u, 4, 34, 0,
+    0x40047u, 4, 33, 22,
+    0x20013u, 5,
+    0x30021u, 6, 5,
+    0x40015u, 7, 32, 0,
+    0x40015u, 8, 32, 1,
+    0x30016u, 9, 32,
+    0x40017u, 10, 9, 2,
+    0x40017u, 11, 9, 4,
+    0x4002bu, 9, 12, 0,
+    0x5002cu, 10, 13, 12, 12,
+    0x4002bu, 7, 14, 0x100000u,
+    0x4002bu, 7, 15, 0xfffffu,
+    0x4002bu, 7, 16, 4096,
+    0x4002bu, 7, 17, 4095,
+    0x90019u, 18, 9, 1, 0, 0, 0, 1, 0,
+    0x3001bu, 19, 18,
+    0x2001au, 20,
+    0x4001cu, 21, 18, 14,
+    0x4001cu, 22, 20, 16,
+    0x40020u, 23, 0, 18,
+    0x40020u, 24, 0, 20,
+    0x40020u, 25, 0, 21,
+    0x40020u, 26, 0, 22,
+    0x4003bu, 25, 3, 0,
+    0x4003bu, 26, 4, 0,
+    0x50036u, 5, 2, 0, 6,
+    0x200f8u, 27,
+    0x7000cu, 7, 28, 1, 38, 14, 15,
+    0x4007cu, 8, 29, 28,
+    0x50041u, 23, 30, 3, 29,
+    0x4003du, 18, 31, 30,
+    0x7000cu, 7, 32, 1, 38, 16, 17,
+    0x4007cu, 8, 33, 32,
+    0x50041u, 24, 34, 4, 33,
+    0x4003du, 20, 35, 34,
+    0x50056u, 19, 36, 31, 35,
+    0x50057u, 11, 37, 36, 13,
+    0x100fdu,
+    0x10038u,
+};
+
+// libpack-pool-cube.frag（glslangValidator -V --target-env vulkan1.1）：立方体贴图整池 + 采样器整池，
+// 与翻译器的取样链同形（UMin → Bitcast → AccessChain）；FE 真机库件的 fp_tcube_cb0_40000000。
+static const uint32_t libpack_pool_cube_frag_spv[] = {
+    0x07230203u, 0x00010300u, 0x0008000bu, 0x0000002fu, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+    0x0007000fu, 0x00000004u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00000009u, 0x00000011u, 0x00030010u,
+    0x00000004u, 0x00000007u, 0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du,
+    0x00000000u, 0x00030005u, 0x00000009u, 0x0000006fu, 0x00080005u, 0x0000000fu, 0x745f7066u, 0x65627563u,
+    0x3062635fu, 0x3030345fu, 0x30303030u, 0x00000030u, 0x00030005u, 0x00000011u, 0x00000068u, 0x00070005u,
+    0x0000001fu, 0x735f7066u, 0x3062635fu, 0x3030345fu, 0x30303030u, 0x00000030u, 0x00040047u, 0x00000009u,
+    0x0000001eu, 0x00000000u, 0x00040047u, 0x0000000fu, 0x00000021u, 0x00000010u, 0x00040047u, 0x0000000fu,
+    0x00000022u, 0x00000000u, 0x00030047u, 0x00000011u, 0x0000000eu, 0x00040047u, 0x00000011u, 0x0000001eu,
+    0x00000000u, 0x00040047u, 0x0000001fu, 0x00000021u, 0x00000016u, 0x00040047u, 0x0000001fu, 0x00000022u,
+    0x00000000u, 0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u,
+    0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u, 0x00000004u, 0x00040020u, 0x00000008u, 0x00000003u,
+    0x00000007u, 0x0004003bu, 0x00000008u, 0x00000009u, 0x00000003u, 0x00090019u, 0x0000000au, 0x00000006u,
+    0x00000003u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u, 0x00000000u, 0x00040015u, 0x0000000bu,
+    0x00000020u, 0x00000000u, 0x0004002bu, 0x0000000bu, 0x0000000cu, 0x00100000u, 0x0004001cu, 0x0000000du,
+    0x0000000au, 0x0000000cu, 0x00040020u, 0x0000000eu, 0x00000000u, 0x0000000du, 0x0004003bu, 0x0000000eu,
+    0x0000000fu, 0x00000000u, 0x00040020u, 0x00000010u, 0x00000001u, 0x0000000bu, 0x0004003bu, 0x00000010u,
+    0x00000011u, 0x00000001u, 0x0004002bu, 0x0000000bu, 0x00000013u, 0x000fffffu, 0x00040015u, 0x00000016u,
+    0x00000020u, 0x00000001u, 0x00040020u, 0x00000018u, 0x00000000u, 0x0000000au, 0x0002001au, 0x0000001bu,
+    0x0004002bu, 0x0000000bu, 0x0000001cu, 0x00001000u, 0x0004001cu, 0x0000001du, 0x0000001bu, 0x0000001cu,
+    0x00040020u, 0x0000001eu, 0x00000000u, 0x0000001du, 0x0004003bu, 0x0000001eu, 0x0000001fu, 0x00000000u,
+    0x0004002bu, 0x00000016u, 0x00000021u, 0x00000014u, 0x0004002bu, 0x0000000bu, 0x00000023u, 0x00000fffu,
+    0x00040020u, 0x00000026u, 0x00000000u, 0x0000001bu, 0x0003001bu, 0x00000029u, 0x0000000au, 0x00040017u,
+    0x0000002bu, 0x00000006u, 0x00000003u, 0x0004002bu, 0x00000006u, 0x0000002cu, 0x3f000000u, 0x0006002cu,
+    0x0000002bu, 0x0000002du, 0x0000002cu, 0x0000002cu, 0x0000002cu, 0x00050036u, 0x00000002u, 0x00000004u,
+    0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003du, 0x0000000bu, 0x00000012u, 0x00000011u,
+    0x000500c7u, 0x0000000bu, 0x00000014u, 0x00000012u, 0x00000013u, 0x0007000cu, 0x0000000bu, 0x00000015u,
+    0x00000001u, 0x00000026u, 0x00000014u, 0x00000013u, 0x0004007cu, 0x00000016u, 0x00000017u, 0x00000015u,
+    0x00050041u, 0x00000018u, 0x00000019u, 0x0000000fu, 0x00000017u, 0x0004003du, 0x0000000au, 0x0000001au,
+    0x00000019u, 0x0004003du, 0x0000000bu, 0x00000020u, 0x00000011u, 0x000500c2u, 0x0000000bu, 0x00000022u,
+    0x00000020u, 0x00000021u, 0x0007000cu, 0x0000000bu, 0x00000024u, 0x00000001u, 0x00000026u, 0x00000022u,
+    0x00000023u, 0x0004007cu, 0x00000016u, 0x00000025u, 0x00000024u, 0x00050041u, 0x00000026u, 0x00000027u,
+    0x0000001fu, 0x00000025u, 0x0004003du, 0x0000001bu, 0x00000028u, 0x00000027u, 0x00050056u, 0x00000029u,
+    0x0000002au, 0x0000001au, 0x00000028u, 0x00050057u, 0x00000007u, 0x0000002eu, 0x0000002au, 0x0000002du,
+    0x0003003eu, 0x00000009u, 0x0000002eu, 0x000100fdu, 0x00010038u,
+};
+
+// 整池类型泛化：非 2D 整池（立方体 FE 真机库件 fp_tcube_cb0_40000000）也要特化成固定池长；
+//   名字与 SPIR-V 的 Dim / 阴影 / 数组 / 多采样 / 数值类互相对不上时具名拒。
+static void test_cube_pool_arrays(void) {
+    const char *json =
+        "{\"key\":\"1032547698badcfe_b\",\"stage\":\"ps\",\"dm_ctl\":\"1032547698badcfe\",\"bindings\":["
+        "{\"msl_name\":\"fp_tcube_cb0_40000000\",\"kind\":\"tex\",\"reg\":null,\"arg_id\":2},"
+        "{\"msl_name\":\"fp_s_cb0_40000000\",\"kind\":\"?\",\"arg_id\":3}]}";
+    const char *profile = "{\"capabilities\":{\"supportsShaderNonUniformIndexing\":true}}";
+    struct s2a_libpack_gfx gfx = { .profile_json = profile, .profile_bytes = strlen(profile),
+                                   .texture_array_length = 37, .sampler_array_length = 9 };
+    {
+        uint32_t fs[sizeof libpack_pool_cube_frag_spv / 4];
+        memcpy(fs, libpack_pool_cube_frag_spv, sizeof fs);
+        uint8_t *j = NULL; size_t n = 0; char why[192] = "";
+        int rc = c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, json, fs, sizeof fs, &j, &n, why, sizeof why);
+        if (rc) printf("cube pool array: %s\n", why);
+        CHECK(rc == S2A_LIBPACK_HIT && j && has(j, "\"binding\":16,\"count\":37,\"pool\":\"texture\"") &&
+              has(j, "\"binding\":22,\"count\":9,\"pool\":\"sampler\""),
+              "立方体贴图整池 + 采样器整池按实际池长出库");
+        if (j) {
+            struct fd_program out = {0}; memset(&out, 0, sizeof out);
+            if (!nvn_vk_program_parse_graphics(j, n, &out, why, sizeof why)) {
+                int tex = 0, samp = 0;
+                for (int k = 0; k < out.binding_count; k++) {
+                    struct fd_binding *b = &out.bindings[k];
+                    tex += b->pool == 1 && b->binding == 16 && b->count == 37;
+                    samp += b->pool == 2 && b->binding == 22 && b->count == 9;
+                }
+                CHECK(tex == 1 && samp == 1, "立方体池与采样器池进入共用解析器（池长 37 / 9）");
+                const struct fd_image_declaration *d = nvn_vk_image_declaration(&out.stage[1], 0, 16);
+                CHECK(d && d->known && d->dim == 3 /* SpvDimCube */ && d->arrayed == 0 && d->ms == 0 && !d->cls,
+                      "解析器读出立方体浮点贴图声明（dtt → CUBEMAP）");
+            } else CHECK(0, "立方体整池程序解析成功");
+            nvn_vk_program_free(&out);
+        }
+        free(j);
+    }
+    {   // 常量下标池访问（翻译器常量折叠后的 fp_t2d[0] / fp_tcube[0]）：只特化数组长，不走 UMin 链。
+        //   同一份立方体夹具里把两条 OpAccessChain 的下标都改成常量 0（原 UMin 指令留着不用）。
+        uint32_t fs[sizeof libpack_pool_cube_frag_spv / 4];
+        memcpy(fs, libpack_pool_cube_frag_spv, sizeof fs);
+        uint32_t const_id = 0; int chains = 0;
+        for (size_t i = 5; i < sizeof fs / 4; i += fs[i] >> 16) {
+            uint32_t op = fs[i] & 65535, c = fs[i] >> 16;
+            if (op == SpvOpConstant && c == 4 && fs[i + 1] == 22 && fs[i + 3] == 20) {
+                fs[i + 3] = 0; const_id = fs[i + 2];
+            }
+        }
+        CHECK(const_id != 0, "fixture carries the int constant used for constant-index rewriting");
+        for (size_t i = 5; i < sizeof fs / 4; i += fs[i] >> 16) {
+            if ((fs[i] & 65535) == SpvOpAccessChain && (fs[i] >> 16) == 5 &&
+                (fs[i + 3] == 15 || fs[i + 3] == 31)) { fs[i + 4] = const_id; chains++; }
+        }
+        CHECK(chains == 2, "both pool access chains were rewritten to constant 0");
+        uint8_t *j = NULL; size_t n = 0; char why[192] = "";
+        int rc = c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, json, fs, sizeof fs, &j, &n, why, sizeof why);
+        if (rc) printf("constant-index pool array: %s\n", why);
+        CHECK(rc == S2A_LIBPACK_HIT && j && has(j, "\"binding\":16,\"count\":37,\"pool\":\"texture\"") &&
+              has(j, "\"binding\":22,\"count\":9,\"pool\":\"sampler\""),
+              "常量下标池访问也按池长特化（立方体整池 + 采样器整池）");
+        free(j);
+    }
+    {   // 负控：常量下标超出本次特化池长（37）→ 拒，不生成越界访问
+        uint32_t fs[sizeof libpack_pool_cube_frag_spv / 4];
+        memcpy(fs, libpack_pool_cube_frag_spv, sizeof fs);
+        uint32_t const_id = 0;
+        for (size_t i = 5; i < sizeof fs / 4; i += fs[i] >> 16)
+            if ((fs[i] & 65535) == SpvOpConstant && (fs[i] >> 16) == 4 && fs[i + 1] == 22 && fs[i + 3] == 20) {
+                fs[i + 3] = 50; const_id = fs[i + 2];
+            }
+        for (size_t i = 5; const_id && i < sizeof fs / 4; i += fs[i] >> 16)
+            if ((fs[i] & 65535) == SpvOpAccessChain && (fs[i] >> 16) == 5 && (fs[i + 3] == 15 || fs[i + 3] == 31))
+                fs[i + 4] = const_id;
+        uint8_t *j = NULL; size_t n = 0; char why[192] = "";
+        int rc = c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, json, fs, sizeof fs, &j, &n, why, sizeof why);
+        CHECK(rc == S2A_LIBPACK_REJECT && !j, "常量下标超出池长 → 拒");
+        free(j);
+    }
+    {   // 负控：名字说 3D、SPIR-V 是 Cube → 拒（防名字与声明错配后按错目标建池）
+        const char *bad =
+            "{\"key\":\"1032547698badcfe_b\",\"stage\":\"ps\",\"dm_ctl\":\"1032547698badcfe\",\"bindings\":["
+            "{\"msl_name\":\"fp_t3d_cb0_40000000\",\"kind\":\"tex\",\"reg\":null,\"arg_id\":2},"
+            "{\"msl_name\":\"fp_s_cb0_40000000\",\"kind\":\"?\",\"arg_id\":3}]}";
+        uint32_t fs[sizeof libpack_pool_cube_frag_spv / 4];
+        memcpy(fs, libpack_pool_cube_frag_spv, sizeof fs);
+        uint8_t *j = NULL; size_t n = 0; char why[192] = "";
+        int rc = c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, bad, fs, sizeof fs, &j, &n, why, sizeof why);
+        CHECK(rc == S2A_LIBPACK_REJECT && !j, "名字与 SPIR-V 的贴图维度不符 → 拒");
+        free(j);
+    }
+}
+
+static void test_pool_arrays(void) {
+    const char *json =
+        "{\"key\":\"1032547698badcfe_b\",\"stage\":\"ps\",\"dm_ctl\":\"1032547698badcfe\",\"bindings\":["
+        "{\"msl_name\":\"fp_t2d_cb0_40000000\",\"kind\":\"tex\",\"reg\":null,\"arg_id\":2},"
+        "{\"msl_name\":\"fp_s_cb0_40000000\",\"kind\":\"?\",\"arg_id\":3},"
+        "{\"msl_name\":\"fp_s2a_pmark\",\"kind\":\"pmark\",\"arg_id\":5}]}";   // 整池贴图已读标记（Dsh.cs Reflect pmark）
+    const char *profile = "{\"capabilities\":{\"supportsShaderNonUniformIndexing\":true}}";
+    int pool_used = 0;
+    struct s2a_libpack_gfx gfx = { .profile_json = profile, .profile_bytes = strlen(profile), .uses_pool_arrays = &pool_used };
+    for (int mode = 0; mode < 8; mode++) {
+        uint32_t fs[sizeof pool_fs / 4]; memcpy(fs, pool_fs, sizeof fs);
+        gfx.texture_array_length = mode == 1 ? 0 : mode == 2 ? 65535 : 37;
+        gfx.sampler_array_length = mode == 6 ? 4097 : 9;
+        gfx.profile_bytes = mode == 3 ? 0 : strlen(profile);
+        for (size_t i = 5; i < sizeof fs / 4; i += fs[i] >> 16) {
+            if (mode == 7 && (fs[i] & 65535) == SpvOpConstant && fs[i+3] == 1048575) fs[i+3]--;
+            if (mode == 4 && (fs[i] & 65535) == SpvOpExtInst) fs[i+4] = 41; // UMax 不能当 UMin
+            if (mode == 5 && (fs[i] & 65535) == SpvOpDecorate && fs[i+2] == SpvDecorationBinding && fs[i+3] == 22)
+                fs[i+3] = 28;
+        }
+        uint8_t *j = NULL; size_t n = 0; char why[192] = "";
+        int rc = c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, json, fs, sizeof fs, &j, &n, why, sizeof why);
+        if (mode) {
+            CHECK(rc == S2A_LIBPACK_REJECT && !j, "池长、能力、上下限或绑定无法证明时拒绝整池版");
+        } else {
+            if (rc) printf("pool array: %s\n", why);
+            CHECK(rc == S2A_LIBPACK_HIT && j && pool_used, "图形库直接采用成对的整池数组");
+            struct fd_program out = {0};
+            if (j) {
+                CHECK(!nvn_vk_program_parse_graphics(j, n, &out, why, sizeof why), "整池数组进入共用解析器");
+                int tex = 0, samp = 0;
+                for (int k = 0; k < out.binding_count; k++) {
+                    struct fd_binding *b = &out.bindings[k];
+                    tex += b->pool == 1 && b->binding == 16 && b->count == 37;
+                    samp += b->pool == 2 && b->binding == 22 && b->count == 9;
+                }
+                CHECK(tex == 1 && samp == 1, "整池数组按实际池长建两种描述符");
+                int pmark = 0;   // 已读标记：kind 5（nvk_shader.c → NVN_RB_PMARK）、片元、单个描述符、绑定号 = arg_id 5 × 6 + 阶段号 4 = 34
+                for (int k = 0; k < out.binding_count; k++)
+                    pmark += out.bindings[k].kind == 5 && out.bindings[k].binding == 34 && out.bindings[k].count == 1 && !strcmp(out.bindings[k].stage, "fs");
+                CHECK(pmark == 1, "出库片元的 pmark 成员转成一条 poolMark（kind 5、fs、绑定 34、count 1）");
+                const uint32_t *p = (const uint32_t *)out.stage[1].spirv;
+                uint32_t val[64] = {0}; int arrays = 0, clamps = 0, marks = 0;
+                for (size_t i = 5; i < out.stage[1].spirv_bytes/4; i += p[i] >> 16) {
+                    unsigned op = p[i] & 65535;
+                    if (op == SpvOpConstant && p[i+2] < 64) val[p[i+2]] = p[i+3];
+                    if (op == SpvOpTypeArray && p[i+3] < 64) arrays += val[p[i+3]] == (arrays ? 9u : 37u);
+                    if (op == SpvOpExtInst && p[i+5] < 64 && p[i+6] < 64)
+                        clamps += val[p[i+5]] == (clamps ? 4096u : 1048576u) && val[p[i+6]] == (clamps ? 8u : 36u);
+                    if (op == SpvOpDecorate && p[i+2] == SpvDecorationNonUniform) marks++;
+                }
+                CHECK(arrays == 2 && clamps == 2 && marks == 5, "数组长、UMin 独立特化，指针、加载和组合值都标记 NonUniform");
+                nvn_vk_program_free(&out);
+            }
+        }
+        free(j);
+    }
+}
+
+// 一段里两种贴图整池（2D + 2D 数组）+ 采样器整池：翻译器按贴图类型各出一个整池数组，宿主按声明类型各建池表。
+//   mode 0 出库：两条贴图池绑定 + 一条采样器池绑定，三个数组长各自特化，4 次取 + 2 次组合 = 10 个 NonUniform；
+//   mode 1 反射里同种贴图池出现两次 → 拒；mode 2 .spv 里 2D 数组那池的图像类型改成非数组（与名字不符）→ 拒
+static void test_multi_pool_arrays(void) {
+    const char *profile = "{\"capabilities\":{\"supportsShaderNonUniformIndexing\":true}}";
+    int pool_used = 0;
+    struct s2a_libpack_gfx gfx = { .profile_json = profile, .profile_bytes = strlen(profile), .uses_pool_arrays = &pool_used,
+                                   .texture_array_length = 37, .sampler_array_length = 9 };
+    for (int mode = 0; mode < 3; mode++) {
+        char json[640];
+        snprintf(json, sizeof json,
+                 "{\"key\":\"1032547698badcfe_b\",\"stage\":\"ps\",\"dm_ctl\":\"1032547698badcfe\",\"bindings\":["
+                 "{\"msl_name\":\"fp_t2d_cb0_40000000\",\"kind\":\"tex\",\"reg\":null,\"arg_id\":2},"
+                 "{\"msl_name\":\"fp_s_cb0_40000000\",\"kind\":\"?\",\"arg_id\":3},"
+                 "{\"msl_name\":\"%s\",\"kind\":\"tex\",\"reg\":null,\"arg_id\":4}]}",
+                 mode == 1 ? "fp_t2d_cb0_40000000" : "fp_t2da_cb0_40000000");
+        uint32_t fs[sizeof libpack_pool2_frag_spv / 4]; memcpy(fs, libpack_pool2_frag_spv, sizeof fs);
+        for (size_t i = 5; mode == 2 && i < sizeof fs / 4; i += fs[i] >> 16)
+            if ((fs[i] & 65535) == SpvOpTypeImage && fs[i+5]) fs[i+5] = 0;
+        uint8_t *j = NULL; size_t n = 0; char why[192] = "";
+        pool_used = 0;
+        int rc = c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, json, fs, sizeof fs, &j, &n, why, sizeof why);
+        if (mode) {
+            CHECK(rc == S2A_LIBPACK_REJECT && !j, mode == 1 ? "同种贴图整池在反射里出现两次 → 拒" : "贴图整池的图像类型与名字不符 → 拒");
+        } else {
+            if (rc) printf("multi pool array: %s\n", why);
+            CHECK(rc == S2A_LIBPACK_HIT && j && pool_used, "2D + 2D 数组两种贴图整池与采样器整池同段出库");
+            struct fd_program out = {0};
+            if (j && !nvn_vk_program_parse_graphics(j, n, &out, why, sizeof why)) {
+                int t16 = 0, t28 = 0, samp = 0;
+                for (int k = 0; k < out.binding_count; k++) {
+                    struct fd_binding *b = &out.bindings[k];
+                    t16 += b->pool == 1 && b->binding == 16 && b->count == 37;
+                    t28 += b->pool == 1 && b->binding == 28 && b->count == 37;
+                    samp += b->pool == 2 && b->binding == 22 && b->count == 9;
+                }
+                CHECK(t16 == 1 && t28 == 1 && samp == 1, "两条贴图池绑定（16 / 28，池长 37）+ 一条采样器池绑定（22，池长 9）");
+                const uint32_t *p = (const uint32_t *)out.stage[1].spirv;
+                size_t pn = out.stage[1].spirv_bytes / 4;
+                int arrays37 = 0, arrays9 = 0, marks = 0, big = 0;
+                for (size_t i = 5; i < pn; i += p[i] >> 16) {
+                    unsigned op = p[i] & 65535;
+                    if (op == SpvOpTypeArray)
+                        for (size_t q = 5; q < pn; q += p[q] >> 16)
+                            if ((p[q] & 65535) == SpvOpConstant && p[q+2] == p[i+3]) {
+                                arrays37 += p[q+3] == 37; arrays9 += p[q+3] == 9; big += p[q+3] >= 4096;
+                            }
+                    if (op == SpvOpDecorate && p[i+2] == SpvDecorationNonUniform) marks++;
+                }
+                CHECK(arrays37 == 2 && arrays9 == 1 && !big && marks == 10, "三个整池数组长各自特化（37 / 37 / 9），4 次取 + 2 次组合标 NonUniform");
+                nvn_vk_program_free(&out);
+            } else {
+                CHECK(0, "多整池程序进入共用解析器");
+            }
+        }
+        free(j);
+    }
+}
+
+
+#include "libpack_pool_comp_spv.h"
+
+// 计算阶段整池数组：lp_pool_half 原先只认图形阶段，计算取库也把池长传 0，预编计算程序凡带整池数组整份拒收起。
+static void test_compute_pool_arrays(const char *tmpl) {
+    char saved_dir[sizeof g_dir]; memcpy(saved_dir, g_dir, sizeof g_dir);
+    const char *json =
+        "{\"key\":\"a1a2a3a4a5a6a7a8_b\",\"stage\":\"cs\",\"dm_ctl\":\"a1a2a3a4a5a6a7a8\",\"bindings\":["
+        "{\"msl_name\":\"cp_s0\",\"kind\":\"sbuf\",\"index\":0,\"reg\":0,\"rw\":true,\"arg_id\":0},"
+        "{\"msl_name\":\"cp_t2d_cb0_40000000\",\"kind\":\"tex\",\"arg_id\":1},"
+        "{\"msl_name\":\"cp_s_cb0_40000000\",\"kind\":\"?\",\"arg_id\":2}]}";
+    const uint8_t key[8] = { 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8 };
+    snprintf(g_dir, sizeof g_dir, "%s/cpool", tmpl);
+    CHECK(mkdir(g_dir, 0700) == 0, "create compute pool pack directory");
+    size_t sizes[2] = { strlen(json), sizeof libpack_pool_comp_spv };
+    const uint8_t *payloads[2] = { (const uint8_t *)json, (const uint8_t *)libpack_pool_comp_spv };
+    struct trec records[2] = {
+        { .key = 0xa1a2a3a4a5a6a7a8, .kind = 1, .len = (uint32_t)sizes[0] },
+        { .key = 0xa1a2a3a4a5a6a7a8, .kind = 52, .len = (uint32_t)sizes[1] },
+    };
+    CHECK(mk_pack(records, 2, payloads, sizes, 1) == 0, "compute pool pack written");
+    struct s2a_libpack *pl = NULL;
+    CHECK(s2a_libpack_open(&pl, g_dir) == 1 && pl, "open compute pool pack");
+    const char *profile = "{\"capabilities\":{\"supportsShaderNonUniformIndexing\":true}}";
+    struct s2a_libpack_gfx gfx = { .profile_json = profile, .profile_bytes = strlen(profile),
+                                   .texture_array_length = 37, .sampler_array_length = 9 };
+    uint8_t *j = NULL; size_t jl = 0; char why[192] = ""; int reason = -1;
+    int rc = pl ? s2a_libpack_compute_v1(pl, key, 1, "h", "c", 32768, &gfx, &j, &jl, why, sizeof why, &reason) : -1;
+    if (rc) printf("compute pool array: rc=%d %s\n", rc, why);
+    CHECK(rc == 0 && j && has(j, "\"binding\":11,\"count\":37,\"pool\":\"texture\"")
+          && has(j, "\"binding\":17,\"count\":9,\"pool\":\"sampler\"") && reason == S2A_LIBPACK_WHY_NONE,
+          "计算整池数组按实际池长合成 v2 程序");
+    if (j && rc == 0) {
+        static struct nvn_vk_compute_program cp; char pw[192] = "";
+        int prc = nvn_vk_program_parse_compute(j, jl, &cp, pw, sizeof pw);
+        if (prc) printf("compute pool parse: %s\n", pw);
+        CHECK(prc == 0, "计算整池数组过 nvn_vk_program_parse_compute");
+        if (!prc) {
+            int spawned = 0, tplay = 0, samp = 0;
+            for (int i = 0; i < cp.binding_count; i++) {
+                const struct fd_binding *b = &cp.bindings[i];
+                spawned += b->binding == 5 && b->kind == 1;
+                tplay += b->binding == 11 && b->kind == 2 && b->pool == 1 && b->count == 37 && b->stage_idx == 5;
+                samp += b->binding == 17 && b->kind == 2 && b->pool == 2 && b->count == 9 && b->stage_idx == 5;
+            }
+            CHECK(spawned == 1 && tplay == 1 && samp == 1, "存储缓冲 + 贴图池 37 + 采样器池 9（阶段 cs）");
+        }
+        nvn_vk_program_free_compute(&cp);
+    }
+    free(j); j = NULL;
+    // 负控：计算池长为 0（取库调用方没接到池容量）→ 拒，不按空池假装命中
+    struct s2a_libpack_gfx nopool = gfx;
+    nopool.texture_array_length = 0;
+    rc = pl ? s2a_libpack_compute_v1(pl, key, 1, "h", "c", 32768, &nopool, &j, &jl, why, sizeof why, &reason) : -1;
+    CHECK(rc == S2A_LIBPACK_REJECT && !j && strstr(why, "invalid pool length"),
+          "计算池长未知（0）→ REJECT");
+    free(j); s2a_libpack_close(pl);
+    char path[400]; snprintf(path, sizeof path, "%s/lib.idx", g_dir); unlink(path);
+    snprintf(path, sizeof path, "%s/lib.000.pak", g_dir); unlink(path); rmdir(g_dir);
+    memcpy(g_dir, saved_dir, sizeof g_dir);
 }
 
 int main(void) {
@@ -702,11 +1150,19 @@ int main(void) {
     // 同字采样器仍是 v1；有真类型/来源/声明证明的独立采样器才是 v2。
     enum { SAME_WORD, UNKNOWN_HANDLE, SEPARATE_C2, TYPE_2, MISSING_HALF, DUP_HALF, WRONG_HALF_SLOT,
            WRONG_SET, WRONG_BINDING, DESCRIPTOR_ARRAY, EXTRA_SAMPLER, SKIPPED_KIND,
-           SUPPORT_FROM_SPV, SUPPORT_LISTED, SUPPORT_WRONG_OWNER, MIXED_V2, MIXED_V2_WRONG_SET, MIXED_V1, SUPPORT_ON_IMAGE, UNNAMED_SUPPORT_UBO, NAMED_SUPPORT_IMAGE, SEP_CASES };
+           SUPPORT_FROM_SPV, SUPPORT_LISTED, SUPPORT_WRONG_OWNER, MIXED_V2, MIXED_V2_WRONG_SET, MIXED_V1, SUPPORT_ON_IMAGE, UNNAMED_SUPPORT_UBO, NAMED_SUPPORT_IMAGE,
+           C2_UBO, C2_UBO_WRONG_OFF, C2_UBO_NO_SID, C2_UBO_WRONG_REG, SEP_CASES };
     for (int variant = SAME_WORD; variant < SEP_CASES; variant++) {
         char reflection[1024];
         snprintf(reflection, sizeof reflection, "%s", (variant == SAME_WORD || variant == MIXED_V1) ? PS_SAMPTEX_JSON :
                  variant == UNKNOWN_HANDLE ? PS_SEPSAMP_JSON : PS_SEPSAMP_C2_JSON);
+        if (variant >= C2_UBO) {
+            snprintf(reflection, sizeof reflection, "%s", PS_C2UBO_JSON);
+            char *half = strstr(reflection, "\"kind\":\"samp_ubo\"");
+            if (variant == C2_UBO_WRONG_OFF) strstr(half, "\"off\":4")[6] = '8';            // 与名字里的字 1 不符
+            else if (variant == C2_UBO_NO_SID) memcpy(strstr(half, "\"sid\""), "\"sxd\"", 5);   // 没有 sid：与名字里的类型 2 不符
+            else if (variant == C2_UBO_WRONG_REG) strstr(half, "\"reg\":7")[6] = '6';       // 与名字里的 c10 不符
+        }
         uint32_t mutated[sizeof libpack_frag_spv / sizeof(uint32_t)];
         const uint8_t *fragment = libpack_frag_spv;
         size_t fragment_bytes = sizeof libpack_frag_spv;
@@ -815,7 +1271,25 @@ int main(void) {
         memcpy(keys[0], kv, 8); memcpy(keys[1], kp, 8);
         CHECK(s2a_libpack_open(&slp, g_dir) == 1 && slp, "open separate-sampler pack");
         int rc = slp ? s2a_libpack_program_v1(slp, keys, 3, NULL, 1, "h", "c", &j, &jl, w, sizeof w) : -1;
-        if (variant == SEPARATE_C2 || variant == SUPPORT_FROM_SPV || variant == SUPPORT_LISTED) {
+        if (variant == C2_UBO) {
+            // 手算期望：slot 90 + sampler{source:ubo, handle{slot 7, offset 4, sid}}；解析后分离贴图槽 128、采样器来源 UBO 槽 7 +4、sid
+            CHECK(rc == 0 && j && has(j, "\"binding\":10,\"slot\":90,\"sampler\":{\"source\":\"ubo\",\"handle\":{\"slot\":7,\"offset\":4,\"sid\":true}}"),
+                  "c2 texture + UBO sampler id → slot 90 and a ubo sampler on slot 7 +4 (sid)");
+            struct fd_program parsed = {0}; char why[192] = "";
+            int parsed_rc = j ? nvn_vk_program_parse_graphics(j, jl, &parsed, why, sizeof why) : -1;
+            const struct fd_binding *t10 = NULL; int halves = 0;
+            for (int i = 0; i < parsed.binding_count; i++) { if (parsed.bindings[i].binding == 10) t10 = &parsed.bindings[i]; halves += parsed.bindings[i].binding == 22; }
+            if (parsed_rc) fprintf(stderr, "c2 + UBO sampler parse: %s\n", why);
+            CHECK(parsed_rc == 0 && t10 && t10->kind == 2 && t10->tex_slot == 128 && t10->samp_slot == -1 && !t10->tex_ubo &&
+                  t10->samp_src == FD_SAMP_UBO && t10->samp_u.slot == 7 && t10->samp_u.offset == 4 && t10->samp_u.sid == 1 && !t10->samp_u.pair && !halves,
+                  "c2 + UBO sampler parses to separate texture slot 128 with the sampler from UBO 7 +4 (sid)");
+            nvn_vk_program_free(&parsed);
+        } else if (variant > C2_UBO) {
+            if (rc != S2A_LIBPACK_REJECT || j || !strstr(w, "no consumable guest source"))
+                fprintf(stderr, "c2 + UBO sampler variant %d returned %d: %s\n", variant, rc, w);
+            CHECK(rc == S2A_LIBPACK_REJECT && !j && strstr(w, "no consumable guest source"),
+                  "a c2 + UBO sampler half that disagrees with the handle name (offset / sid / slot) is not bound");
+        } else if (variant == SEPARATE_C2 || variant == SUPPORT_FROM_SPV || variant == SUPPORT_LISTED) {
             struct fd_program parsed = {0}; char why[192] = "";
             CHECK(rc == 0 && j && has(j, "\"schema\":\"s2a-direct-program-v2\""),
                   "type-1 c2 separate sampler produces a v2 program");
@@ -931,6 +1405,62 @@ int main(void) {
             CHECK(parsed_rc == 0 && texture == 1 && support == 1,
                   variant == SUPPORT_LISTED ? "compute v2 explicit support is emitted once" :
                            "compute v2 unlisted support is recovered from SPIR-V");
+            if (!parsed_rc) nvn_vk_program_free_compute(&parsed);
+        }
+        free(j); s2a_libpack_close(cl);
+        char path[400]; snprintf(path, sizeof path, "%s/lib.idx", g_dir); unlink(path);
+        snprintf(path, sizeof path, "%s/lib.000.pak", g_dir); unlink(path); rmdir(g_dir);
+        snprintf(g_dir, sizeof g_dir, "%s", tmpl);
+    }
+
+    // 计算段声明了 cp_c0（绑定 35）、_b.json 没列：入口静态不用 → 不进布局、照常出库；入口用到 → 仍拒。
+    //   v1（反射只列图像）、v2（反射列分离采样器）两条路各核一遍
+    for (int c = 0; c < 4; c++) {
+        const int used = c & 1, v2 = c >> 1;
+        const uint8_t key[8] = { 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7 };
+        char reflection[512];
+        snprintf(reflection, sizeof reflection,
+                 "{\"key\":\"c0c1c2c3c4c5c6c7_b\",\"stage\":\"cs\",\"dm_ctl\":\"c0c1c2c3c4c5c6c7\",\"bindings\":["
+                 "%s{\"msl_name\":\"cp_i0\",\"kind\":\"img\",\"reg\":0,\"arg_id\":4}]}",
+                 v2 ? "{\"msl_name\":\"cp_t_cb196610_1056805A\",\"kind\":\"tex\",\"reg\":128,\"arg_id\":1},"
+                      "{\"msl_name\":\"cp_t_cb196610_1056805ASmplr\",\"kind\":\"samp\",\"reg\":0,\"arg_id\":2}," : "");
+        // v1 用只写图像的着色器；v2 用带分离采样器的着色器（反射列分离采样器才走 v2）
+        const uint32_t *spv = v2 ? (used ? libpack_c0_used_comp_spv : libpack_c0_idle_comp_spv)
+                                 : (used ? libpack_c0img_used_comp_spv : libpack_c0img_idle_comp_spv);
+        size_t spv_size = v2 ? (used ? sizeof libpack_c0_used_comp_spv : sizeof libpack_c0_idle_comp_spv)
+                             : (used ? sizeof libpack_c0img_used_comp_spv : sizeof libpack_c0img_idle_comp_spv);
+        snprintf(g_dir, sizeof g_dir, "%s/c0cs%d", tmpl, c);
+        CHECK(mkdir(g_dir, 0700) == 0, "create compute c0 pack directory");
+        size_t sizes[2] = { strlen(reflection), spv_size };
+        const uint8_t *payloads[2] = { (const uint8_t *)reflection, (const uint8_t *)spv };
+        struct trec records[2] = {
+            { .key = 0xc0c1c2c3c4c5c6c7, .kind = 1, .len = (uint32_t)sizes[0] },
+            { .key = 0xc0c1c2c3c4c5c6c7, .kind = 52, .len = (uint32_t)sizes[1] },
+        };
+        CHECK(mk_pack(records, 2, payloads, sizes, 1) == 0, "compute c0 pack written");
+        struct s2a_libpack *cl = NULL;
+        CHECK(s2a_libpack_open(&cl, g_dir) == 1 && cl, "open compute c0 pack");
+        uint8_t *j = NULL; size_t jl = 0; char why[192] = "";
+        int c0_why = -1;
+        int rc = cl ? s2a_libpack_compute_v1(cl, key, 1, "h", "c", 32768, NULL, &j, &jl, why, sizeof why, &c0_why) : -1;
+        if (used) {
+            if (rc != S2A_LIBPACK_REJECT) fprintf(stderr, "c0 used case %d returned %d: %s\n", c, rc, why);
+            CHECK(rc == S2A_LIBPACK_REJECT && !j && strstr(why, "binding 35 has no"),
+                  v2 ? "compute v2: cp_c0 the entry reads but reflection omits is still rejected" :
+                       "compute v1: cp_c0 the entry reads but reflection omits is still rejected");
+        } else {
+            static struct nvn_vk_compute_program parsed;
+            int parsed_rc = rc == 0 && j ? nvn_vk_program_parse_compute(j, jl, &parsed, why, sizeof why) : -1;
+            int b35 = 0, b29 = 0;
+            for (int i = 0; !parsed_rc && i < parsed.binding_count; i++) {
+                b35 += parsed.bindings[i].binding == 35;
+                b29 += parsed.bindings[i].binding == 29;
+            }
+            if (rc || parsed_rc) fprintf(stderr, "c0 idle case %d returned %d / parse %d: %s\n", c, rc, parsed_rc, why);
+            CHECK(rc == 0 && parsed_rc == 0 && b29 == 1 && !b35 &&
+                  has(j, v2 ? "\"schema\":\"s2a-direct-program-v2\"" : "\"schema\":\"s2a-direct-program-v1\""),
+                  v2 ? "compute v2: unused cp_c0 absent from reflection is left out of the layout" :
+                       "compute v1: unused cp_c0 absent from reflection is left out of the layout");
             if (!parsed_rc) nvn_vk_program_free_compute(&parsed);
         }
         free(j); s2a_libpack_close(cl);
@@ -1499,6 +2029,10 @@ int main(void) {
     {
         snprintf(g_dir, sizeof g_dir, "%s/c0", tmpl);
         CHECK(mkdir(g_dir, 0700) == 0, "create graphics c0 pack directory");
+        test_pool_arrays();
+    test_cube_pool_arrays();
+    test_multi_pool_arrays();
+    test_compute_pool_arrays(tmpl);
         static const char *PS_C0_FMT =
             "{\"key\":\"1032547698badcfe_b\",\"stage\":\"ps\",\"dm_ctl\":\"1032547698badcfe\",\"bindings\":["
             "{\"msl_name\":\"fp_c%u\",\"kind\":\"drvcb\",\"bank\":%u,\"arg_id\":%u}]}";
@@ -1555,7 +2089,9 @@ int main(void) {
                     memcpy(fs + words, extra, sizeof extra); words += 11; fs[3] = 27;
                 }
                 if (mode == UNHANDLED && op == SpvOpLoad) {
-                    uint32_t other[] = {4u << 16 | SpvOpNot, 10, fs[3]++, 23};
+                    // 语法表不认的操作码（保留号 0xffff）：证明整份放弃、照常拷贝。原先用 OpNot 当例子，
+                    //   12-15 纯取值运算整类进了语法表（libpack_fout.h），OpNot 取值不影响读集，不再算不认得。
+                    uint32_t other[] = {4u << 16 | 0xffffu, 10, fs[3]++, 23};
                     memcpy(fs + words, other, sizeof other); words += 4;
                 }
             }
@@ -1626,7 +2162,23 @@ int main(void) {
         if (!(rc == -1 && !j && strstr(w, "not a set 0 Uniform Block"))) printf("  fs drvcb bank 2 wrong binding: rc=%d why=%s\n", rc, w);
         CHECK(rc == -1 && !j && strstr(w, "not a set 0 Uniform Block"), "graphics c2 at a binding the .spv does not declare → REJECT");
         free(j); j = NULL;
-        // 负控：异 bank
+        // 图形推常量槽（fp_c24，bank 24）：同一 .spv 绑定 22 → slot 24；解析后 slot 24（layout_ent → NVN_RB_PUSH reg 0）
+        snprintf(ps, sizeof ps, PS_C0_FMT, 24u, 24u, 3u);
+        w[0] = 0;
+        rc = c0_program(NULL, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, ps, libpack_c0_frag_spv, sizeof libpack_c0_frag_spv, &j, &jl, w, sizeof w);
+        if (rc != 0) printf("  fs push bank 24: rc=%d why=%s\n", rc, w);
+        CHECK(rc == 0 && has(j, "\"kind\":\"uniform\",\"stage\":\"fs\",\"set\":0,\"binding\":22,\"slot\":24}"), "graphics fs drvcb bank 24 → uniform binding 22 slot 24");
+        if (j) {
+            struct fd_program prog; char pw[192] = ""; memset(&prog, 0, sizeof prog);
+            int okp = 0;
+            if (nvn_vk_program_parse_graphics(j, jl, &prog, pw, sizeof pw) == 0)
+                for (int i = 0; i < prog.binding_count; i++)
+                    if (prog.bindings[i].binding == 22 && prog.bindings[i].kind == 0 && prog.bindings[i].slot == 24 && !prog.bindings[i].is_support) okp = 1;
+            CHECK(okp, "parsed push binding: uniform, slot 24 (→ NVN_RB_PUSH), not support");
+            nvn_vk_program_free(&prog);
+        }
+        free(j); j = NULL;
+        // 负控：异 bank（3 与 32 都不在图形常量槽范围）
         {
             unsigned bank = 3;
             snprintf(ps, sizeof ps, PS_C0_FMT, bank, bank, 3u);
@@ -2062,6 +2614,75 @@ int main(void) {
         snprintf(g_dir, sizeof g_dir, "%s", tmpl);
     }
 
+    {   // 顶点输入类型闸：SPIR-V 输入类型与本笔顶点格式数值类不一致 → 拒收退回现编（Vulkan 未定义行为）
+        snprintf(g_dir, sizeof g_dir, "%s/vstypes", tmpl);
+        CHECK(mkdir(g_dir, 0700) == 0, "create vs input type pack directory");
+        uint8_t *j = NULL; size_t jl = 0; char w[192] = "";
+        struct s2a_libpack_gfx gfx = { .attr_types_valid = 1 };
+        // 夹具 VS 的 location 1 / 3 是 vec4 float：全 Float 放行
+        CHECK(c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, PS_JSON, libpack_frag_spv, sizeof libpack_frag_spv, &j, &jl, w, sizeof w) == S2A_LIBPACK_HIT && j,
+              "vs input types: all Float formats accept float SPIR-V inputs");
+        free(j); j = NULL; w[0] = 0;
+        gfx.attr_types = 1ull << (2 * 1);   // location 1 = Uint
+        int rc = c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, PS_JSON, libpack_frag_spv, sizeof libpack_frag_spv, &j, &jl, w, sizeof w);
+        CHECK(rc == S2A_LIBPACK_REJECT && !j && strstr(w, "vertex_input_type") && strstr(w, "location 1") && strstr(w, "float") && strstr(w, "uint"),
+              "vs input types: Uint format vs float input → reject naming location and both classes");
+        j = NULL; w[0] = 0;
+        gfx.attr_types = 2ull << (2 * 3);   // location 3 = Sint
+        rc = c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, PS_JSON, libpack_frag_spv, sizeof libpack_frag_spv, &j, &jl, w, sizeof w);
+        CHECK(rc == S2A_LIBPACK_REJECT && !j && strstr(w, "location 3") && strstr(w, "sint"),
+              "vs input types: Sint format vs float input → reject naming location 3 and sint");
+        j = NULL; w[0] = 0;
+        gfx.attr_types = (1ull << (2 * 1)) | (2ull << (2 * 3)); gfx.attr_types_valid = 0;
+        rc = c0_program(&gfx, VS_JSON, libpack_vert_spv, sizeof libpack_vert_spv, PS_JSON, libpack_frag_spv, sizeof libpack_frag_spv, &j, &jl, w, sizeof w);
+        CHECK(rc == S2A_LIBPACK_HIT && j, "vs input types: no attr_types_valid → check skipped");
+        free(j);
+        char p[400];
+        snprintf(p, sizeof p, "%s/lib.idx", g_dir); unlink(p);
+        snprintf(p, sizeof p, "%s/lib.000.pak", g_dir); unlink(p);
+        rmdir(g_dir);
+        snprintf(g_dir, sizeof g_dir, "%s", tmpl);
+    }
+    {   // 顶点输入类型闸的正例：SPIR-V 声明 uvec4 location 0，绑定格式也是 Uint 时放行；同一模块按 Float 绑定则拒收
+        snprintf(g_dir, sizeof g_dir, "%s/vsuint", tmpl);
+        CHECK(mkdir(g_dir, 0700) == 0, "create vs uint input pack directory");
+        static const uint32_t vs_uint_input[] = {
+            0x07230203u, 0x00010300u, 0, 9, 0,
+            0x00020011u, 1u,                                   // OpCapability Shader
+            0x0003000eu, 0u, 1u,                               // OpMemoryModel Logical GLSL450
+            0x0006000fu, 1u, 7u, 0x6e69616du, 0u, 6u,          // OpEntryPoint Vertex %7 "main" %6
+            0x00040005u, 7u, 0x6e69616du, 0u,                  // OpName %7 "main"
+            0x00040047u, 6u, 30u, 0u,                          // OpDecorate %6 Location 0
+            0x00020013u, 1u,                                   // OpTypeVoid %1
+            0x00030021u, 2u, 1u,                               // OpTypeFunction %2 %1
+            0x00040015u, 3u, 32u, 0u,                          // OpTypeInt %3 32 0
+            0x00040017u, 4u, 3u, 4u,                           // OpTypeVector %4 %3 4
+            0x00040020u, 5u, 1u, 4u,                           // OpTypePointer %5 Input %4
+            0x0004003bu, 5u, 6u, 1u,                           // OpVariable %5 %6 Input
+            0x00050036u, 1u, 7u, 0u, 2u,                       // OpFunction %1 %7 None %2
+            0x000200f8u, 8u,                                   // OpLabel %8
+            0x000100fdu,                                       // OpReturn
+            0x00010038u,                                       // OpFunctionEnd
+        };
+        const char *vs_uint_json =
+            "{\"key\":\"0123456789abcdef_b\",\"stage\":\"vs\",\"dm_ctl\":\"0123456789abcdef\",\"bindings\":[],"
+            "\"vertex_inputs\":[{\"location\":0}]}";
+        uint8_t *j = NULL; size_t jl = 0; char w[192] = "";
+        struct s2a_libpack_gfx gfx = { .attr_types_valid = 1, .attr_types = 1ull };
+        CHECK(c0_program(&gfx, vs_uint_json, vs_uint_input, sizeof vs_uint_input, PS_JSON, libpack_frag_spv, sizeof libpack_frag_spv, &j, &jl, w, sizeof w) == S2A_LIBPACK_HIT && j,
+              "vs input types: Uint format accepts uvec4 input");
+        free(j); j = NULL; w[0] = 0;
+        gfx.attr_types = 0;
+        CHECK(c0_program(&gfx, vs_uint_json, vs_uint_input, sizeof vs_uint_input, PS_JSON, libpack_frag_spv, sizeof libpack_frag_spv, &j, &jl, w, sizeof w) == S2A_LIBPACK_REJECT && !j &&
+              strstr(w, "vertex_input_type") && strstr(w, "location 0") && strstr(w, "uint") && strstr(w, "float"),
+              "vs input types: Float format rejects uvec4 input naming both classes");
+        char p[400];
+        snprintf(p, sizeof p, "%s/lib.idx", g_dir); unlink(p);
+        snprintf(p, sizeof p, "%s/lib.000.pak", g_dir); unlink(p);
+        rmdir(g_dir);
+        snprintf(g_dir, sizeof g_dir, "%s", tmpl);
+    }
+
     s2a_libpack_close(lp);
     char cleanup[400];
     snprintf(cleanup, sizeof cleanup, "%s/lib.idx", tmpl); unlink(cleanup);
@@ -2069,6 +2690,7 @@ int main(void) {
     snprintf(cleanup, sizeof cleanup, "%s/bad/lib.idx", tmpl); unlink(cleanup);
     snprintf(cleanup, sizeof cleanup, "%s/bad", tmpl); rmdir(cleanup);
     fragment_adapt_test(tmpl);
+    sampled_adapt_test(tmpl);
     rmdir(tmpl);
     {   // 片元输出映射：期望值按汇编源手算（location 1 vec4 = 0xF0；location 3 分量 1..2 = 0x6000；FragDepth 不占颜色目标）
         uint32_t m = 0;

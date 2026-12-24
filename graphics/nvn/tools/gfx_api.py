@@ -22,6 +22,9 @@
 #        装载器给的那个（runtime/src/loader.c ro_lookup_auto）先查直连图形层，同样拿到宿主 NVN（11-02 EA SPORTS FC 26：main 只有 9 个 nvn::pfncpp_* 导入，
 #        romfs/Engine.Render.Core2.PlatformNvn.nro 导入 nvnBootstrapLoader、定义 534 个 pfncpp_*，原先「main 不导入」判成 unknown、直连配置推导拒掉）。
 #     这两条只在 main 判不出时才读（subsdk 解压几十 MB、NRO 可达几 MB，别的款不付这份成本）。
+#     ③ 前两条都没有，main 导入 NVIDIA 图形驱动的 nv:: 入口（nv::InitializeGraphics / nv::InitCheck / nv::SetGraphicsAllocator 一类，_ZN2nv / _ZNK2nv 开头）：
+#        Switch 2 的 NVN2 启动壳——main 只有几百 KB，游戏代码是运行时从 data 段解出的 NRO（#3278 一款 Switch 2 游戏：main 只导入 _ZN2nv9InitCheckEv，
+#        解出的 NRO 24.7 MB），装载器把 nv:: 入口按 NVN 接管（graphics/nvn/gfx/nvn/nvn2.c）。Vulkan / GL 款也调 nv:: 初始化驱动，所以排在它们之后、只作兜底
 #   都没有 → unknown（报出来，不猜）。
 #   NVN 款另带 GL（--gl-also，只供直连出库再出一份 GL 着色器库，主类别不变）：判成 nvn 的款，三条同时成立——① main 导入 eglCreateContext 与 eglMakeCurrent（真建 GL 上下文；
 #     画进离屏帧缓冲的不必导入 eglCreateWindowSurface）；② 有 GL 入口（glShaderSource 导入或名字串，或导入 eglGetProcAddress）；③ 有 GLSL 源码（main 里 #version，或 romfs 明文里）。
@@ -34,6 +37,8 @@
 #     它的 NSO 动态段是 ELF32，原先按 ELF64 解析直接 KeyError 崩——10-26 285 款普查 5 款：二之国、奇诺比奥队长、怪猎XX、新超马U豪华版、模拟山羊）
 # 用法：gfx_api.py <exefs 目录> [romfs 目录]   → 打印「nvn|vulkan|gl|unknown<TAB>依据」
 import os, re, struct, sys
+
+SHELL_MAX_BYTES = 16 * 1048576   # 本体只剩外壳的大小线（#3274）：#2877 那类外壳本体解出 1.2–1.5 MB；完整游戏几十 MB 起、常见几 GB
 
 def shell_bytes(exefs, romfs=None):
     """本体解出多大：exefs 各模块 + RomFS（目录经 romfs_list 遍历；只有镜像 <目录>.std 时取镜像大小）；不在的部分按 0"""
@@ -71,7 +76,8 @@ def features(exefs, romfs=None):
     if f['egl_window'] and not f['nvn'] and (f['gl_source'] or f['egl_proc']):   # GL 驱动在别的模块的候选才读其它模块（subsdk 解压几十 MB）
         f['gl_driver'] = gl_driver(exefs_syms(exefs))
     if not f['nvn'] and not f['vk'] and not f['vk_lookup'] and not f['gl_driver'] and not (f['egl_window'] and f['gl_source'] and f['glsl_main']):
-        f['nvn_module'] = nvn_module(exefs_syms(exefs), (lambda: romfs_nros(romfs)) if RO_LOAD & imp and romfs else None)   # main 判不出：NVN 渲染器在别的模块（模块头注释 NVN 第 ① ② 条）
+        f['nvn_module'] = nvn_module(exefs_syms(exefs), (lambda: romfs_nros(romfs)) if RO_LOAD & imp and romfs else None)
+        if not f['nvn_module']: f['nv_shell'] = sorted(s for s in imp if s.startswith(('_ZN2nv', '_ZNK2nv')))   # 模块头注释 NVN 第 ③ 条   # main 判不出：NVN 渲染器在别的模块（模块头注释 NVN 第 ① ② 条）
     if (f['egl_window'] or f['egl_ctx']) and (f['gl_source'] or f['egl_proc']) and not f['glsl_main'] and romfs:   # 只给前两条都中的候选扫 romfs（贵）：碰到第一个就停（含 NVN 款另带 GL 的候选）
         f['glsl_romfs'] = romfs_glsl(romfs)
     if not imp:   # #2877：main 一个导入都没有 = 只剩外壳（完整游戏的 main 总要从 sdk 导入）：量一下本体解出多大，给「本体不完整」那句话用；正常款不量（romfs 大）
@@ -204,11 +210,17 @@ def classify(f):
         w = f['nvn_module']
         return 'nvn', (f'main 不导入 nvnBootstrapLoader，NVN 渲染器是 {w}（导入 nvnBootstrapLoader；' +
                        ('装载器起局重定位它）' if w.startswith('exefs/') else 'main 经 nn::ro::LoadModule 装它，NRO 的导入经 rtld LookupGlobalAuto 解析）'))
+    if f.get('nv_shell'):
+        n = f['nv_shell']
+        return 'nvn', (f'main 不导入 nvnBootstrapLoader / vk* / GL，只导入 NVIDIA 图形驱动的 nv:: 入口 {len(n)} 个（{"、".join(n[:4])}）：'
+                       'Switch 2 NVN2 启动壳，渲染器在运行时解出的模块里，装载器按 NVN 接管 nv:: 入口')
     e = f.get('evidence')
     tail = ('；依据：main 导入 %d 个、按名查找（nn::ro::LookupSymbol）%s、映像里 nvnBootstrapLoader 名字串%s、带 nvn 的导入 %s、ExeFS 模块 %s' %
             (e['imports'], '有' if e['ro_lookup'] else '无', '有' if e['nvn_name'] else '无', '、'.join(e['nvn_like']) or '无', ' '.join(e['mods']))) if e else ''
     if e and 'bytes' in e:
         tail += '、本体解出共 %.2f MB' % (e['bytes'] / 1048576)
+        if e['bytes'] < SHELL_MAX_BYTES:   # #3274：main 导入 0 个不等于外壳（静态链接的程序也一个不导入，那款本体 6.7 GB）；外壳的判据是本体解出不到这条线
+            tail += '（不到 %d MB：只剩外壳）' % (SHELL_MAX_BYTES // 1048576)
     if e and (e.get('ns') or e.get('others')):
         tail += '、nn 命名空间 %s、其余导入（前 30）%s' % (' '.join('%s×%d' % x for x in e.get('ns') or []) or '无', ' '.join(e.get('others') or []) or '无')
     return 'unknown', '没有 NVN / Vulkan / OpenGL 任一接口的证据' + tail

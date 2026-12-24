@@ -54,8 +54,9 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_upscale")) return probe_upscale;
     return dflt;
 }
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
 void nvn_plat_log(int level, const char *cls, const char *text) {
-    (void)level; fprintf(stderr, "[%s] %s\n", cls ? cls : "", text ? text : "");
+    (void)level; s2a_test_logf("[%s] %s\n", cls ? cls : "", text ? text : "");
 }
 static void done(void *u, const nvn_gpu_done *d) { (void)u; (void)d; }
 
@@ -407,6 +408,7 @@ static void pretransform_case(const char *name, VkSurfaceTransformFlagBitsKHR or
 }
 
 static int single_pass_matrix(void) {
+    blits = clears = copies = passes = 0;
     for (unsigned i = 0; i < (no_color_attachment ? 1u : 4u); ++i) {
         VkSurfaceTransformFlagBitsKHR orientation = (VkSurfaceTransformFlagBitsKHR)(1u << i);
         pretransform_case("single-pass", orientation, orientation, i & 1u);
@@ -460,7 +462,7 @@ int main(int argc, char **argv) {
         const int result = single_pass_matrix();
         nvn_gpu_view_release(source); nvn_gpu_tex_release(tex);
         nvn_gpu_view_release(srgb_source); nvn_gpu_tex_release(srgb_tex);
-        GPU(nvn_gpu_close(5000000000ull, &error));
+        GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &error));
         REQUIRE(!s2a_vk_device_destroy(&device, 1));
         return result;
     }
@@ -495,7 +497,7 @@ int main(int argc, char **argv) {
     pretransform_case("mirror-identity", VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_BIT_KHR, VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, 1);
     nvn_gpu_view_release(source); nvn_gpu_tex_release(tex);
     nvn_gpu_view_release(srgb_source); nvn_gpu_tex_release(srgb_tex);
-    GPU(nvn_gpu_close(5000000000ull, &error)); REQUIRE(!s2a_vk_device_destroy(&device, 1));
+    GPU(nvn_gpu_close(S2A_TEST_FENCE_NS, &error)); REQUIRE(!s2a_vk_device_destroy(&device, 1));
     printf("wsi-extent cases=%u failures=%u real_presents=%u\n", cases, failures, presented);
     printf("wsi-pixels cases=%u bad=%u\n", pixel_cases, pixel_bad);
     return failures || pixel_bad || pixel_cases != 13 ? 1 : 0;

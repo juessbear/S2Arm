@@ -34,6 +34,15 @@ uint64_t rp_tex_afbc_generation(void);
 int rp_tex_afbc_take(uint64_t counts[4]);
 // 回放窗口：开着的时候别的线程销毁贴图 / 池，后端贴图延到收尾再放，rp_tex_resolve 返回的句柄到那时为止可用。
 // 一次提交的回放由 rp_exec.c 开关；窗口外要录后端命令的（ReadTexels）自己开关，须持提交锁。
+void rp_res_tex_evict(nvn_gpu_cmd c);   // 主机贴图副本回收（判据 nvn_tex_reclaim.h）：在账超预算 / 余量低时放闲置的 CPU 贴图副本，组表里的换尾段 mip 替身（拷贝录进 c）；
+                                        //   替身被读到（缺页）这一次换回整张。回放线程每段开头、主段开好之后调
+// 整池贴图已读标记（方案 A）：翻译器在整池数组读处往这块缓冲写 1（S2APoolReadMark.cs）：字 [i] = 池里第 i 张被读过，字 [RP_PMARK_IDS + i] = 按精确尺寸读过
+//   （texelFetch / 取尺寸 / 图像），这种不换替身。回放线程按时刻扫、清零（rp_res_tex_evict）。RP_PMARK_IDS 须与 S2APoolReadMark.Ids 一致：按句柄低 20 位开足，
+//   编号超出池长的读也落在缓冲里（不靠驱动的越界保护），宿主只扫到池长
+enum { RP_PMARK_IDS = 1u << 20 };
+#define RP_PMARK_BYTES ((uint64_t)RP_PMARK_IDS * 2u * 4u)
+nvn_gpu_buf rp_pool_mark_buf(void);   // 整局一块（主机可读写的共享缓冲），首用时建；建不成返回 NULL（绑定处按具名原因跳）
+void rp_pool_unmarked_note(void);     // 这一笔有不带已读标记的程序读整池（离线库编的）：之后一个闲置窗口内组表里的贴图按老规矩钉住
 void rp_tex_hold_begin(void);
 void rp_tex_hold_end(void);
 // 帧回放：录下的「只在 GPU 上」的贴图内容直接传进后端存储并归 GPU（不经游戏内存，见 rp_res.c）。不在提交里、持提交锁调；0 = 成功
@@ -75,6 +84,14 @@ nvn_gpu_view rp_view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem, nvn
 // 诊断：接下来在本线程取的贴图属于哪个阶段（NVN 阶段序：0 顶点、1 片元、2 几何、3 细分控制、4 细分求值、5 计算）的哪个贴图槽、该阶段着色器键（rp_S.skey）。
 //   只用于日志：「贴图类型不符」行带上它，才能对到是哪段着色器声明了别的维度。stage < 0 = 清掉（之后的行写「位置不明」）。不改任何取贴图的结果
 void rp_decl_where(int stage, int slot, const uint8_t key[8]);
+// 仅在本线程本次绘制的取样窗口内传递。窗口外的单次调用仍用原入口。
+struct rp_res_tls;
+struct rp_view_track;
+struct rp_res_tls *rp_view_track_begin_ctx(void);
+int rp_view_track_end_ctx(struct rp_res_tls *tl, struct rp_view_track *out);
+void rp_decl_where_ctx(struct rp_res_tls *tl, int stage, int slot, const uint8_t key[8]);
+nvn_gpu_view rp_view_by_id_decl_ctx(struct rp_res_tls *tl, int id, uint8_t dtt, uint8_t dcls, int elem, nvn_gpu_cmd c, tex_t *t_out);
+nvn_gpu_samp rp_samp_or_default_ctx(struct rp_res_tls *tl, int sid, int tid);
 // 句柄在游戏常量缓冲里（NVN_RB_TEXU）：号没登记（越过池容量 / 负号 / 池里没登记）按 Ryujinx 的 null 贴图绑声明类型的零贴图，不跳整笔；
 // 其余同 rp_view_by_id_decl（elem = 0）。信息计数 rp_ubo_zero_count（换局清零）。
 nvn_gpu_view rp_view_by_ubo_handle_decl(int id, uint8_t dtt, uint8_t dcls, nvn_gpu_cmd c, tex_t *t_out);
@@ -113,7 +130,7 @@ static inline int rp_decl_view_target(const tex_t *t, view_t *v, int has_v, uint
         const uint32_t total = rp_tex_layer_count(t);
         const int explicit_layers = has_v && v->set_layers;
         const uint32_t base = explicit_layers ? v->min_layer : 0;
-        const uint32_t count = explicit_layers ? (v->nlayers ? v->nlayers : 1) : total;
+        const uint32_t count = explicit_layers ? (v->nlayers ? v->nlayers : (base < total ? total - base : 0)) : total;
         // 后端可以把不完整的立方层范围当二维视图用，采样绑定必须保留着色器的声明维度。
         if (base >= total || count > total - base || count < 6 || count % 6) return -1;
         if (want == NVN_TEXTURE_TARGET_CUBEMAP) return count == 6 ? 0 : -1;

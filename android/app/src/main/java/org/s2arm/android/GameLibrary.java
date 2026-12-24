@@ -60,6 +60,7 @@ final class GameLibrary {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Listener listener;
     private final String selectedTitle;
+    private final int selectedProgram;   // 多程序合集起哪一支（ProgramRelaunch.PROGRAM_EXTRA；0 = 根）
     private boolean selectedRequested;
 
     /** 电脑发起的导入 / 原地登记把这次的进度与结论回给发起方（LibraryActivity 的导入连接，android/tools/deploy_game.py 读）：
@@ -75,13 +76,14 @@ final class GameLibrary {
         if (r != null) r.line(text);
     }
 
-    GameLibrary(Context context, Listener listener) { this(context, listener, null); }
+    GameLibrary(Context context, Listener listener) { this(context, listener, null, 0); }
 
-    GameLibrary(Context context, Listener listener, String selectedTitle) {
+    GameLibrary(Context context, Listener listener, String selectedTitle, int selectedProgram) {
         GameFingerprint.setStatProvider(AndroidFileStamp::read);
         GameFingerprint.setStatProbe(AndroidFileStamp::probe);
         GameInstall.setDirectorySync(AndroidDirectorySync::sync);
         this.selectedTitle = selectedTitle;
+        this.selectedProgram = selectedProgram;
         this.context = context;
         this.listener = listener;
         importDirs = GameInstall.importDirectories(context.getFilesDir(), context.getExternalFilesDir(null));
@@ -102,6 +104,9 @@ final class GameLibrary {
 
     /** 装好 / 登记好：日志（与电脑回报口）照旧记英文技术行（工具按它认），界面只给玩家一句（同 iOS「已安装完成，祝您玩得愉快」）。 */
     private void reportInstalled(String logText, GameInstall.Result r) {
+        // 旧号收尾在报「装好」之前做完：共享存储的旧号文件收掉、每款设置迁到新号（#3306）
+        if (r.retiredTitleId != null) GameInstall.removeMediaFiles(mediaGames(), r.retiredTitleId);
+        if (r.migratedFromTitleId != null) GameIdentityPrefs.migrate(context, r.migratedFromTitleId, r.titleId);
         tell(logText);
         listener.onStatus(context.getString(r.alreadyActive ? R.string.library_already_installed
             : r.inPlaceRoot != null && !r.artifactRefreshed ? R.string.library_registered_in_place
@@ -190,11 +195,15 @@ final class GameLibrary {
                     BootContract.Game boot = BootContract.open(new File(gamesDir, selectedTitle));
                     GameFingerprint.Timing.end(timing, "library_open", phase);
                     if (!selectedTitle.equals(boot.titleId)) throw new IOException("selected game identity differs from the private revision");
-                    for (String line : RunVersion.lines(boot.packedByVersion, boot.packedByBuild, BuildConfig.S2A_DISPLAY_VERSION, BuildConfig.S2A_COMMIT))
+                    String[] versionLines = RunVersion.lines(boot.packedByVersion, boot.packedByBuild, BuildConfig.S2A_DISPLAY_VERSION, BuildConfig.S2A_COMMIT);
+                    for (String line : versionLines)
                         Log.i("S2Arm", line);   // 出包版本 / 运行版本（12-03，同 iOS 起局日志两行；诊断卡头读它）
+                    // 12-15：同两行交给原生，会话宿主日志首行后紧跟写入（logcat 有的机型整局收不到；诊断报告按它填 package.version / commit）
+                    if (NativeBridge.loaded() != null) NativeBridge.configureRunVersion(versionLines[0], versionLines[1]);
                     phase = GameFingerprint.Timing.start(timing);
                     BootSpec spec = BootSpecSource.build(context, gamesDir, boot);
                     GameLanguageSettings.applyTo(spec);   // 库页给这款选了游戏语言：HostApi 冻结的语言标签换成选的那种
+                    spec.program = selectedProgram;
                     GameFingerprint.Timing.end(timing, "boot_spec", phase);
                     spec.mode = "game";
                     phase = GameFingerprint.Timing.start(timing);
@@ -293,6 +302,7 @@ final class GameLibrary {
         TwoFileImport.scan(media[0], context.getFilesDir(), this::stageNative, progress(), new TwoFileImport.Listener() {
             @Override public void result(TwoFileImport.Result result, GameInstall.Result installed) {
                 // 玩家看到的那句由界面按结果码出（ImportNotice），这里只写日志
+                if (installed != null && installed.migratedFromTitleId != null) GameIdentityPrefs.migrate(context, installed.migratedFromTitleId, installed.titleId);
                 if (installed != null) tell("Game " + outcome(installed) + " from " + TwoFileImport.DROP + "/" + result.file);
                 else tell(result.toString());
                 listener.onImportResult(result);
@@ -599,6 +609,7 @@ final class GameLibrary {
             try {   // 起局要的 game.img 不在了：照常列出这款（名字、封面从内容目录照读），界面说怎么放回；不再从库里悄悄消失
                 GamePack.Info info = new GamePack.Info();
                 GamePack.describe(info, GamePack.read(new File(missing.content, missing.control)));
+                info.titleId = g.getName();
                 File banner = new File(missing.content, "banner.jpg"), icon = new File(missing.content, "icon.jpg");
                 listener.onGameImageMissing(info.titleId, info.name, banner.isFile() ? banner : icon.isFile() ? icon : null);
                 sb.append("\n").append(info.name).append(" [").append(info.titleId).append("]: game.img missing (").append(missing.getMessage()).append(")");

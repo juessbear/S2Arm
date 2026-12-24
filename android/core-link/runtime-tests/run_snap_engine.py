@@ -208,7 +208,7 @@ r = subprocess.run([a.cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror'] + inc + [
 record('nogfx-build', r, r.returncode == 0)
 if r.returncode == 0:
     for fn in ['save', 'restore']:
-        for label, want, env in [('unset', '7', {}), ('1', '0', {'S2A_SNAP_NO_GFX': '1'}), ('true', '7', {'S2A_SNAP_NO_GFX': 'true'}), ('empty', '7', {'S2A_SNAP_NO_GFX': ''}), ('11', '7', {'S2A_SNAP_NO_GFX': '11'})]:
+        for label, want, env in [('unset', '7', {}), ('1', '0', {'S2A_SNAP_NO_GFX': '1'}), ('true', '7', {'S2A_SNAP_NO_GFX': 'true'}), ('empty', '7', {'S2A_SNAP_NO_GFX': ''}), ('11', '7', {'S2A_SNAP_NO_GFX': '11'}), ('gl', '-1', {'T_GL': '1'})]:
             r = subprocess.run([str(ng), fn, want], capture_output=True, text=True, timeout=30, env=clean_env | env)
             record(f'nogfx-{fn}-{label}', r, r.returncode == 0 and (want == '7') != ('【红】' in r.stderr))
 
@@ -291,7 +291,8 @@ VP_CASES = {'vpool-roundtrip': ({}, ''), 'vpool-roundtrip-adjacent-pools': ({}, 
             'vpool-roundtrip-16k': ({'T_PAGE16': '1'}, ''), 'vpool-finalize-after-load': ({}, '收尾载回的虚拟池'),
             'vpool-save-phys-gone': ({}, '已不在任何池里'), 'vpool-save-outside-arena': ({'T_NO_ARENA': '1'}, '不在虚拟池区'),
             'vpool-load-pool-mismatch': ({}, '【红】'), 'vpool-load-dup': ({}, '【红】'), 'vpool-load-truncated': ({}, '【红】'), 'vpool-load-bad-ver': ({}, '版本'),
-            'vpool-load-pool-unmapped': ({}, '池对象地址不可读'), 'vpool-save-pool-mismatch': ({}, '池对象对不上'), 'vpool-save-sh-outside-run': ({'T_PAGE16': '1'}, '副本页不按宿主页对齐或不在任何 run 里')}
+            'vpool-load-pool-unmapped': ({}, '池对象地址不可读'), 'vpool-save-pool-mismatch': ({}, '池对象对不上'), 'vpool-save-sh-outside-run': ({'T_PAGE16': '1'}, '副本页不按宿主页对齐或不在任何 run 里'),
+            'live-objects': ({}, '')}
 if r.returncode == 0:
     for case, (env, need) in VP_CASES.items():
         r = subprocess.run([str(vp_exe), case], capture_output=True, text=True, timeout=30, env=clean_env | env)
@@ -494,7 +495,7 @@ if r.returncode == 0:
 
 # dump-mod-range（阶段 4b-1）：dump_mem 在窗口之外再扫模块区（s2a_snap_mod_range 回的 [g_mod_base, 已切字节)）。主机上没有跑真 dump_mem 的夹具（需要冻结的游戏线程 + 真映射），
 #   这里核源码接线：dump_mem 里的 s2a_snap_mod_range( 在 #if !defined(__APPLE__) 里、在 snap_plat_region_next( 扫描循环之前；外层区段循环遇「放弃 / 别名建不出」就停；
-#   弱引用声明在 #if !defined(__APPLE__) 里并登记「弱链接[android]」（苹果仍只扫窗口）。再用 -D__ANDROID__ -fsyntax-only 单独编一遍 snapshot.c
+#   弱引用声明在 #if !defined(__APPLE__) 里（苹果仍只扫窗口）。再用 -D__ANDROID__ -fsyntax-only 单独编一遍 snapshot.c
 SNAPSHOT_C = root / 'runtime/src/snapshot.c'
 MODDECL = 'int s2a_snap_mod_range(uint64_t *lo, uint64_t *n) __attribute__((weak));'
 def pp_top(text, pos):
@@ -517,7 +518,6 @@ def dump_mod_bad(text):
     d = text.find(MODDECL)
     if d < 0: bad.append('缺弱引用声明 ' + MODDECL)
     elif pp_top(text, d) != '#if !defined(__APPLE__)': bad.append('弱引用声明不在 #if !defined(__APPLE__) 里')
-    if '// 弱链接[android]：s2a_snap_mod_range' not in text: bad.append('没登记「// 弱链接[android]：s2a_snap_mod_range」')
     return bad
 bad = dump_mod_bad(SNAPSHOT_C.read_text(encoding='utf-8'))
 r = subprocess.run([a.cc, '-std=gnu11', '-D_GNU_SOURCE', '-D__ANDROID__', '-pthread', '-Wno-attributes', '-Wno-format-truncation', '-Wno-misleading-indentation', '-fsyntax-only'] + inc + ['-I', str(lz4), str(SNAPSHOT_C)], capture_output=True, text=True)
@@ -565,6 +565,7 @@ try:
     mut('timer-no-once', snapc, 'if (atomic_exchange(&g_snap_timer_armed, 1)) return;', '', tcmd, [(['late', '1'], {'S2A_TEST_SNAP_PROP': '1'})])
     gcmd = [a.cc, '-std=gnu11'] + inc + [str(test.with_name('snap_nogfx_test.c')), '@SRC', '-o', '@OUT']
     gcmd = [x for x in gcmd] + ['-lz']
+    mut('gl-session-saved', root / 'android/native/nvn/nvn_snap_android.c', 'sel->kind != S2A_DIRECT_KIND_GL', '1', gcmd, [(['save', '-1'], {'T_GL': '1'})])
     mut('nogfx-any-nonempty', root / 'android/native/nvn/nvn_snap_android.c', 'return v && !strcmp(v, "1");', 'return v && *v;', gcmd, [(['save', '7'], {'S2A_SNAP_NO_GFX': 'true'})])
     # png：变异 nvn_snap_android.c（snap_png_test.c 收进的是变异体），对应用例必须被 png_case 拒：CRC 不含类型 / 行首滤波写 1 → png-write；
     #   缩略图不居中（从左边裁）→ png-thumb；按 min 缩（装下不盖满）→ png-thumb-tall；不核源路径 → png-thumb-wrong-src；不查图形会话 → restore-no-session
@@ -589,6 +590,7 @@ try:
     mut('nvn-proc-no-xwrap-gate', hle, 'if (!g_nvn_xwrapped) return 0;', '', nvn_cmd, [(['nvn-before-xwrap'], {})])
     # vpool：载回不 vm_remap / 重放不登记回放缓冲别名 / 载回多登记一次池表 → vpool-roundtrip 必须红；别名段并段不看 gen → vpool-roundtrip-adjacent-pools 必须红
     mut('vpool-load-no-remap', hle, 'vm_remap(mach_task_self(), &to, n, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)phys, FALSE, &cur, &max, VM_INHERIT_NONE)', 'KERN_SUCCESS', vp_cmd, [(['vpool-roundtrip'], {})])
+    mut('hle-no-live-tables', hle, 'if (hs_live_restore(f))', 'if (0)', vp_cmd, [(['live-objects'], {})])
     mut('vpool-replay-no-alias', hle, 'if (!rp_buf_alias_set((uintptr_t)v->base + lo, n, phys))', 'if (0)', vp_cmd, [(['vpool-roundtrip'], {})])
     mut('vpool-load-pool-add', hle, 'mprotect(v->base + lo, n, PROT_READ | PROT_WRITE);', 'mprotect(v->base + lo, n, PROT_READ | PROT_WRITE); nvn_be_pool_add(v->base + lo, n);', vp_cmd, [(['vpool-roundtrip'], {})])
     mut('vpool-alias-no-gen', hle, '(uintptr_t)ph == sph + sn && g == sg', '(uintptr_t)ph == sph + sn', vp_cmd, [(['vpool-roundtrip-adjacent-pools'], {})])
@@ -669,7 +671,6 @@ try:
         dm_mut('dump-mod-no-apple-guard', '#if !defined(__APPLE__)\n    { uint64_t ml = 0, mn = 0;', '#if 1\n    { uint64_t ml = 0, mn = 0;')
         dm_mut('dump-mod-after-scan', CALL, 'snap_plat_region_next(0, 0) && ' + CALL)
         dm_mut('dump-mod-ignore-abandoned', 'ri < nrg && !afail && !atomic_load(&g_snap_abandoned)', 'ri < nrg')
-        dm_mut('dump-mod-unregistered', '// 弱链接[android]：s2a_snap_mod_range', '// s2a_snap_mod_range')
     # 宿主地址槽：去掉模块区判定（模块内部的槽又记成宿主地址槽）→ hostslot-arena 必须红
     mut('hostslot-no-arena', LOADER_C, '          if (s2a_mod_arena_has && s2a_mod_arena_has((const void *)(uintptr_t)v, 1)) continue;\n', '', hs_cmd, [(['arena'], {})])
 finally:

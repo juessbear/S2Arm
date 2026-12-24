@@ -39,12 +39,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
 
             Operand src = AGpr(x.Ra);
-            Operand active = context.Ballot(Const(IrConsts.True), 0);
+            Operand active = AWarpActive(context);
             Operand acc = null;
 
             for (int lane = 0; lane < 32; lane++)
             {
-                Operand v = context.Shuffle(src, Const(lane));
+                Operand v = AWarpShuffle(context, src, Const(lane));
                 Operand r = acc == null ? v : op switch
                 {
                     0 => context.BitwiseAnd(acc, v),
@@ -74,16 +74,16 @@ namespace Ryujinx.Graphics.Shader.Instructions
             AmpereOp x = new(context.CurrOp);
             bool u64 = x.Bit(73), any = x.Bit(79);
             Operand lo = AGpr(x.Ra), hi = u64 ? AGpr(x.Ra + 1) : null;
-            Operand active = context.Ballot(Const(IrConsts.True), 0);
+            Operand active = AWarpActive(context);
             Operand same = Const(0);
 
             for (int lane = 0; lane < 32; lane++)
             {
-                Operand eq = context.ICompareEqual(context.Shuffle(lo, Const(lane)), lo);
+                Operand eq = context.ICompareEqual(AWarpShuffle(context, lo, Const(lane)), lo);
 
                 if (u64)
                 {
-                    eq = context.BitwiseAnd(eq, context.ICompareEqual(context.Shuffle(hi, Const(lane)), hi));
+                    eq = context.BitwiseAnd(eq, context.ICompareEqual(AWarpShuffle(context, hi, Const(lane)), hi));
                 }
 
                 same = context.BitwiseOr(same, context.ConditionalSelect(eq, Const(1 << lane), Const(0)));
@@ -112,6 +112,71 @@ namespace Ryujinx.Graphics.Shader.Instructions
         }
 
         private static Operand ALaneId(EmitterContext context) => EmitLoadSubgroupLaneId(context);
+
+        // The warp is 32 lanes; a host subgroup of any wider size (64 on Adreno, 128) holds several warps, warp w at lanes 32w .. 32w + 31. Lane numbers here are the
+        // warp's own (0..31, ALaneId): read that lane of this lane's warp (base = host lane & ~31), and take this warp's word (host lane >> 5) of the active mask.
+        // Reading physical lanes 0..31 and ballot word 0 made the second warp of every 64-lane wave reduce the first warp's values. A host subgroup of 32 emits
+        // exactly what it did before; one not a whole number of warps cannot hold the warp's lanes: named failure, not wrong values.
+        // S2A (#2918): a compute shader on a host subgroup narrower than the warp (16 on Mali) emits the 32-lane form, and S2ANarrowWarp rewrites its lane number,
+        // shuffles, ballots and subgroup barriers into the workgroup's linear index, shared memory and workgroup barriers, which do not depend on the host width.
+        // When it cannot (an exchange in divergent control flow), the translator fails by name (TranslatorContext.S2AAmpereNarrowWarp). Other stages have no shared
+        // memory: named failure.
+        private static int AHostWarps(EmitterContext context)
+        {
+            return AHostWarps(context, TranslatorContext.S2AWarpLanes(context.TranslatorContext.GpuAccessor, context.TranslatorContext.Definitions.Stage));
+        }
+
+        private static int AHostWarps(EmitterContext context, int width)
+        {
+            ShaderStage stage = context.TranslatorContext.Definitions.Stage;
+
+            if (width < 32 && width > 0 && 32 % width == 0 && stage == ShaderStage.Compute)
+            {
+                context.TranslatorContext.S2AAmpereNarrowWarp = width;
+
+                return 1;
+            }
+
+            if (width < 32 || width % 32 != 0 || width > 128)
+            {
+                throw AFail(context, $"warp-cooperative instruction on a host subgroup of {width} lanes (needs a multiple of 32, at most 128" +
+                    (width < 32 ? $"; the 32-lane emulation is for compute shaders, this is {stage}" : "") + ")");
+            }
+
+            return width / 32;
+        }
+
+        private static Operand AWarpShuffle(EmitterContext context, Operand value, Operand lane)
+        {
+            if (AHostWarps(context) == 1)
+            {
+                return context.Shuffle(value, lane);
+            }
+
+            Operand warpBase = context.BitwiseAnd(context.Load(StorageKind.Input, IoVariable.SubgroupLaneId), Const(~31));
+
+            return context.Shuffle(value, context.BitwiseOr(warpBase, lane));
+        }
+
+        private static Operand AWarpActive(EmitterContext context)
+        {
+            int warps = AHostWarps(context);
+            Operand active = context.Ballot(Const(IrConsts.True), 0);
+
+            if (warps == 1)
+            {
+                return active;
+            }
+
+            Operand warp = context.ShiftRightU32(context.Load(StorageKind.Input, IoVariable.SubgroupLaneId), Const(5));
+
+            for (int w = 1; w < warps; w++)
+            {
+                active = context.ConditionalSelect(context.ICompareEqual(warp, Const(w)), context.Ballot(Const(IrConsts.True), w), active);
+            }
+
+            return active;
+        }
 
         private static Operand AGpr(int r) => r >= RegisterConsts.RegisterZeroIndex ? Const(0) : Register(r, RegisterType.Gpr);
 
@@ -142,6 +207,15 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (size == 1 && !f32 && defs.Stage == ShaderStage.Compute)
             {
+                // S2A (#2918): the helper exchanges through the scratch block; on a narrow host the warp spans two subgroups (S2ANarrowWarp registers it).
+                // One width query, as ALaneId made before (the direct compiler records every query in the result)
+                int width = TranslatorContext.S2AWarpLanes(context.TranslatorContext.GpuAccessor, defs.Stage);
+
+                if (width < 32)
+                {
+                    AHostWarps(context, width);
+                }
+
                 int threads = defs.ComputeLocalSizeX * defs.ComputeLocalSizeY * defs.ComputeLocalSizeZ;
                 bool vectorRows = context.TranslatorContext.Options.Flags.HasFlag(TranslationFlags.OrderedHmma);
                 int memoryId = context.ResourceManager.GetHmmaScratchMemoryId(System.Math.Max(1, (threads + 31) / 32), vectorRows);
@@ -153,7 +227,15 @@ namespace Ryujinx.Graphics.Shader.Instructions
                                                               context.IMultiply(tidZ, Const(defs.ComputeLocalSizeX * defs.ComputeLocalSizeY))));
                 Operand block = context.ShiftLeft(context.ShiftRightU32(flat, Const(5)), Const(8));   // the subgroup's 256 words (Metal SIMD-groups are 32 wide, as the warp)
 
-                (Operand d0, Operand d1) = context.Add(Instruction.MatrixMultiplyAdd, (Local(), Local()), Const(memoryId), ALaneId(context), block,
+                // the lane as EmitLoadSubgroupLaneId gives it, emitted where ALaneId was (after the block), so wide hosts translate as before
+                Operand hmmaLane = context.Load(StorageKind.Input, IoVariable.SubgroupLaneId);
+
+                if (width > 32)
+                {
+                    hmmaLane = context.BitwiseAnd(hmmaLane, Const(0x1f));
+                }
+
+                (Operand d0, Operand d1) = context.Add(Instruction.MatrixMultiplyAdd, (Local(), Local()), Const(memoryId), hmmaLane, block,
                     AGpr(x.Ra), AGpr(x.Ra + 1), AGpr(x.Ra + 2), AGpr(x.Ra + 3), AGpr(x.Rb), AGpr(x.Rb + 1), AGpr(x.Rc), AGpr(x.Rc + 1));
 
                 if (x.Rd < RegisterConsts.RegisterZeroIndex)
@@ -186,7 +268,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                 for (int r = 0; r < aRegs; r++)
                 {
-                    Operand v = context.Shuffle(AGpr(x.Ra + r), src);
+                    Operand v = AWarpShuffle(context, AGpr(x.Ra + r), src);
                     int row = r & 1, kb = (r >> 1) * 8 + 2 * j;
                     a[row, kb] = AHalf(context, v, 0);
                     a[row, kb + 1] = AHalf(context, v, 1);
@@ -206,7 +288,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                     for (int r = 0; r < bRegs; r++)
                     {
-                        Operand v = context.Shuffle(AGpr(x.Rb + r), src);
+                        Operand v = AWarpShuffle(context, AGpr(x.Rb + r), src);
                         int kb = r * 8 + 2 * j;
                         b[c, kb] = AHalf(context, v, 0);
                         b[c, kb + 1] = AHalf(context, v, 1);
@@ -268,7 +350,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             {
                 if (mode == 0)
                 {
-                    Operand rowAddr = context.Shuffle(addr, context.IAdd(g, Const(8 * m)));
+                    Operand rowAddr = AWarpShuffle(context, addr, context.IAdd(g, Const(8 * m)));
                     Operand byteOffset = context.IAdd(rowAddr, context.ShiftLeft(t, Const(2)));
                     results[m] = context.Load(StorageKind.SharedMemory, id, context.ShiftRightU32(byteOffset, Const(2)));
                 }
@@ -279,7 +361,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     for (int j = 0; j < 2; j++)
                     {
                         Operand row = context.IAdd(context.ShiftLeft(t, Const(1)), Const(j));
-                        Operand rowAddr = context.Shuffle(addr, context.IAdd(row, Const(8 * m)));
+                        Operand rowAddr = AWarpShuffle(context, addr, context.IAdd(row, Const(8 * m)));
                         Operand byteOffset = context.IAdd(rowAddr, context.ShiftLeft(g, Const(1)));
                         Operand word = context.Load(StorageKind.SharedMemory, id, context.ShiftRightU32(byteOffset, Const(2)));
                         h[j] = context.BitfieldExtractU32(word, context.ShiftLeft(context.BitwiseAnd(byteOffset, Const(2)), Const(3)), Const(16));
@@ -315,7 +397,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             {
                 // out (r, c = 2t + j) = in (c, r): held by lane 4c + r / 2, half r % 2
                 Operand c = context.IAdd(context.ShiftLeft(t, Const(1)), Const(j));
-                Operand v = context.Shuffle(src, context.IAdd(context.ShiftLeft(c, Const(2)), context.ShiftRightU32(r, Const(1))));
+                Operand v = AWarpShuffle(context, src, context.IAdd(context.ShiftLeft(c, Const(2)), context.ShiftRightU32(r, Const(1))));
                 h[j] = context.BitfieldExtractU32(v, context.ShiftLeft(context.BitwiseAnd(r, Const(1)), Const(4)), Const(16));
             }
 

@@ -33,7 +33,8 @@ void nvn_plat_safepoint(void){}
 static int hz_flag=2;
 static int land_noresync_flag=-1;
 int nvn_plat_flag(const char *n,int d){if(!strcmp(n,"nvk_land_noresync"))return land_noresync_flag<0?d:land_noresync_flag;if(!strcmp(n,"nvk_binst_hoist"))return hz_flag;return !strcmp(n,"nvk_dq")?!!getenv("S2A_REPLAY_INDIRECT_DQ"):d;}
-void nvn_plat_log(int l,const char *c,const char *s){(void)l;fprintf(stderr,"[%s] %s\n",c?c:"",s?s:"");}
+#include "../s2a_test_log.h"   // 一行一次 write：长行不被别的线程劈开（12-18 main android-vk 偶发红）
+void nvn_plat_log(int l,const char *c,const char *s){(void)l;s2a_test_logf("[%s] %s\n",c?c:"",s?s:"");}
 static void done(void *u,const nvn_gpu_done *d){(void)u;(void)d;}
 static void retirement(void *u){(void)u;atomic_fetch_add(&retired,1);}
 void rp_buf_reset(void);
@@ -64,6 +65,7 @@ static int fixture_origin=1;
 int rp_depth_zero(void){return 0;}int rp_origin_lower_left(void){return fixture_origin;}
 uint64_t rp_frame(void) { return 1; }   // #996：rp_draw 首用策略按帧号判（rp_entry.c 的替身）
 void rp_perf_add(int i,uint64_t n){(void)i;(void)n;}uint64_t rp_seg_serial(void){return serial;}
+int rp_sub_defer(void (*fn)(void *arg, int ok), void *arg) { (void)fn; (void)arg; return 0; }   // rp_exec.c 的替身：本夹具不录提交，同真实现「没有当前提交返回 0」（池表写回登记具名跳过）
 uint64_t rp_sub_serial(void){return serial;}uint64_t rp_sub_fence(void){return 1;}
 int rp_fence_done(uint64_t f){(void)f;return 1;}
 nvn_gpu_cmd rp_xfer_cmd(uint64_t *last){rp_pass_flush(active);*last=serial;rp_gpu_wr_gen++;return active;}   // 同 rp_exec.c：同步落主段 = 主段里写了镜像
@@ -87,6 +89,7 @@ nvn_gpu_view rp_view_by_id_decl(int i,uint8_t t,uint8_t k,int e,nvn_gpu_cmd c,te
 nvn_gpu_view rp_view_by_ubo_handle_decl(int i,uint8_t t,uint8_t k,nvn_gpu_cmd c,tex_t *o){return rp_view_by_id_decl(i,t,k,0,c,o);}   // 夹具不另判「没登记」：同 rp_view_by_id_decl 替身
 void rp_decl_probe_begin(void){} int rp_decl_probe_end(void){return 0;}
 nvn_gpu_pool_table rp_pool_table(nvn_gpu_cmd c,int samp,int base,uint32_t n,uint8_t dtt,uint8_t dcls,const char **why){(void)c;(void)samp;(void)base;(void)n;(void)dtt;(void)dcls;if(why)*why="pool_table_unresolved";return NULL;}   // 本夹具不出整池数组
+nvn_gpu_buf rp_pool_mark_buf(void){return NULL;} void rp_pool_unmarked_note(void){}   // 本夹具不出整池数组：已读标记缓冲没有
 // 此夹具未提供查询采样器证明，不使用内部查询对象。
 nvn_gpu_samp rp_sampler_for_query(void) { return NULL; }
 nvn_gpu_samp rp_samp_by_id(int i){(void)i;return NULL;}
@@ -106,6 +109,7 @@ void rp_pass_force_feedback(void) {}   // 高级混合每笔强制重拍（rp_dr
 static void pass(nvn_gpu_cmd c,int clear){nvn_gpu_pass_desc p={0};p.ncolor=1;p.color[0].view=target_view;p.color[0].load=clear?NVN_GPU_LOAD_CLEAR:NVN_GPU_LOAD_LOAD;p.color[0].store=NVN_GPU_STORE_STORE;p.color[0].clear.f[3]=1;p.w=p.h=64;p.layers=1;nvn_gpu_pass_begin(c,&p);pass_open=1;}
 static int cut_count_on;static unsigned cuts;   // run_hoist：绘制序列里开着的通道被收了几次
 int rp_pass_begin(nvn_gpu_cmd c){if(!pass_open)pass(c,0);return 1;}void rp_pass_flush(nvn_gpu_cmd c){if(pass_open){nvn_gpu_pass_end(c);pass_open=0;if(cut_count_on)cuts++;}}
+void rp_pass_flush_for(nvn_gpu_cmd c,const tex_t*const*texs,int ntex,const uint64_t*spans,int nspan,const rp_pass_read*reads,int nread){(void)texs;(void)ntex;(void)spans;(void)nspan;(void)reads;(void)nread;rp_pass_flush(c);}   // 替身：按资源落地不在这里测，一律整体落地（同旧行为）
 int rp_pass_is_open(void){return pass_open;}
 static void pixels(const uint8_t *p,int drew){for(unsigned y=2;y<62;y++)for(unsigned r=0;r<4;r++)for(unsigned x=2;x<14;x++){const uint8_t *v=p+(y*64+r*16+x)*4;int red=drew&&r==0;if(v[0]!=(red?255:0)||v[1]||v[2]||v[3]!=255)failures++;}}
 static void run_case(struct s2a_vk_device *d,const char *dir,int index,int mdi){
@@ -176,7 +180,7 @@ static void run_case(struct s2a_vk_device *d,const char *dir,int index,int mdi){
  //   mdi=2：组首（序号 0）直接进 rp_draw、没有成组的计数 → indirect_count_group_unavailable；
  //   mdi=4：组中记录（序号 2）单独进 rp_draw = 组没成 → indirect_count_group_broken。两种都不画、不报另一个名字。
  if(mdi==2){REQUIRE(nvn_unimpl_count("draw","indirect_count_group_unavailable")==1);REQUIRE(nvn_unimpl_count("draw","indirect_count_group_broken")==0);}
- if(mdi==4){REQUIRE(nvn_unimpl_count("draw","indirect_count_group_broken")==1);REQUIRE(nvn_unimpl_count("draw","indirect_count_group_unavailable")==0);}rp_buf_gpu_write_land(key,id,0);rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(prog.sh[1]);nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);int t=atomic_load(&retired)+1;nvn_gpu_buf_release(rb,retirement,NULL);struct timespec pause={0,1000000};for(int i=0;i<5000&&atomic_load(&retired)<t;i++)nanosleep(&pause,NULL);GPU(nvn_gpu_close(5000000000ull,&err));
+ if(mdi==4){REQUIRE(nvn_unimpl_count("draw","indirect_count_group_broken")==1);REQUIRE(nvn_unimpl_count("draw","indirect_count_group_unavailable")==0);}rp_buf_gpu_write_land(key,id,0);rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(prog.sh[1]);nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);int t=atomic_load(&retired)+1;nvn_gpu_buf_release(rb,retirement,NULL);struct timespec pause={0,1000000};for(int i=0;i<5000&&atomic_load(&retired)<t;i++)nanosleep(&pause,NULL);GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));
 }
 // Empty valid storage descriptors must still execute the actual draw. Read both
 // ends of Ryujinx's 64 KiB fallback; padding in the readback stays untouched.
@@ -197,7 +201,7 @@ static void run_null_storage(struct s2a_vk_device *d,const char *dir) {
  nvn_gpu_copy_tex_buf(active,tex,0,0,NULL,rb,0,256,16384);GPU(nvn_gpu_cmd_commit(active,1,done,NULL,&err));GPU(nvn_gpu_fence_wait(1,S2A_TEST_FENCE_NS,&err));
  const uint8_t *out=nvn_gpu_buf_cpu(rb);for(unsigned j=0;j<4096;j++)REQUIRE(out[j*4]==0&&out[j*4+1]==255&&out[j*4+2]==0&&out[j*4+3]==255);
  for(unsigned j=16384;j<sizeof sentinel;j++)REQUIRE(out[j]==0xa5);
- rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(prog.sh[1]);nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);nvn_gpu_buf_release(rb,NULL,NULL);GPU(nvn_gpu_close(5000000000ull,&err));
+ rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(prog.sh[1]);nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);nvn_gpu_buf_release(rb,NULL,NULL);GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));
  puts("null-storage: valid unbound slot draws 4096 green pixels; 64 KiB endpoints zero; 32 sentinel bytes preserved");
 }
 #define CHECK REQUIRE
@@ -232,12 +236,12 @@ static void run_depth_state_restore(struct s2a_vk_device *d,const char *dir) {
  nvn_gpu_copy_tex_buf(active,tex,0,0,NULL,rb,0,256,16384);GPU(nvn_gpu_cmd_commit(active,1,done,NULL,&err));GPU(nvn_gpu_fence_wait(1,S2A_TEST_FENCE_NS,&err));
  const uint8_t *out=nvn_gpu_buf_cpu(rb);for(unsigned j=0;j<4096;j++)REQUIRE(out[j*4]==0&&out[j*4+1]==255&&out[j*4+2]==0&&out[j*4+3]==255);
  for(unsigned j=16384;j<sizeof sentinel;j++)REQUIRE(out[j]==0xa5);
- rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(prog.sh[1]);nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);nvn_gpu_buf_release(rb,NULL,NULL);GPU(nvn_gpu_close(5000000000ull,&err));
+ rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(prog.sh[1]);nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);nvn_gpu_buf_release(rb,NULL,NULL);GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));
  puts("depth-state: 4096 green pixels after helper; 32 sentinel bytes preserved");
 }
 static void run_depth_copy(struct s2a_vk_device *d) {
  nvn_gpu_open_desc od={0};od.host_device=d;od.app_label="real-depth-copy";GPU(nvn_gpu_open(&od,&err));
- test_depth_blit();GPU(nvn_gpu_close(5000000000ull,&err));
+ test_depth_blit();GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));
 }
 // Independent oracle: StateUpdater flips API winding when queue flip is off,
 // EnumConversion inverts GAL for Vulkan, and C80 defines the viewport sign.
@@ -260,7 +264,7 @@ static void run_front_origin(struct s2a_vk_device *d,const char *dir) {
   const uint8_t *out=nvn_gpu_buf_cpu(rb);unsigned bad=0;for(unsigned i=0;i<4096;i++)if(out[4*i]||out[4*i+1]!=(visible[api][flip][ll]?255:0)||out[4*i+2]||out[4*i+3]!=255)bad++;
   printf("front-origin api=%u queue-flip=%u origin-ll=%u expected=%s wrong-pixels=%u\n",api,flip,ll,visible[api][flip][ll]?"green":"culled",bad);if(bad)wrong++;cases++;
  }
- fixture_origin=1;s2a_nvn_rast_flip=0;rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(prog.sh[1]);nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);nvn_gpu_buf_release(rb,NULL,NULL);GPU(nvn_gpu_close(5000000000ull,&err));
+ fixture_origin=1;s2a_nvn_rast_flip=0;rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(prog.sh[1]);nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);nvn_gpu_buf_release(rb,NULL,NULL);GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));
  printf("front-origin matrix cases=%u failed=%u\n",cases,wrong);REQUIRE(!wrong);
 }
 // 通道级批量拷 base instance（rp_draw.c，debug.s2a.nvk_binst_hoist）：一个通道里 4 笔带索引的间接绘制，记录 i 的 firstInstance = 11 (i+1)，
@@ -313,7 +317,7 @@ static void run_hoist(struct s2a_vk_device *d,const char *dir,int mode){
  printf("binst-hoist mode=%d flag=%d draws=%u cuts=%u(expect %u) columns vs/fs=%u/%u %u/%u %u/%u %u/%u wrong-pixels=%u unimpl=%u\n",mode,hz_flag,emitted-before,cuts,want_cuts,seen[0][0],seen[0][1],seen[1][0],seen[1][1],seen[2][0],seen[2][1],seen[3][0],seen[3][1],bad,nvn_unimpl_kinds());
  if(bad||cuts!=want_cuts||emitted-before!=4||nvn_unimpl_kinds())failures++;
  if(id)rp_buf_gpu_write_land(key,id,0);
- g_track=0;hz_flag=2;rp_R.has_sc=0;rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(prog.sh[1]);nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);int t=atomic_load(&retired)+1;nvn_gpu_buf_release(rb,retirement,NULL);struct timespec pause={0,1000000};for(int i=0;i<5000&&atomic_load(&retired)<t;i++)nanosleep(&pause,NULL);GPU(nvn_gpu_close(5000000000ull,&err));
+ g_track=0;hz_flag=2;rp_R.has_sc=0;rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(prog.sh[1]);nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);int t=atomic_load(&retired)+1;nvn_gpu_buf_release(rb,retirement,NULL);struct timespec pause={0,1000000};for(int i=0;i<5000&&atomic_load(&retired)<t;i++)nanosleep(&pause,NULL);GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));
 }
 // 间接绘制的四边形（7）、四边形带（8）、多边形（9）：记录由计算派发写（CPU 那份是毒值 0xa5，读了就整屏乱），一个通道里 4 笔，第 i 笔画第 i 列、
 // 绿、透明度 = 40 (i+1)。顶点数带零头，列外另放一个顶点：零头没丢就会多出跨列的三角形。真 rp_draw / rp_buf / 后端。
@@ -372,7 +376,7 @@ static void run_quads(struct s2a_vk_device *d,const char *dir,int prim,int index
  printf("indirect-quads prim=%d indexed=%d mode=%d draws=%u cuts=%u(expect %u) wrong-pixels=%u unimpl=%u\n",prim,indexed,mode,draws,cuts,want_cuts,bad,nvn_unimpl_kinds());
  if(bad||cuts!=want_cuts||draws!=want_draws||nvn_unimpl_kinds())failures++;
  rp_buf_gpu_write_land(key,id,0);
- rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(prog.sh[1]);nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);nvn_gpu_buf_release(rb,NULL,NULL);GPU(nvn_gpu_close(5000000000ull,&err));
+ rp_draw_reset();rp_buf_reset();nvn_gpu_shader_release(prog.sh[0]);nvn_gpu_shader_release(prog.sh[1]);nvn_gpu_view_release(target_view);nvn_gpu_tex_release(tex);nvn_gpu_buf_release(rb,NULL,NULL);GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));
 }
 // The GPU supplies an entire tracked page before draw. A new CPU generation
 // makes the page look stale, but the retained GPU registration owns every byte.
@@ -428,7 +432,7 @@ static void run_land_noresync(struct s2a_vk_device *d, const char *dir, int enab
  g_track=0; land_noresync_flag=-1; rp_draw_reset(); rp_buf_reset();
  nvn_gpu_shader_release(prog.sh[0]); nvn_gpu_shader_release(prog.sh[1]);
  nvn_gpu_view_release(target_view); nvn_gpu_tex_release(tex); nvn_gpu_buf_release(rb,NULL,NULL);
- GPU(nvn_gpu_close(5000000000ull,&err));
+ GPU(nvn_gpu_close(S2A_TEST_FENCE_NS,&err));
 }
 #include "mirror_blit_test.h"
 #include "t2t_msaa_test.h"

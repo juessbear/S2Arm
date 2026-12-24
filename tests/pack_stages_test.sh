@@ -12,6 +12,9 @@
 #   各阶段自己的 root_begin / root_commit 也按款加锁；串行跑每个阶段都要整棵产物根克隆 + 提交，几十次下来一两分钟。
 #   四组并行后墙钟≈最慢的一组，仍在 60 秒内跑完（本机 10 核实测约 30–40 秒）。
 set -u; H=$(cd "$(dirname "$0")/.." && pwd); T=$(mktemp -d); T=$(cd "$T" && pwd -P); bad=0; n=0
+# 本机 shell 导出的解包缓存 / 布局（维护方机器的 layout.env 导出 S2A_UNPACK_CACHE 指全机真缓存）不进测试：U() 的「缺省关缓存」只在没设时生效，
+#   继承下来时夹具条目（假程序号 0100AAAA00000000）写进真缓存，之后各次「解包①④」命中旧条目、不调假 nx_unpack，3 项误红。要缓存的用例自己前缀设
+unset S2A_UNPACK_CACHE S2A_LAYOUT_ENV
 ck() { n=$((n + 1)); if eval "$2"; then echo "通 $1"; else echo "不通 $1"; bad=1; fi; }
 same_tree() {   # same_tree <a> <b>：忽略顶层 .stage_*（阶段键单独断言）后逐字节比较
   python3 - "$1" "$2" <<'PY'
@@ -44,9 +47,9 @@ cp "$H/pack/stage_keyfiles.sh" $R/pack/; cp "$H/tools/stage_deps.py" $R/tools/; 
 cp "$H/pack/roots.sh" "$H/pack/srcs.sh" "$H/pack/stage_sysdata.sh" "$H/pack/stage_romfsidx.sh" \
    "$H/pack/stage_nacp.sh" "$H/pack/stage_aoc.sh" "$H/pack/direct_profile_input.py" \
    "$H/pack/sysdata_need.py" "$H/pack/sysdata_synth.py" "$H/pack/sysdata_mii.py" $R/pack/
-mkdir -p "$R/pack/orch" && cp "$H/pack/orch/current.py" "$R/pack/orch/"   # roots.sh 写现行指针 / 迁移老库（pack/orch/current.py）
+for f in $(python3 "$H/pack/roots_cli.py" deps); do mkdir -p "$R/${f%/*}" && cp "$H/$f" "$R/$f"; done   # 产物根实现（pack/roots.sh 转调 pack/roots_cli.py，判定在 pack/orch/roots.py）要的文件
 cp -R "$H/pack/stages" $R/pack/
-cp "$H/tools/clonedir.py" "$H/tools/safe_killpg.sh" "$H/tools/plock.sh" "$H/tools/flock_hold.py" $R/tools/   # roots.sh 提交锁用 tools/plock.sh（审计 P1-27）
+cp "$H/tools/clonedir.py" "$H/tools/safe_killpg.sh" "$H/tools/plock.sh" "$H/tools/flock_hold.py" "$H/tools/clip.sh" $R/tools/   # roots.sh 提交锁用 tools/plock.sh（审计 P1-27）
 # romfs_list.py：仓库里唯一的 RomFS 遍历（11-03），被测脚本经它列 RomFS
 cp "$H/graphics/tools/timeout_snap.sh" $R/graphics/tools/; cp "$H/graphics/nvn/tools/gfx_api.py" "$H/graphics/nvn/tools/romfs_list.py" $R/graphics/nvn/tools/
 mkdir -p "$R/tools"; cp "$H/tools/pool_workers.py" "$R/tools/"   # romfs_list / pak_crypto 经它取核数（#1332：核数唯一来源）
@@ -238,6 +241,18 @@ sec_unpack() {
   ck "解包⑤ 原件变一个字节 → 不命中、重解（rc=${r}，nx_unpack 累计 $(grep -c "^EXTRACT" $T/nxlog5) 次）" '[ $r = 0 ] && [[ "$o" != *缓存命中* ]] && [ "$(grep -c "^EXTRACT" $T/nxlog5)" = 2 ]'
   : > $T/ucro; o=$(S2A_UNPACK_CACHE=$T/ucro/sub U extract --src $T/src --title-id 0100AAAA00000000 --out $T/x8 2>&1); r=$?
   ck "解包⑤ 缓存目录建不了 → 照样解完（rc=${r}）、打黄不挡" '[ $r = 0 ] && [ -f $T/x8/exefs/main ] && [[ "$o" == *没存进缓存* ]]'
+  # ⑦ 缓存落点按维护方布局文件（12-18：布局把缓存放在工作盘，解包却按运行区缺省写进内置盘 24 GB）。手算期望：
+  #   a 运行区 rr1 下有 s2arm/env/layout.env 给 S2A_UNPACK_CACHE=ucl → 条目落 ucl/、运行区缺省目录不出现；b S2A_LAYOUT_ENV 指另一份 → 落那份给的 ucl2/
+  #   c 环境里显式设了 S2A_UNPACK_CACHE=ucx → 落 ucx/、不看布局；d 没有布局文件（单机）→ 落运行区缺省 rr4/s2arm/cache/unpack/
+  UL() { local o=$1; shift; env -u S2A_UNPACK_CACHE -u S2A_LAYOUT_ENV S2A_NX_UNPACK=$R/fake/nx_unpack S2A_SRC_IDS=$T/ids.tsv S2A_KEYS=$T/keys "$@" bash $R/pack/stages/unpack.sh extract --src $T/src --title-id 0100AAAA00000000 --out "$o" > /dev/null 2>&1; }   # UL <输出目录> [变量=值…]
+  hit() { ls -d "$1"/0100AAAA00000000-*/ > /dev/null 2>&1; }
+  mkdir -p $T/rr1/s2arm/env; printf 'export S2A_UNPACK_CACHE=%s\n' "$T/ucl" > $T/rr1/s2arm/env/layout.env
+  UL $T/x11 S2A_RUN_ROOT=$T/rr1; ra=$?
+  printf 'export S2A_UNPACK_CACHE=%s\n' "$T/ucl2" > $T/lay2.env; UL $T/x12 S2A_RUN_ROOT=$T/rr2 S2A_LAYOUT_ENV=$T/lay2.env; rb=$?
+  UL $T/x13 S2A_RUN_ROOT=$T/rr1 S2A_UNPACK_CACHE=$T/ucx; rc=$?
+  UL $T/x14 S2A_RUN_ROOT=$T/rr4; rd=$?
+  ck "解包⑦ 缓存落点：a 运行区布局 → ucl（rc=${ra}）；b S2A_LAYOUT_ENV → ucl2（rc=${rb}）；c 显式设的优先 → ucx（rc=${rc}）；d 没布局 → 运行区缺省（rc=${rd}）" \
+     '[ $ra$rb$rc$rd = 0000 ] && hit $T/ucl && [ ! -d $T/rr1/s2arm/cache/unpack ] && hit $T/ucl2 && [ ! -d $T/rr2/s2arm/cache/unpack ] && hit $T/ucx && hit $T/rr4/s2arm/cache/unpack'
 }
 U() { env S2A_NX_UNPACK=$R/fake/nx_unpack S2A_SRC_IDS=$T/ids.tsv S2A_KEYS=$T/keys S2A_UNPACK_CACHE=${S2A_UNPACK_CACHE:-off} bash $R/pack/stages/unpack.sh "$@"; }   # 缺省关全机解包缓存：不往本机真缓存写夹具
 

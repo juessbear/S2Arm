@@ -1,6 +1,7 @@
 """Mac preparation/launch adapter. All engine transformations stay in S2Arm."""
 from __future__ import annotations
 import contextlib
+import errno
 import hashlib
 import importlib.util
 import json
@@ -17,7 +18,7 @@ import uuid
 import community
 import host_update
 import layout
-from core import Cancelled, Failure, atomic, clone, contained, digest, read, resolve_path, tree_hash, make_dirs
+from core import Cancelled, Failure, atomic, clone, contained, digest, display_version, read, resolve_path, tree_hash, make_dirs
 from library import effective_input, input_identity, require_game, selected_packages, source_path, stage_sources, validate_input
 import milestones as ms
 import toolchain
@@ -437,6 +438,11 @@ def launch(c):
             c.begin("游戏运行中", key="game_running")
             log = c.logs / (c.task + "-game.log")
             started, wall = time.monotonic(), time.time()
+            # 局头一行：开始时刻（带时区）+ 版本 + 程序号（12-18 D-V4D3：诊断包按「这款最近 5 局」收，12-04 的旧崩溃又随 12-18 的报修上传，
+            #   Mac 宿主日志没有时间戳也没有版本行，分诊当成 0.8.3 的新崩溃。取件（定位卡 / 分诊）按这行判新旧：比包里最近一局早一天以上的算旧局）
+            with log.open("a", encoding="utf-8") as head:
+                head.write("[s2a] 本局开始 %s · S2Arm %s · 程序号 %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(wall)),  # 非玩家句
+                                                                    display_version(c.engine) or "?", game["id"].upper()))
             try:
                 import onerom   # 一款一份资源（0.6.0）：游戏跑过加载期后在后台把 Mac 运行版本合并到 iPhone 那份 game.img（玩家不等，退出就停、下次接着）
                 onerom.during(c, game["id"], lambda: c.run([executable, runtime], log, env, cwd=c.library / "temp" / game["id"], on_line=addr_short_watch(c)))
@@ -732,8 +738,27 @@ def folder_stamp(c, game):
     return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest() if rows else None
 
 
-def extract_valid(c, game):
-    """共用解包目录能不能直接复用：快照里的所选包身份与现在相同、文件逐个对得上（只看大小与类型，不读内容）"""
+def reusable_root(c, roots, gid, unpack_ok):
+    """现行产物根能不能复用 → 版本目录 / None。产物根的 romfs.std 软链到共用解包（存放位置不能克隆）时，解包一变它就不能用：
+    已断 / 已换内容（解包被腾掉、重做过），或解包校验不过（unpack_ok 假：接着 ensure_extract 会删掉重解）→ 整个丢掉 roots 按冷出，
+    不留到 root_begin 才报红、白跑一次失败（12-15）"""
+    cur = layout.current_root(c, Path(roots) / (gid + layout.CURRENT))
+    if cur is None:
+        return None
+    why = layout.std_link_broken(c, cur)
+    if not why and not unpack_ok and (Path(cur) / "romfs.std").is_symlink():
+        why = "共用解包校验不过、要重新解包，软链过去的 romfs.std 会跟着变"  # 非玩家句
+    if not why:
+        return cur
+    print(f"[s2a] 产物根不能复用：{why}；丢掉产物根，从解包冷出", file=sys.stderr, flush=True)  # 非玩家句
+    layout.remove_tree(Path(roots))
+    return None
+
+
+def extract_valid(c, game, parked=False):
+    """共用解包目录能不能直接复用：快照里的所选包身份与现在相同、文件逐个对得上（只看大小与类型，不读内容）。
+    parked：romfs.std 腾进了 IMG（park_romfs）、IMG 还在且没换，也算能复用——要用 RomFS 的调用方（ensure_extract）先 restore_romfs 拷回；
+    只读 exefs 的调用方也可传。缺省不算：空间预算等要的是「RomFS 在不在盘上」的物理事实"""
     base = shared_dir(c, game)
     # 快照连同所选包的身份一起记（原先解包目录在按 inputIdentity 分的 <键>/ 下；挪到共用目录后换了所选包 / DLC 不能还认旧解包）
     checkpoint = read(base / "extract-checkpoint.json", {})
@@ -743,10 +768,180 @@ def extract_valid(c, game):
         stamp = folder_stamp(c, game)
         if stamp and checkpoint.get("folderStamp") != stamp:
             raise Failure("游戏文件夹里的文件变了")   # 非玩家句：下面当场接住，只用来判快照作废
-        validate_files(c, base / "extract", checkpoint.get("files"))
+        files = checkpoint.get("files")
+        if parked and isinstance(files, dict) and parked_romfs(c, base / "extract", files):
+            files = {k: v for k, v in files.items() if k != STD}
+            if not files:
+                return True
+        validate_files(c, base / "extract", files)
         return True
     except (Failure, OSError, ValueError, AttributeError, KeyError):
         return False
+
+
+# 出包写完 IMG 不留解包里那份 RomFS（12-16）：解包 = exefs（几十 MB）+ romfs.std（标准 RomFS 镜像，大头）+ DLC；
+#   IMG（pack/img.py v1）的 RomFS 段与 romfs.std 逐字节同一份（img.orig_romfs：镜像只能是原版）。写完 IMG 就删 romfs.std、记一条指针，
+#   重出时从 IMG 段拷回（不重解原件；M 系列 Mac 实测 26.25 GB 40.7 秒）。exefs / ctl / DLC 留着：IMG 里没有 exefs 程序文件，重出要重译。
+STD = "romfs.std"
+PARKED = "romfs.std.in-img.json"   # extract/ 下：{img, offset, length, imgSize, imgMtimeNs, mtimeNs}；romfs.std 不在、这条在 = RomFS 在那份 IMG 里
+SAMPLE = 1 << 16                   # 腾之前逐字节比对的样本块：头、中、尾各一块（同一份的前提靠构造，样本只防构造被打破时静默错）
+
+
+def _img(c):
+    spec = importlib.util.spec_from_file_location("s2a_pack_img", Path(c.engine) / "pack/img.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def parked_romfs(c, extraction, files=None):
+    """解包的 romfs.std 腾进了 IMG、IMG 还在原处且没换（大小、修改时间同指针）、段长同快照 → 指针；否则 None"""
+    return _parked(extraction, files)[0]
+
+
+def parked_why(c, extraction, files=None):
+    """腾过（有指针、romfs.std 不在）但拷回不了 → 一句真原因（IMG 被删 / 被换 / 段长对不上）；没腾过或拷得回 → None"""
+    return _parked(extraction, files)[1]
+
+
+def _parked(extraction, files):
+    extraction = Path(extraction)
+    if (extraction / STD).exists() or not (extraction / PARKED).is_file():
+        return None, None
+    p = read(extraction / PARKED, None)
+    try:
+        img = p["img"]
+        try:
+            st = os.stat(img)
+        except OSError as error:
+            return None, f"游戏 IMG {img} 不在了（{error.strerror}）"  # 非玩家句
+        if st.st_size != p["imgSize"] or st.st_mtime_ns != p["imgMtimeNs"]:
+            return None, f"游戏 IMG {img} 腾之后被换过（大小 {p['imgSize']}→{st.st_size}，修改时间变了）"  # 非玩家句
+        if files is not None and files.get(STD, [None])[0] != p["length"]:
+            return None, f"解包快照记的 RomFS 长度与 IMG 段长 {p['length']} 对不上"  # 非玩家句
+        return p, None
+    except (TypeError, KeyError) as error:
+        return None, f"RomFS 指针记录坏了（{error!r}）"  # 非玩家句
+
+
+def _same_bytes(a, a_at, b, b_at, length):
+    with open(a, "rb") as fa, open(b, "rb") as fb:
+        for at in sorted({0, max(0, length // 2 - SAMPLE // 2), max(0, length - SAMPLE)}):
+            n = min(SAMPLE, length - at)
+            fa.seek(a_at + at); fb.seek(b_at + at)   # seek + read，不用 os.pread：Windows 的 Python 没有 os.pread（12-21 Windows 桌面出安卓包「打包 .s2arm」AttributeError 整单失败；同 merge_extract.py 12-10）
+            if fa.read(n) != fb.read(n):
+                return False
+    return True
+
+
+def park_romfs(c, game, img):
+    """出包写好 IMG 之后：共用解包里的 romfs.std 与 IMG 的 RomFS 段是同一份 → 删 romfs.std、记指针（parked_romfs）。
+    → 腾出的字节数；不是同一份 / 已腾过 / 解包不完整 → 0（不删，照旧留着）。克隆它的产物根版本目录由调用方另处理（park_root_std）"""
+    extraction = shared_dir(c, game) / "extract"
+    std = extraction / STD
+    taken = extraction / TAKEN
+    if taken.is_file():   # 写 IMG 时已接走（pack/img.py take_romfs）：解包那份已不在，按接走记录 + 交付后的 IMG 头记指针
+        return _park_taken(c, game, img, extraction, taken)
+    if not extract_valid(c, game) or not std.is_file() or std.is_symlink():
+        return 0
+    try:
+        h = _img(c).header(str(img))
+    except Exception:   # 不是真 IMG（虚拟描述、读不了）：不腾
+        return 0
+    off, length = h["romfs"]
+    st, ist = std.stat(), os.stat(img)
+    if not off or length != st.st_size or not _same_bytes(std, 0, img, off, length):
+        print(f"[s2a] 解包的 romfs.std 和 {img} 的 RomFS 段不是同一份（{st.st_size} / {length} 字节），留着不腾", file=sys.stderr, flush=True)  # 非玩家句
+        return 0
+    atomic(extraction / PARKED, dict(img=str(Path(img).resolve()), offset=off, length=length, imgSize=ist.st_size,
+                                     imgMtimeNs=ist.st_mtime_ns, mtimeNs=st.st_mtime_ns))
+    std.unlink()
+    # 剩下的 exefs / ctl / DLC 留给下一次重出：打「特意留着」标记（library.KEPT_MARK），启动器空闲清扫（sweep_residue）不当残留删；
+    #   盘紧时照旧按最久没用的先腾（evict_extracts）
+    import library
+    library._kept_mark(c, game["id"]).touch()
+    print(f"[s2a] 解包的 RomFS（{length / 1e9:.1f} GB）已在 IMG 里，删掉解包那份；重出时从 IMG 拷回", file=sys.stderr, flush=True)  # 非玩家句
+    return length
+
+
+TAKEN = "romfs.std.taken.json"   # 同 pack/img.py TAKEN：写 IMG 时接走了解包 romfs.std（边写边腾），{offset, length, mtimeNs}
+
+
+def _park_taken(c, game, img, extraction, taken):
+    """接走记录 → 指针（同 park_romfs 的格式）；接走记录与交付后的 IMG 头对不上（段偏移 / 段长）、或解包快照记的 RomFS 长度不同 → 不记指针
+    （解包 romfs.std 已不在，下次出包快照对不上、重新解包），只记一行。→ 记了指针的 RomFS 字节数，或 0"""
+    t = read(taken, None)
+    taken.unlink(missing_ok=True)
+    try:
+        h = _img(c).header(str(img))
+        files = read(shared_dir(c, game) / "extract-checkpoint.json", {}).get("files") or {}
+        want = (files.get(STD) or [None])[0]
+        if not t or (STD in files and want != t["length"]) or tuple(h["romfs"]) != (t["offset"], t["length"]) or (extraction / STD).exists():
+            print(f"[s2a] 接走记录 {t} 与 {img} 的 RomFS 段 {h['romfs']} / 解包快照长度 {want} 对不上，不记指针（下次出包重新解包）", file=sys.stderr, flush=True)  # 非玩家句
+            return 0
+    except Exception as error:   # IMG 读不了：同上，不记指针
+        print(f"[s2a] 读 {img} 的头失败（{error!r}），接走的 RomFS 不记指针（下次出包重新解包）", file=sys.stderr, flush=True)  # 非玩家句
+        return 0
+    ist = os.stat(img)
+    atomic(extraction / PARKED, dict(img=str(Path(img).resolve()), offset=t["offset"], length=t["length"], imgSize=ist.st_size,
+                                     imgMtimeNs=ist.st_mtime_ns, mtimeNs=t["mtimeNs"]))
+    import library
+    library._kept_mark(c, game["id"]).touch()
+    print(f"[s2a] 解包的 RomFS（{t['length'] / 1e9:.1f} GB）写 IMG 时已接走，记指针；重出时从 IMG 拷回", file=sys.stderr, flush=True)  # 非玩家句
+    return t["length"]
+
+
+def park_root_std(c, version, extraction):
+    """产物根版本目录的 romfs.std 是解包那份的克隆（APFS 不另占，但解包删了它还占着同一块）→ 换成指向解包 romfs.std 的软链 + 身份记录
+    （pack/share_std.py 同一格式：大小 + 修改时间取腾之前那份；拷回时原样设回，阶段开工 share_std check 照过）。已是软链 / 不在 → 不动。→ 换了没有"""
+    std = Path(version) / STD
+    p = read(Path(extraction) / PARKED, None)
+    if not p or std.is_symlink() or not std.is_file() or std.stat().st_size != p["length"]:
+        return False
+    target = os.path.realpath(Path(extraction)) + os.sep + STD
+    rec = Path(version) / ".romfs.std.src"
+    atomic(rec, dict(path=target, size=p["length"], mtime_ns=p["mtimeNs"]))
+    tmp = std.with_name(STD + ".link.tmp")
+    tmp.unlink(missing_ok=True)
+    os.symlink(target, tmp)
+    os.replace(tmp, std)
+    return True
+
+
+def restore_romfs(c, extraction, p):
+    """把腾进 IMG 的 RomFS 段拷回解包 romfs.std（同目录临时名写完改名，修改时间设回腾之前那份）→ 字节数。
+    拷回失败照实报（盘满 / 读写错，带原句），不退回重解原件：退回会把真问题（IMG 坏、盘坏）藏起来"""
+    extraction = Path(extraction)
+    c.emit("message", f"从这款的游戏 IMG 取回 RomFS（{p['length'] / 1e9:.1f} GB，不重新解包原件）")
+    tmp = extraction / (STD + ".part")
+    t0 = time.monotonic()
+    try:
+        tmp.unlink(missing_ok=True)
+        with open(p["img"], "rb") as src, open(tmp, "xb") as dst:
+            at, left, block = p["offset"], p["length"], 8 << 20
+            src.seek(at)   # 顺序读，不用 os.pread（Windows 的 Python 没有，见 _same_bytes）
+            while left:
+                c.check()
+                b = src.read(min(block, left))
+                if not b:
+                    raise OSError(errno.EIO, f"游戏 IMG 在偏移 {at} 提前读完，比记录的短 {left} 字节", p["img"])  # 非玩家句
+                dst.write(b)
+                at += len(b)
+                left -= len(b)
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.utime(tmp, ns=(time.time_ns(), p["mtimeNs"]))
+        os.replace(tmp, extraction / STD)
+    except OSError as error:
+        code = "disk_full" if error.errno == errno.ENOSPC else "disk_io_error"
+        raise Failure(f"从游戏 IMG 拷回 RomFS 失败：{error.strerror or error}（{error.filename or p['img']}）", code=code,  # 非玩家句
+                      internal=f"restore_romfs {p['img']} 偏移 {p['offset']} 长 {p['length']}：{error!r}") from error  # 非玩家句
+    finally:
+        tmp.unlink(missing_ok=True)
+    (extraction / PARKED).unlink(missing_ok=True)
+    dt = time.monotonic() - t0
+    print(f"[s2a] RomFS 从 IMG 拷回 {p['length'] / 1e9:.2f} GB / {dt:.1f} 秒（{p['length'] / 1e9 / max(dt, 1e-3):.2f} GB/s）", file=sys.stderr, flush=True)  # 非玩家句
+    return p["length"]
 
 
 def reader_program(c):
@@ -758,6 +953,35 @@ def reader_program(c):
     return exe
 
 
+DIRECT_LOG_TAIL = 256 << 10   # 直连缓存每份日志拷进任务日志的尾部字节数（单份诊断日志上限 8 MiB 的零头：0 支 / 工具出错的结论都在末尾）
+
+
+def keep_direct_logs(c):
+    """直连库只能运行时现编时（warn_offline_empty）：这款直连缓存 logs/ 里抽取各步的日志（extract / split / s2x / ue_pak / glslc 与 RomFS 普查 romfs_census，
+    graphics/tools/direct/direct_lib.py 出空库时留下）取尾部拷进本任务的 logs/<任务>-stages/direct_<名>，诊断包随任务收（#3315：原先诊断里只有一句结论，
+    得回头找玩家要日志和文件清单）。拷不成只记一行，不改变出包结果"""
+    gid = c.r.get("gameId")
+    if not gid:
+        return
+    import library
+    src, dest = library.direct_cache_dir(c, gid) / "logs", c.logs / (c.task + "-stages")
+    try:
+        for log in sorted(src.glob("*.log")) if src.is_dir() else []:
+            if layout.os_junk(log.name) or log.is_symlink() or not log.is_file():
+                continue
+            with open(log, "rb") as f:
+                size = f.seek(0, os.SEEK_END)
+                f.seek(max(0, size - DIRECT_LOG_TAIL))
+                data = f.read(DIRECT_LOG_TAIL)
+            if size > DIRECT_LOG_TAIL:   # 从整行起，开头记一笔丢了多少
+                cut = data.find(b"\n") + 1
+                data = f"（前 {size - len(data) + cut} 字节略）\n".encode() + data[cut:]  # 非玩家句
+            make_dirs(dest)
+            (dest / ("direct_" + log.name)).write_bytes(data)
+    except OSError as error:
+        print(f"[s2a] 直连抽取日志没拷进任务日志：{c.redact(str(error))}", file=sys.stderr)  # 非玩家句
+
+
 def warn_offline_empty(c, root, prev=None):
     """直连库只能运行时现编（runtime_only_lib.sh 写 shaders/direct/runtime_only.txt，原因由 core.runtime_only_why 取）：出包照常算成功，但完成页要说（#470：
     抽取红、离线 0 支，完成页却是纯绿的「出包完成」、diagnostics 为空）。Mac 包（build.prepare）与 iPhone 包（ipa.build）共用。
@@ -766,6 +990,7 @@ def warn_offline_empty(c, root, prev=None):
     if not p.is_file():
         return
     from core import pkg_srcs, runtime_only_why
+    keep_direct_logs(c)
     why = runtime_only_why(p.parent)
     if prev:
         if pkg_srcs().direct_src(str(root), prev)[1]:   # 出包侧的同一份判法（pack/pkg_srcs.py）
@@ -812,6 +1037,18 @@ def collect_degrade(c, root):
     except OSError as e:
         c.emit("message", f"降级表没存进日志目录（{e}），诊断包里会少这一份；出包结果不受影响")
     return list(dict.fromkeys(r["hint"] for r in rows if r["hint"]))
+
+
+def degrade_tool_error(c, root):
+    """降级表里的 tool_error 行（直连库工具出错，pack/stage_extract.sh 写）→ 「直连库工具出错：原因」，任务日志记一行；没有给 None。
+    内部按失败计（作业结果 directToolError），玩家完成卡只见同表那条普通提示（collect_degrade 已收进 notes，12-21）"""
+    for p in sorted(Path(root).glob("degrade.*.tsv")) if root else ():
+        rows, _ = degrade_rows(p.read_text(encoding="utf-8", errors="replace"))
+        te = next((r["note"] or "直连库工具出错" for r in rows if r["kind"] == "tool_error"), None)  # 非玩家句
+        if te:
+            c.emit("message", f"{te}（内部按失败计：直连库没离线编出、运行时首遇现编；完成卡只给普通提示）")  # 非玩家句
+            return te
+    return None
 
 
 def extract_nup(c, game, packages, extraction, env, logs):
@@ -898,9 +1135,13 @@ def ensure_extract(c, game, packages, env, logs, valid=None, prefetch=False):
     extraction = base / "extract"
     identity, stamp = input_identity(game), folder_stamp(c, game)   # 指纹取在解包前：解包期间又改了，下次照样认得出
     if valid is None:
-        valid = extract_valid(c, game)
+        valid = extract_valid(c, game, parked=True)
     ms.reuse(c, "unpack", valid)   # 打 iPhone 包在这一步开始后才判：当场改标、重发计划
     ms.enter(c, "unpack")
+    why = None if valid else parked_why(c, extraction)
+    if why:   # RomFS 腾进过 IMG、现在拷不回：不悄悄重解，黄字写明原因再重解原件
+        print(f"[s2a] RomFS 拷不回：{why}；这次重新解包原件", file=sys.stderr, flush=True)  # 非玩家句
+        c.diagnostic("游戏 IMG 取不回 RomFS，这次重新解包原件：" + why, code="romfs_restore_unavailable", severity="warning")  # 非玩家句
     if not valid and extraction.exists():
         from library import _rmtree, drop_kept_mark
         drop_kept_mark(c, game["id"])
@@ -949,17 +1190,36 @@ def ensure_extract(c, game, packages, env, logs, valid=None, prefetch=False):
         isa = npdm_isa(c, extraction / "exefs/main.npdm", logs / "npdm_isa.log", env)
         if c.last_rc != 0 or isa != "aarch64":
             raise Failure("合并后的游戏程序不是有效的 AArch64 NPDM（nx_unpack --npdm-isa：" + (isa or "无输出") + "）。")  # 非玩家句
-        # 所选 DLC 有一行文件数 -1（nx_unpack：数据不在给的文件里 = 只有授权，或数据分区解不开）：本体照常出、不挡，
-        #   但不能静默变成仅授权——同 oneclick / pack/stages/aoc.sh 与出包完成的口径发黄字 aoc_missing，完成页画「完成（有警告）」
+        # 所选 DLC 有没解出数据的行（nx_unpack 文件数 -1 = 数据不在给的文件里，-2 = 数据在、解不开，第 6 列 why 写缺什么）：本体照常出、不挡，
+        #   但不能静默——同 oneclick / pack/stages/aoc.sh 与出包完成的口径发黄字 aoc_missing，完成页画「完成（有警告）」，逐份说清缺什么
         #   （审计 P1-89：原先整单失败、本体也不出，如暗黑2 卡带里 100 KB 的密钥代号 DLC；命令行 oneclick 不拦本体，两边口径不一）
         rows = (extraction / "aoc.tsv").read_text().splitlines() if (extraction / "aoc.tsv").is_file() else []
-        lic = [row.split("\t")[1] for row in rows[1:] if row.strip() and int(row.split("\t")[3]) < 0]
-        if lic:
-            c.diagnostic("追加内容 %d 份只有授权或数据解不开，包里不含（%s）" % (len(lic), "、".join(lic[:5]) + (" 等" if len(lic) > 5 else "")), code="aoc_missing", severity="warning")
+        note = aoc_missing_note(rows)
+        if note:
+            c.diagnostic(note, code="aoc_missing", severity="warning")
         atomic(base / "extract-checkpoint.json", {"inputIdentity": identity, "files": snapshot(c, extraction), **({"folderStamp": stamp} if stamp else {})})
     else:
+        parked = parked_romfs(c, extraction)
+        if parked:
+            restore_romfs(c, extraction, parked)
         c.emit("cache", "已验证并复用解包产物", cacheHit=True)
     return extraction
+
+
+def aoc_missing_note(rows):
+    """aoc.tsv 各行（含表头）→ 完成页黄字：没解出数据的 DLC 逐份写标题号与缺什么（最多 5 份，余下写个数）；都解出 → 空串。
+    -1 = 选的文件里没有这份 DLC 的数据（游戏里当没装）；-2 = 数据在、解不开（why 列：缺票据 / 缺第几代主密钥 / 校验不过）"""
+    bad = []
+    for row in rows[1:]:
+        cols = row.split("\t")
+        if len(cols) < 4 or not row.strip() or not cols[3].lstrip("-").isdecimal() or int(cols[3]) >= 0:
+            continue
+        why = cols[5] if len(cols) > 5 and cols[5] else ("数据在原件里、解不开" if cols[3] == "-2" else "选的文件里没有它的数据")  # 非玩家句：拼进下面整句的 {1}，同出包工具写的原因
+        bad.append("%s：%s%s" % (cols[1], why, "，游戏里当没装" if cols[3] != "-2" else ""))  # 非玩家句：拼句片段
+    if not bad:
+        return ""
+    more = "；另 %d 份" % (len(bad) - 5) if len(bad) > 5 else ""  # 非玩家句：拼进下面整句的 {1}
+    return "追加内容 %d 份没解出数据，包里不含（%s）" % (len(bad), "；".join(bad[:5]) + more)
 
 
 def oneclick_kuan(c, gid):
@@ -1134,8 +1394,12 @@ def prepare(c):
         make_dirs(root)
         # 会复用缓存的步：共用解包快照对得上 → 解包；现行镜像就是从这一份产物根（同样的代码、工具、输入）出的（game.json imageKey）→ 改写与准备资源、
         #   直连库（各阶段按键跳过）。直连库若其实要重出（跑局知识等变了，DirectWatcher 看到直连临时版本），当场改回冷步
-        unpack_ok = extract_valid(c, game)
-        warm = layout.game_info(c, game["id"]).get("imageKey") == key and layout.current_root(c, root / "roots" / (game["id"] + layout.CURRENT)) is not None
+        unpack_ok = extract_valid(c, game, parked=True)
+        parked = unpack_ok and parked_romfs(c, shared_dir(c, game) / "extract")
+        if parked:   # RomFS 腾进了别的平台出的 IMG：产物根的 romfs.std 可能软链到解包那份，判复用（reusable_root）前先拷回
+            restore_romfs(c, shared_dir(c, game) / "extract", parked)
+        cur_root = reusable_root(c, root / "roots", game["id"], unpack_ok)
+        warm = layout.game_info(c, game["id"]).get("imageKey") == key and cur_root is not None
         ms.plan(c, size_gb, "build_dual", reused=(["unpack"] if unpack_ok else []) + (["refresh", "analyze", "direct"] if warm else []))
         logs = c.logs / c.task
         make_dirs(logs)
@@ -1179,6 +1443,7 @@ def prepare(c):
             shutil.rmtree(src, ignore_errors=True)
         warn_offline_empty(c, current)
         notes = collect_degrade(c, current)   # 降级继续的玩家提示：随结果交给完成卡（v0.3.1）
+        tool_error = degrade_tool_error(c, current)
         ms.enter(c, "host")
         host = compile_host(c, fingerprint, env, logs)
         ms.enter(c, "install")
@@ -1201,7 +1466,8 @@ def prepare(c):
                             engine="S2Arm", gameId=game["id"], gameName=game["name"], compatibility="unverified",
                             files=snapshot(c, temporary), **(host_update.engine_compat(c) or {}),   # 只换宿主的判据（host_update.py）
                             **rewrite_marks(c, game["id"], current),
-                            bfGen=__import__("sgrade_bf").BF_GEN, libGen=host_update.LIB_GEN, builtBy=host_update.built_by(c))   # 直连库的可读瓦片版代数（S 级升级按它判要不要补 _bf，pack/jobs/sgrade_bf.py）   # 改写产物出自哪版改写器：改写器修了，起局前只核记号不同的（rewrite_refresh.refresh_mac）
+                            bfGen=__import__("sgrade_bf").BF_GEN, libGen=host_update.LIB_GEN, builtBy=host_update.built_by(c),
+                            **host_update.xfp_mark(temporary / "shaders/direct"))   # 出这份库的翻译器指纹：翻译器修复清单 mac 那一档按它定位置   # 直连库的可读瓦片版代数（S 级升级按它判要不要补 _bf，pack/jobs/sgrade_bf.py）   # 改写产物出自哪版改写器：改写器修了，起局前只核记号不同的（rewrite_refresh.refresh_mac）
             atomic(temporary / "manifest.json", manifest)   # v0.2.3 清理：不再紧接着全量复验——清单就是同一进程刚从这些文件量出来的
             sha = host_update.install_host(c, host)
             c.check()
@@ -1235,4 +1501,5 @@ def prepare(c):
         import sizes
         host_update.tidy(c, "刷新游戏占用大小", sizes.refresh, c, game["id"])   # 每款各部分大小写回 game.json（游戏库只读不量）
         return dict(gameId=game["id"], outputPath=str(image), outputBytes=_part_bytes([image]), target="macos-arm64", compatibility="unverified",
-                    boost=patches.boost(c, game, image, layout.game_info(c, game["id"]).get("sgradeResult", {}).get("mac")), **({"notes": notes} if notes else {}))
+                    boost=patches.boost(c, game, image, layout.game_info(c, game["id"]).get("sgradeResult", {}).get("mac")), **({"notes": notes} if notes else {}),
+                    **({"directToolError": tool_error} if tool_error else {}))

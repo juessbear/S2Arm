@@ -8,7 +8,7 @@ void s2a_snap_arena_get(uint64_t *base, uint64_t *used, uint64_t *vused) __attri
 int nvn2_snap_gs_save(FILE *f) __attribute__((weak));   // nvn2.c（Switch 2 图形系统启动记账）
 int rp_res_gpu_tex_each(void (*cb)(void *ctx, const tex_t *t), void *ctx);   // rp_res.c
 
-enum { RP_SNAP_LIVE_MAGIC = 0x314C5352u /* "RSL1" */, RP_SNAP_LIVE_VER = 2 /* 2：多了 gfx_vpool.bin，不兼容版本 1 */ };
+enum { RP_SNAP_LIVE_MAGIC = 0x314C5352u /* "RSL1" */, RP_SNAP_LIVE_VER = 3 /* 2：多了 gfx_vpool.bin；3：gfx_rp.bin 的池表项带池对象。都不兼容旧版本 */ };
 struct rp_snap_live { uint32_t magic, ver; uint64_t fence, ticket, frame, serial, ca_base, ca_used, va_used; };   // gfx_live.bin，64 字节
 
 // 解码器状态的存 / 读由 nvn2_codec.c 开局时登记过来（强定义，盖过它那边的弱空实现；不直接引用：回放核单测不链视频解码模块）
@@ -101,16 +101,16 @@ static FILE *rs_open(const char *dir, const char *name, uint32_t magic, int step
 }
 static int rs_has(const char *dir, const char *name) { char p[1200]; snprintf(p, sizeof p, "%s/%s", dir, name); return access(p, F_OK) == 0; }
 // 池表载回时每个池的写跟踪登记：虚拟池区里的池（虚拟池的物理段存储）不加——虚拟池映射（页表段 / 别名段）由 hle_nvn.c 重建，运行时 vrun_set 同样不对它们加写跟踪
-static void rs_pool_track(const void *mem, uint64_t size) { if (s2a_vp_arena_has(mem, size)) return; play_pool_track(mem, size); }
+static void rs_pool_track(const void *own, const void *mem, uint64_t size) { if (s2a_vp_arena_has(mem, size)) return; play_pool_track(own, mem, size); }
 static const void *rs_tex_lookup(uint64_t ser) { return rp_tex_live_addr(ser); }   // hle_snap_ft_restore 要的签名
 
 int rp_snap_restore(const char *dir) {
     if (!s2a_window_get || !s2a_snap_arena_get || !nvn_serial_floor || !s2a_snap_arena_set || !s2a_cmd_arena_has || !hle_snap_restore || !s2a_hle_pk_load ||
-        !nvn_dirty_add_range || !nvn_gva_restore || !s2a_source_keep || !s2a_source_pin_key || !hle_snap_ft_restore || !s2a_mem_mapped || !nvn_hle_submit_lock || !nvn_hle_submit_unlock ||
+        !nvn_dirty_add_range_obj || !nvn_gva_restore || !s2a_source_keep || !s2a_source_pin_key || !hle_snap_ft_restore || !s2a_mem_mapped || !nvn_hle_submit_lock || !nvn_hle_submit_unlock ||
         !s2a_hle_vpool_load || !s2a_hle_vpool_alias_replay || !s2a_vp_arena_has)
         return rs_red("恢复缺件：%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s没链进来", s2a_window_get ? "" : "s2a_window_get ", s2a_snap_arena_get ? "" : "s2a_snap_arena_get ", nvn_serial_floor ? "" : "nvn_serial_floor ",
                       s2a_snap_arena_set ? "" : "s2a_snap_arena_set ", s2a_cmd_arena_has ? "" : "s2a_cmd_arena_has ", hle_snap_restore ? "" : "hle_snap_restore ", s2a_hle_pk_load ? "" : "s2a_hle_pk_load ",
-                      nvn_dirty_add_range ? "" : "nvn_dirty_add_range ", nvn_gva_restore ? "" : "nvn_gva_restore ", s2a_source_keep ? "" : "s2a_source_keep ", s2a_source_pin_key ? "" : "s2a_source_pin_key ",
+                      nvn_dirty_add_range_obj ? "" : "nvn_dirty_add_range_obj ", nvn_gva_restore ? "" : "nvn_gva_restore ", s2a_source_keep ? "" : "s2a_source_keep ", s2a_source_pin_key ? "" : "s2a_source_pin_key ",
                       hle_snap_ft_restore ? "" : "hle_snap_ft_restore ", s2a_mem_mapped ? "" : "s2a_mem_mapped ", nvn_hle_submit_lock && nvn_hle_submit_unlock ? "" : "nvn_hle_submit_lock/unlock ",
                       s2a_hle_vpool_load ? "" : "s2a_hle_vpool_load ", s2a_hle_vpool_alias_replay ? "" : "s2a_hle_vpool_alias_replay ", s2a_vp_arena_has ? "" : "s2a_vp_arena_has ");
     uint64_t wb = 0, ws = 0; s2a_window_get(&wb, &ws);   // 后面各步都用这一份窗口
@@ -226,9 +226,8 @@ int rp_snap_grab(uint8_t **rgb, uint32_t *w, uint32_t *h, uint64_t wait_ns) {
     *rgb = NULL; *w = *h = 0;
     pthread_mutex_lock(&g_sg_one); pthread_mutex_lock(&g_sg_mu);
     g_sg_gen++; g_sg_done = 0; g_sg_wait = 1; g_sg_rgb = NULL; g_sg_why[0] = 0; atomic_store(&g_sg_req, 1);
-    struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);   // 条件变量缺省按 CLOCK_REALTIME 计时
-    { const uint64_t ns = (uint64_t)dl.tv_nsec + wait_ns; dl.tv_sec += (time_t)(ns / 1000000000ull); dl.tv_nsec = (long)(ns % 1000000000ull); }
-    while (!g_sg_done && pthread_cond_timedwait(&g_sg_cv, &g_sg_mu, &dl) != ETIMEDOUT) {}
+    const uint64_t deadline = mono_now_ns() + wait_ns;   // 单调钟（mono_wait.h，rp_exec.c 同款）
+    while (!g_sg_done && mono_cond_wait_until(&g_sg_cv, &g_sg_mu, deadline) != ETIMEDOUT) {}
     const int done = g_sg_done; uint8_t *got = g_sg_rgb; const uint32_t gw = g_sg_w, gh = g_sg_h; char why[160]; memcpy(why, g_sg_why, sizeof why);
     g_sg_wait = 0; g_sg_rgb = NULL; atomic_store(&g_sg_req, 0);
     pthread_mutex_unlock(&g_sg_mu); pthread_mutex_unlock(&g_sg_one);
