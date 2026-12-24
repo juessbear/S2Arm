@@ -292,11 +292,21 @@ VP_CASES = {'vpool-roundtrip': ({}, ''), 'vpool-roundtrip-adjacent-pools': ({}, 
             'vpool-save-phys-gone': ({}, '已不在任何池里'), 'vpool-save-outside-arena': ({'T_NO_ARENA': '1'}, '不在虚拟池区'),
             'vpool-load-pool-mismatch': ({}, '【红】'), 'vpool-load-dup': ({}, '【红】'), 'vpool-load-truncated': ({}, '【红】'), 'vpool-load-bad-ver': ({}, '版本'),
             'vpool-load-pool-unmapped': ({}, '池对象地址不可读'), 'vpool-save-pool-mismatch': ({}, '池对象对不上'), 'vpool-save-sh-outside-run': ({'T_PAGE16': '1'}, '副本页不按宿主页对齐或不在任何 run 里'),
-            'live-objects': ({}, '')}
+            'live-objects': ({}, ''), **{f'hle-bad-{k}': ({}, '') for k in ('texpool', 'samppool', 'filltex', 'chunks', 'carving')}}
 if r.returncode == 0:
     for case, (env, need) in VP_CASES.items():
         r = subprocess.run([str(vp_exe), case], capture_output=True, text=True, timeout=30, env=clean_env | env)
         record(case, r, r.returncode == 0 and need in r.stderr)
+
+# codec-*：坏 gfx_codec.bin（nvn2_codec.c nvn2_snap_codec_restore 的下标），按 ASan 编
+cd_exe = out / 'snap-codec'
+r = subprocess.run([a.cc, '-std=gnu11', '-D_GNU_SOURCE', '-D__ANDROID__', '-D__builtin_dump_struct(a,b)=', '-pthread', '-w', '-no-pie', '-O0', '-g', '-fsanitize=address'] + nvn_inc +
+                   [f'-DCODEC_SRC="{nvn_dir / "nvn2_codec.c"}"', str(test.with_name('snap_codec_test.c')), '-o', str(cd_exe), '-Wl,--unresolved-symbols=ignore-all'], capture_output=True, text=True)
+record('codec-build', r, r.returncode == 0)
+if r.returncode == 0:
+    for case in ['ok', 'codec', 'counter', 'ring-head', 'ring-count', 'fill-entry', 'last', 'pool']:
+        r = subprocess.run([str(cd_exe), case], capture_output=True, text=True, timeout=30, env=clean_env | {'ASAN_OPTIONS': 'detect_leaks=0'})
+        record(f'codec-{case}', r, r.returncode == 0 and f'PASS {case}' in r.stdout)
 
 # snap-thread-admit / snap-thread-apple：恢复的线程（snap_thread_main）在安卓上走与新线程（thread_main）同一套准入，苹果不走。
 #   宿主跑不了 thread.c 的安卓线程（fault/tests/run_thread.py 缺 NDK 头），按预处理后的函数体核结构。苹果缺 mach 等头文件：去掉 #include 后按 __APPLE__=1 解 #if
@@ -475,12 +485,12 @@ if r.returncode == 0:
 # snap-freeze-*：安卓内存 svc 入口的冻结停放（snap_freeze_test.c 收进真 thread.c，-D__ANDROID__）。真机 0x21 线程停在 s2a_android_memory_svc_enter、
 #   park_at 原先清成 0，5 次冻结都到不齐（12-17 小米 24122RKC7C PICO PARK）。顶层门帧停放按入口记；0x23 的嵌套分派（31 格副本）只因即时存档冻结时不停
 #   变异体经私有目录换 thread.c（-I 排在 runtime/src 前；thread.c 的相对 include 经 android 链接回仓库）
-def freeze_build(name, tsrc=None):
-    exe = out / name; pre = []
+def freeze_build(name, tsrc=None, extra=()):
+    exe = out / name; pre = list(extra)
     if tsrc is not None:
         d = out / f'{name}-src'; (d / 'runtime/src').mkdir(parents=True, exist_ok=True); (d / 'runtime/src/thread.c').write_text(tsrc)
         if not (d / 'android').exists(): (d / 'android').symlink_to(root / 'android')
-        pre = ['-I', str(d / 'runtime/src')]
+        pre += ['-I', str(d / 'runtime/src')]
     r = subprocess.run([a.cc, '-std=gnu11', '-D_GNU_SOURCE', '-D__ANDROID__', '-DS2A_UNIT_TEST', '-pthread', '-Wall', '-Wextra', '-Werror', '-Wno-misleading-indentation', '-Wno-format-truncation']
                        + pre + inc + ['-I', str(root), str(test.with_name('snap_freeze_test.c')), str(test.with_name('snap_freeze_xs.c')), '-o', str(exe)], capture_output=True, text=True)
     return r, exe
@@ -492,6 +502,12 @@ if r.returncode == 0:
                       ('gate-life', []), ('gate-snap', []), ('guest-return-life', [])]:
         r = subprocess.run([str(freeze_exe), case] + lim, capture_output=True, text=True, timeout=30, env=clean_env)
         record(f'snap-freeze-{case}', r, r.returncode == 0 and f'PASS {case}' in r.stdout)
+# bad-*：坏快照的个数（句柄记录多过句柄表、线程条数 / 句柄日志项数远多过内容），按 ASan 编一份跑：回 -1、不越界
+r, bad_exe = freeze_build('snap-bad-kernel', extra=['-fsanitize=address', '-g']); record('snap-bad-kernel-build', r, r.returncode == 0)
+if r.returncode == 0:
+    for case in ['bad-handles', 'bad-threads', 'bad-hlog']:
+        r = subprocess.run([str(bad_exe), case], capture_output=True, text=True, timeout=30, env=clean_env | {'ASAN_OPTIONS': 'detect_leaks=0:allocator_may_return_null=1:max_allocation_size_mb=1024'})
+        record(case, r, r.returncode == 0 and f'PASS {case}' in r.stdout)
 
 # dump-mod-range（阶段 4b-1）：dump_mem 在窗口之外再扫模块区（s2a_snap_mod_range 回的 [g_mod_base, 已切字节)）。主机上没有跑真 dump_mem 的夹具（需要冻结的游戏线程 + 真映射），
 #   这里核源码接线：dump_mem 里的 s2a_snap_mod_range( 在 #if !defined(__APPLE__) 里、在 snap_plat_region_next( 扫描循环之前；外层区段循环遇「放弃 / 别名建不出」就停；

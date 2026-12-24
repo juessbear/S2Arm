@@ -3075,6 +3075,7 @@ int s2a_snap_svcmem_load(FILE *f) {
             if (*np == *cp) { *cp = *cp ? *cp * 2 : 64; *pp = realloc(*pp, sizeof **pp * (size_t)*cp); }
             (*pp)[*np].lo = sfr_u64(&r, 1, 0); (*pp)[*np].hi = sfr_u64(&r, 2, 0); (*pp)[*np].perm = (uint32_t)sfr_u64(&r, 3, 0); (*np)++; break; }
         case 5: { uint64_t ix = sfr_u64(&r, 1, 0); uint8_t v = (uint8_t)sfr_u64(&r, 2, 0); nz++;
+            if (ix >= L.alias_size / HPG) { LOG("【红】即时存档恢复：物理映射页号 %llu 超出别名区，拒绝恢复", (unsigned long long)ix); e = -1; break; }
             *amask_at(L.alias_base + ix * HPG) = v;
             uint64_t a = L.alias_base + ix * HPG, wb, ws; s2a_window_get(&wb, &ws);
             if (a + HPG > wb + ws) { far_pages++; break; }

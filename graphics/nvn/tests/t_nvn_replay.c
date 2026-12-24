@@ -4020,6 +4020,18 @@ static void t_snap_restore(void) {
         const int red0 = g_red_lines, rp0 = g_red_play;
         CHECK(rp_snap_restore(d) == -1 && g_red_lines == red0 + 2 && g_red_play == rp0 && !strncmp(g_prev_red, "即时存档恢复：【红】", strlen("即时存档恢复：【红】")) && strstr(g_last_red, "恢复第 7 步"));
         printf("snap-restore-gpu-corrupt：%s / %s\n", g_prev_red, g_last_red); snap_rmdir(d); }
+    // snap-restore-shadow-wrap：影子块长度改成 2^64 - 1（起点 + 长度回绕到起点前一字节，按页取整后只映射一页）：打红回 -1，紧邻的下一页一字节不动
+    {   uint8_t *const old = g_shadow_pg; const size_t pg = (size_t)getpagesize(); uint8_t *two = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); CHECK(two != MAP_FAILED); g_shadow_pg = two;
+        snap_rt_save(d, sh0, 0); const uint64_t huge = UINT64_MAX; CHECK(snap_patch(d, "gfx_shadow.bin", 4 + 8, &huge, 8) == 0);
+        static uint8_t junk[40000]; memset(junk, 0x77, sizeof junk); CHECK(snap_patch(d, "gfx_shadow.bin", 4 + 16 + SHADOW_N, junk, sizeof junk) == 0);
+        snap_rt_clear(); memset(two + pg, 0xA5, pg); const int red0 = g_red_lines;
+        CHECK(rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "恢复第 2 步"));
+        size_t hit = 0; for (size_t i = 0; i < pg; i++) hit += two[pg + i] != 0xA5;
+        printf("snap-restore-shadow-wrap：紧邻页被写 %zu 字节\n", hit); CHECK(hit == 0);
+        g_shadow_pg = old; munmap(two, 2 * pg); snap_rmdir(d); }
+    // snap-restore-gpu-size-wrap：gfx_gpu.bin 第一条贴图的存储长度改成 2^64 - 16（起点 + 长度回绕到窗口里）：第 7 步打红回 -1
+    {   snap_rt_save(d, sh0, 0); const uint64_t huge = UINT64_MAX - 15; CHECK(snap_patch(d, "gfx_gpu.bin", 4 + (long)offsetof(tex_t, L.size), &huge, 8) == 0 && sizeof g_snap_obj.L.size == 8); snap_rt_clear();
+        const int red0 = g_red_lines; CHECK(rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "恢复第 7 步")); snap_rmdir(d); }
     // snap-restore-reject-magic：gfx_live.bin 魔数换成苹果的：打红回 -1，前端一样没动
     {   snap_rt_save(d, sh0, 0); const uint32_t apple = 0x31534E4Eu; CHECK(snap_patch(d, "gfx_live.bin", 0, &apple, 4) == 0); snap_rt_clear(); const int red0 = g_red_lines;
         CHECK(rp_snap_restore(d) == -1 && g_red_lines > red0 && strstr(g_last_red, "【红】") && g_hle_restores == 0 && g_floor_calls == 0);

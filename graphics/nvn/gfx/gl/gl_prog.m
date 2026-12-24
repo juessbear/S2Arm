@@ -789,7 +789,7 @@ int gl_prog_snap_save(FILE *f) {
     GLOG("即时存档：GL 程序 %u 个", np);
     return sfw_end(&w);
 }
-static char *blob_str(const sfr *r, uint16_t id, size_t *len) { uint32_t n; const char *p = sfr_get(r, id, &n); if (!p) return NULL; char *s = malloc(n + 1); memcpy(s, p, n); s[n] = 0; if (len) *len = n; return s; }
+static char *blob_str(const sfr *r, uint16_t id, size_t *len) { uint32_t n; const char *p = sfr_get(r, id, &n); if (!p) return NULL; char *s = malloc((size_t)n + 1); if (!s) return NULL; memcpy(s, p, n); s[n] = 0; if (len) *len = n; return s; }
 int gl_prog_snap_restore(FILE *f) {
     lib_load();
     sfr r; if (sfr_sec(&r, f, "gl.shader", 1)) return -1; int bad = 0, nfn = 0, nrt = 0, nmiss = 0;
@@ -804,12 +804,14 @@ int gl_prog_snap_restore(FILE *f) {
     if (bad || sfr_sec(&r, f, "gl.program", 1)) return -1;
     while (sfr_rec(&r) == 1) {
         GLuint nm = 0; GLSF_R(&r, GG_NAME, nm); struct gl_program *p = calloc(1, sizeof *p); if (!nm || !p) { free(p); continue; }
-        GLSF_R(&r, GG_SH, p->sh); GLSF_R(&r, GG_LINKED, p->linked); GLSF_R(&r, GG_VALID, p->validated); GLSF_R(&r, GG_UBSLOT, p->ub_slot); GLSF_R(&r, GG_UBSIZE, p->ub_size);
-        for (int st = 0; st < 2; st++) if (p->ub_size[st] > 0) { p->ub[st] = calloc(1, (size_t)p->ub_size[st]); sfr_into(&r, st ? GG_UB1 : GG_UB0, p->ub[st], (uint32_t)p->ub_size[st]); }
+        GLSF_R(&r, GG_SH, p->sh); GLSF_R(&r, GG_LINKED, p->linked); GLSF_R(&r, GG_VALID, p->validated); GLSF_R(&r, GG_UBSLOT, p->ub_slot); GLSF_R(&r, GG_UBSIZE, p->ub_size); int cnt_bad = p->ub_size[0] < 0 || p->ub_size[1] < 0;
+        for (int st = 0; st < 2; st++) if (p->ub_size[st] > 0) { p->ub[st] = calloc(1, (size_t)p->ub_size[st]); if (!p->ub[st]) { cnt_bad = 1; continue; } sfr_into(&r, st ? GG_UB1 : GG_UB0, p->ub[st], (uint32_t)p->ub_size[st]); }
         GLSF_R(&r, GG_SMP, p->smp); GLSF_R(&r, GG_NSMP, p->nsmp); GLSF_R(&r, GG_NU, p->nu);
-        if (p->nu > 0) { p->u = calloc((size_t)p->nu, sizeof *p->u); sfr_into_conv(&r, GG_U, p->u, (uint32_t)(p->nu * sizeof *p->u), "gl.uniform", (uint32_t)sizeof *p->u); }
+        if (p->nu > 0) { p->u = calloc((size_t)p->nu, sizeof *p->u); if (!p->u) cnt_bad = 1; else sfr_into_conv(&r, GG_U, p->u, (uint32_t)(p->nu * sizeof *p->u), "gl.uniform", (uint32_t)sizeof *p->u); }
         GLSF_R(&r, GG_WDEPTH, p->writes_depth); GLSF_R(&r, GG_BLK, p->blk); GLSF_R(&r, GG_NBLK, p->nblk); GLSF_R(&r, GG_ATTR, p->attr); GLSF_R(&r, GG_NATTR, p->nattr);
         GLSF_R(&r, GG_BIND, p->bind); GLSF_R(&r, GG_NBIND, p->nbind); GLSF_R(&r, GG_LKEY, p->lkey); p->lsrc[0] = blob_str(&r, GG_LSRC0, NULL); p->lsrc[1] = blob_str(&r, GG_LSRC1, NULL);
+        // 个数从快照读出、之后当定长数组的循环上界用：超出数组的是坏文件
+        if (cnt_bad || p->nu < 0 || p->nsmp < 0 || p->nsmp > 16 || p->nblk < 0 || p->nblk > 8 || p->nattr < 0 || p->nattr > 16 || p->nbind < 0 || p->nbind > 16) { program_destroy(p); bad = 1; continue; }
         if (p->linked) {
             for (int st = 0; st < 2; st++) {
                 const librow *lr = lib_find(p->lkey[st], st);

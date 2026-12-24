@@ -2423,7 +2423,7 @@ int nvn2_snap_codec_restore(FILE *f) {
         if (hh && !g_slot[i].hev) LOG("【红】即时存档恢复：视频同步点槽 %d 的事件句柄 %#x 在 B 里没有", i, hh); }
     pthread_mutex_unlock(&g_sp_mu);
     uint32_t n = 0; if (e || fread(&n, 4, 1, f) != 1) return -1;
-    for (uint32_t i = 0; i < n; i++) { uint64_t r[6]; if (fread(r, sizeof r, 1, f) != 1) return -1;
+    for (uint32_t i = 0; i < n; i++) { uint64_t r[6]; if (fread(r, sizeof r, 1, f) != 1 || r[1] >= sizeof cv_name / sizeof *cv_name || r[4] >= SP_COUNTERS) return -1;   // 编码格式、计数器号都当下标用
         cv_init((void *)(uintptr_t)r[0], (int)r[1], (uint32_t)r[2], (uint32_t)r[3]);
         cvdec *d = cv_of((void *)(uintptr_t)r[0]);
         if (d->ctr != (uint32_t)r[4]) { sp_free(d->ctr); pthread_mutex_lock(&g_sp_mu); g_ctr[r[4]].used = 1; pthread_mutex_unlock(&g_sp_mu); d->ctr = (uint32_t)r[4]; }   // 游戏手里的同步句柄认的是 A 的计数器号
@@ -2431,10 +2431,15 @@ int nvn2_snap_codec_restore(FILE *f) {
         e = fread(d->buf, sizeof d->buf, 1, f) != 1 || fread(d->ring, sizeof d->ring, 1, f) != 1 || fread(&d->rh, sizeof(int), 1, f) != 1 || fread(&d->rn, sizeof(int), 1, f) != 1
           || fread(d->fill, sizeof d->fill, 1, f) != 1 || fread(&d->fh, sizeof(int), 1, f) != 1 || fread(&d->fn, sizeof(int), 1, f) != 1
           || fread(&d->started, sizeof(int), 1, f) != 1 || fread(&d->gen, sizeof(int), 1, f) != 1 || fread(&d->last, sizeof(int), 1, f) != 1 || fread(&d->nsub, 8, 1, f) != 1;
+        // 两条环的头 / 个数 / 缓冲号、上一帧的缓冲号都直接当下标用：不在范围里的是坏文件，清空后回错（出帧线程已经在等这两条环）
+        int ring_bad = d->rh < 0 || d->rh >= CV_BUFS || d->rn < 0 || d->rn > CV_BUFS || d->fh < 0 || d->fh >= CV_BUFS || d->fn < 0 || d->fn > CV_BUFS || d->last < -1 || d->last >= CV_BUFS;
+        for (int k = 0; k < CV_BUFS && !ring_bad; k++) ring_bad = (k < d->rn && d->ring[(d->rh + k) % CV_BUFS] >= CV_BUFS) || (k < d->fn && d->fill[(d->fh + k) % CV_BUFS] >= CV_BUFS);
+        if (e || ring_bad) { d->rh = d->rn = d->fh = d->fn = 0; d->last = -1; e = 1; }
         d->ah_h = (d->ah_h + d->ah_n) % CV_AHEAD_MAX; d->ah_n = 0; d->ah_epoch++; pthread_cond_broadcast(&d->cv);   // 先解队列是存档之后解的帧，不跟着恢复
         pthread_mutex_unlock(&d->mu); if (e) return -1; }
     pthread_mutex_lock(&g_img_mu);
     e = fread(g_img, sizeof g_img, 1, f) != 1 || fread(g_img_used, sizeof g_img_used, 1, f) != 1 || fread(&g_img_next, sizeof g_img_next, 1, f) != 1 || fread(g_cvp, sizeof g_cvp, 1, f) != 1;
+    for (int i = 0; i < CV_IMAGES; i++) if (g_img_used[i] && (g_img[i].pool < 0 || g_img[i].pool >= CV_POOLS)) { g_img_used[i] = 0; e = 1; }   // 池号当 g_cvp 的下标用
     for (int i = 0; i < CV_POOLS; i++) { g_cvp[i].nv_on = 0; memset(&g_cvp[i].nv, 0, sizeof g_cvp[i].nv); }
     pthread_mutex_unlock(&g_img_mu);
     return e ? -1 : (int)n;

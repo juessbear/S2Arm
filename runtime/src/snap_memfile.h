@@ -30,7 +30,7 @@ static int s2a_memfile_index(int fd, s2a_memrec **out, int *nr, uint64_t *raw, u
     rd:
         if (hr < 8) { snprintf(err, en, "第 %d 条记录头读不了（偏移 %llu，errno %d）", *nr, (unsigned long long)off, errno); goto bad; }
         if (!hd[0]) { free(win); return 0; }
-        if (hr != (ssize_t)sizeof hd || hd[2] > hd[1] || hd[2] > size - off - 24) { snprintf(err, en, "第 %d 条记录不完整（偏移 %llu，长 %llu / 存盘 %llu，文件 %llu）", *nr, (unsigned long long)off, (unsigned long long)hd[1], (unsigned long long)hd[2], (unsigned long long)size); goto bad; }
+        if (hr != (ssize_t)sizeof hd || hd[2] > hd[1] || hd[1] > UINT64_MAX - hd[0] || hd[2] > size - off - 24) { snprintf(err, en, "第 %d 条记录不完整（偏移 %llu，长 %llu / 存盘 %llu，文件 %llu）", *nr, (unsigned long long)off, (unsigned long long)hd[1], (unsigned long long)hd[2], (unsigned long long)size); goto bad; }
         if (*nr == cap) { int c = cap ? cap * 2 : 4096; s2a_memrec *t = realloc(*out, sizeof **out * (size_t)c); if (!t) { snprintf(err, en, "记录表分配失败（%d 条）", c); goto bad; } *out = t; cap = c; }
         (*out)[(*nr)++] = (s2a_memrec){hd[0], hd[1], hd[2], off + 24}; off += 24 + hd[2]; *raw += hd[1]; small = hd[2] < (64u << 10); if (hd[2] > *maxcl) *maxcl = hd[2];
     }
@@ -41,5 +41,6 @@ bad:
 // 读线程数：处理器数封顶 16，压缩数据缓冲（每线程 maxcl）合计不超过上限
 static size_t s2a_memfile_workers(long ncpu, uint64_t maxcl) {
     size_t n = ncpu < 1 ? 1 : ncpu > 16 ? 16 : (size_t)ncpu; uint64_t lim = maxcl ? S2A_MEMFILE_BUF_CAP / maxcl : n;
-    if (lim < 1) lim = 1; return n > lim ? (size_t)lim : n;
+    if (lim < 1) lim = 1;
+    return n > lim ? (size_t)lim : n;
 }

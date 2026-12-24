@@ -260,7 +260,8 @@ static FILE *open_in(const char *dir, const char *name, const char *mode);
 static uint64_t blob_resolve(const char *id) {
     if (!g_blob_loaded) { g_blob_loaded = 1; FILE *f = g_blob_dir ? open_in(g_blob_dir, "blob.bin", "rb") : NULL; uint32_t mg = 0; uint64_t n = 0;
         if (!f || fread(&mg, 4, 1, f) != 1 || mg != BL_MAGIC || fread(&n, 8, 1, f) != 1) LOG("【红】即时存档恢复：快照缺宿主内存块表（blob.bin）");
-        else { g_blres = calloc(n ? n : 1, sizeof *g_blres);
+        else if (!sf_left(f, n, 4) || !(g_blres = calloc(n ? n : 1, sizeof *g_blres))) LOG("【红】即时存档恢复：宿主内存块表 blob.bin 的块数 %llu 不对或内存不足", (unsigned long long)n);
+        else {
             for (uint64_t i = 0; i < n; i++) { uint32_t len = 0; if (fread(&len, 4, 1, f) != 1 || !len || len > (64u << 20)) break; void *c = malloc(len);
                 if (!c || fread(c, 1, len, f) != len) { free(c); break; }
                 blob_id(c, len, g_blres[g_nblres].id, sizeof g_blres[0].id); g_blres[g_nblres++].p = (uint64_t)(uintptr_t)c; }
@@ -1276,7 +1277,9 @@ static int load_mem(const char *dir, uint64_t *raw_out) {
     uint8_t *fden = NULL, *hd = NULL;   // 各项是不是成片函数桩（snap_hofix.h ①）：from[] 同下标 / hk[] 同槽
     { FILE *hf = open_in(dir, "handout.bin", "rb"); uint32_t mg = 0;
       if (!hf || fread(&mg, 4, 1, hf) != 1 || mg != HO_MAGIC || fread(&nm, 8, 1, hf) != 1) { LOG("【红】即时存档恢复：快照缺交出指针表（或是旧格式）"); hobad++; nm = 0; }
+      else if (!sf_left(hf, nm, sizeof(ho_ent))) { LOG("【红】即时存档恢复：交出指针表的个数 %llu 超过文件里的内容", (unsigned long long)nm); hobad++; nm = 0; }
       from = malloc(8 * (nm ? nm : 1)); to = malloc(8 * (nm ? nm : 1)); size_t k2 = 0; fden = calloc(nm ? nm : 1, 1);
+      if (!from || !to) { LOG("【红】即时存档恢复：交出指针对照表分配失败（%llu 项）", (unsigned long long)nm); hobad++; nm = 0; }
       for (uint64_t i = 0; i < nm; i++) { ho_ent he; if (fread(&he, sizeof he, 1, hf) != 1) { hobad++; break; } he.id[sizeof he.id - 1] = 0;
           uint64_t nv = handout_resolve(he.id);
           if (!nv) { if (nunres++ < 4) LOG("【红】即时存档恢复：交出的宿主指针 %#llx（%s）在本版解析不了", (unsigned long long)he.v, he.id); continue; }
@@ -1298,6 +1301,7 @@ static int load_mem(const char *dir, uint64_t *raw_out) {
       if (hf) fclose(hf);
       if (nunres) hobad++;
       while (hcap < nm * 4 + 4) hcap <<= 1; hk = calloc(hcap, 8); hv = calloc(hcap, 8); hd = calloc(hcap, 1);
+      if (!hk || !hv) { LOG("【红】即时存档恢复：交出指针查找表分配失败（%zu 格）", hcap); hobad++; nm = 0; }
       for (size_t i = 0; i < nm; i++) { size_t j = (from[i] * 0x9E3779B97F4A7C15ull) >> 40 & (hcap - 1); while (hk[j]) j = (j + 1) & (hcap - 1); hk[j] = from[i]; hv[j] = to[i]; if (hd && fden) hd[j] = fden[i]; } }
     uint64_t lo = ~0ull, hi = 0; for (size_t i = 0; i < nm; i++) { if (from[i] < lo) lo = from[i]; if (from[i] > hi) hi = from[i]; }
     if (!nm) { lo = 1; hi = 0; }

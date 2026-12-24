@@ -588,6 +588,7 @@ static int frec_regions_load(FILE *f, const char *name, int in_window, uint64_t 
     const int fd = fileno(f);
     uint64_t a, n; const uint64_t pg = (uint64_t)getpagesize();
     while (fread(&a, 8, 1, f) == 1 && fread(&n, 8, 1, f) == 1) {
+        if (n > UINT64_MAX - a || a + n > UINT64_MAX - (pg - 1)) return play_red("%s：0x%llx +%llu 超出地址空间（文件坏了）", name, (unsigned long long)a, (unsigned long long)n);
         const uint64_t b = a & ~(pg - 1), e = (a + n + pg - 1) & ~(pg - 1);
         if (in_window && (b < wb || e > wb + ws)) { return play_red("%s：0x%llx +%llu 落在游戏窗口外", name, (unsigned long long)a, (unsigned long long)n); }
         const int own = in_window || (s2a_cmd_arena_has && s2a_cmd_arena_has((const void *)(uintptr_t)b, e - b));
@@ -638,10 +639,11 @@ int rp_frec_gputex_load(FILE *gf, uint64_t wb, uint64_t ws, uint32_t *nt, uint32
         const tex_t *t = &tc;
         if (n > cap) { free(buf); cap = n; if (!(buf = malloc((size_t)cap))) { e = play_red("gpu_tex.bin：%llu 字节分配不了", (unsigned long long)n); break; } }
         if (fread(buf, 1, (size_t)n, gf) != n) { e = play_red("gpu_tex.bin 内容读不全"); break; }
-        const int in_win = (uint64_t)(uintptr_t)t->mem >= wb && (uint64_t)(uintptr_t)t->mem + t->L.size <= wb + ws;
+        const int in_win = (uint64_t)(uintptr_t)t->mem >= wb && t->L.size <= ws && (uint64_t)(uintptr_t)t->mem - wb <= ws - t->L.size;
         const int in_vp = s2a_vp_arena_has && s2a_vp_arena_has(t->mem, t->L.size);   // 虚拟池里的贴图：存储在命令记录区之后的虚拟池区（vpool.bin 已同址重建）
         if (!t->serial || !t->mem || (!in_win && !in_vp)) {
             e = play_red("gpu_tex.bin：序号 %llu 的存储 %p +%llu 既不在游戏窗口、也不在虚拟池区", (unsigned long long)t->serial, (void *)t->mem, (unsigned long long)t->L.size); break; }
+        if (lv >= 32) { e = play_red("gpu_tex.bin：序号 %llu 的级号 %u 不对（文件坏了）", (unsigned long long)t->serial, lv); break; }   // 下面当移位数用
         // 行距 / 片距同录制（frec_gputex_cb）：一级按块紧排，三维一条装整级各片
         int bw = 1, bh = 1; const int bpb = nvn_fmt_bpb(t->d.format, &bw, &bh), is3d = t->d.target == NVN_TEXTURE_TARGET_3D;
         const uint32_t lw = t->d.width >> lv ? t->d.width >> lv : 1, lh = rp_tex_height(t) >> lv ? rp_tex_height(t) >> lv : 1, ld = is3d ? (t->d.depth >> lv ? t->d.depth >> lv : 1) : 1;

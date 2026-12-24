@@ -31,6 +31,15 @@ static inline int sfw_end(sfw *w) { char t = 'E'; sf_w(w, &t, 1); return w->err 
 
 // 读：一条记录整条读进来（字段表 + 值缓冲），按字段号取
 enum { SF_MAXF = 160 };
+// 一条记录各字段合计的上限，2^31 - 129：再大 1 字节，下面的扩容式 (合计 * 2 + 256) 就超出 32 位。写端不限长（最长的是整块存的共享内存与 GL 程序，长度字段 u32），
+//   上限取扩容式本来就读得了的最大值，不比原先少收任何快照；超过的按坏文件拒绝
+#define SF_MAXREC 0x7FFFFF7Fu
+// 文件从当前位置起还有没有 n 项 × sz 字节（读位置不变）。个数从文件读出、要按它分配时先核：合法快照这些内容必在后面，也免得 n * sz 回绕
+static inline int sf_left(FILE *f, uint64_t n, uint64_t sz) {
+    off_t at = ftello(f), end; if (at < 0 || fseeko(f, 0, SEEK_END)) return 0;
+    end = ftello(f); if (fseeko(f, at, SEEK_SET) || end < at) return 0;
+    return n <= (uint64_t)(end - at) / sz;
+}
 typedef struct { FILE *f; int err; uint32_t ver; uint32_t nf; uint16_t id[SF_MAXF]; uint32_t len[SF_MAXF]; uint32_t off[SF_MAXF]; uint8_t *buf; uint32_t cap; } sfr;
 // 开段：段名不符 / 版本比本版能读的新（maxver）即失败（-1）；成功回 0，r->ver = 快照里的版本
 static inline int sfr_sec(sfr *r, FILE *f, const char *name, uint32_t maxver) {
@@ -46,6 +55,7 @@ static inline int sfr_rec(sfr *r) {
     uint32_t used = 0; r->nf = 0;
     for (uint32_t i = 0; i < nf; i++) {
         uint16_t id; uint32_t n; if (fread(&id, 2, 1, r->f) != 1 || fread(&n, 4, 1, r->f) != 1) return -1;
+        if (n > SF_MAXREC - used) return -1;   // used ≤ SF_MAXREC：先核再加，下面的加与乘都不回绕
         if (used + n > r->cap) { uint32_t c = (used + n) * 2 + 256; uint8_t *b = realloc(r->buf, c); if (!b) return -1; r->buf = b; r->cap = c; }
         if (n && fread(r->buf + used, 1, n, r->f) != n) return -1;
         r->id[i] = id; r->len[i] = n; r->off[i] = used; used += n; r->nf++;
@@ -256,6 +266,8 @@ static inline int snap_lay_read(FILE *f, char *name, size_t ncap, snap_lay *L) {
     for (uint32_t i = 0; i < n; i++) { snap_fld *x = &L->f[i]; uint8_t pl, tl;
         if (fread(&x->kind, 1, 1, f) != 1 || fread(&x->off, 4, 1, f) != 1 || fread(&x->size, 4, 1, f) != 1 || fread(&pl, 1, 1, f) != 1 || pl >= sizeof x->path
             || fread(x->path, 1, pl, f) != pl || fread(&tl, 1, 1, f) != 1 || tl >= sizeof x->type || fread(x->type, 1, tl, f) != tl) return -1;
+        // 转换时按 off / size 直接取对象里的字节（snap_lay_apply）：出界、非原样段零长、浮点不是 4 / 8 字节的都是坏文件（写端 sl_finish 自查过，不会写出来）
+        if (x->size > L->size || x->off > L->size - x->size || (!x->size && x->kind != SL_RAW) || (x->kind == SL_FLT && x->size != 4 && x->size != 8)) return -1;
         x->path[pl] = 0; x->type[tl] = 0; L->n++; }
     return 1;
 }

@@ -272,6 +272,16 @@ int main(int argc, char **argv) {
         g_del_own = NULL; pool_init(g_p1, P1, PSIZE, 0x9); CHECK(g_del_own == g_p1, "恢复后同一池对象重建，旧登记没按对象注销");
         return 0;
     }
+    if (!strncmp(c, "hle-bad-", 8)) {   // 坏 gfx_hle.bin：个数 / 下标从文件读出，损坏时回 -1、不越界；先核没改过的照常恢复
+        FILE *f = tmpfile(); CHECK(f && !hle_snap_save(f), "hle_snap_save 失败"); rewind(f); CHECK(!hle_snap_restore(f), "没改过的恢复失败");
+        // 表全空时文件尾的排布（hle_snap_save）：…、后填贴图个数 u64、各档空闲块 13 × 8、块数 i32、各档正在切的块号 13 × 4、录制数 4、三张句柄表 3 × 4、活对象表 16
+        long tail = flen(f) - 16 - 12 - 4, carving = tail - 13 * 4, nch = carving - 4, nft = nch - 13 * 8 - 8; int32_t neg = -1, five = 5; uint64_t wrap = 1ull << 61;
+        const char *w = c + 8; int ok = !strcmp(w, "texpool") ? pwrite(fileno(f), &neg, 4, 4) == 4 : !strcmp(w, "samppool") ? pwrite(fileno(f), &neg, 4, 8) == 4 : !strcmp(w, "chunks") ? pwrite(fileno(f), &neg, 4, nch) == 4
+            : !strcmp(w, "carving") ? pwrite(fileno(f), &five, 4, carving) == 4 : !strcmp(w, "filltex") ? pwrite(fileno(f), &wrap, 8, nft) == 8 : 0;
+        CHECK(ok, "认不得用例 %s", c); rewind(f);
+        int rc = hle_snap_restore(f); CHECK(rc == -1, "%s：期望 -1 → 实 %d", c, rc);
+        return 0;
+    }
     if (!strcmp(c, "vpool-save-phys-gone")) {
         setup(C_RT); f_fin(g_p1);
         FILE *f = save(-1); CHECK(flen(f) == 0, "存档失败却写了 %ld 字节", flen(f));

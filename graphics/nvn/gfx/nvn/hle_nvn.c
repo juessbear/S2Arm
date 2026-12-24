@@ -6964,7 +6964,7 @@ int s2a_hle_vpool_load(FILE *f) {   // → 重建了几个，-1 读失败
     int n = 0;
     for (uint64_t i = 0; i < cnt; i++) {
         vp_rec_hd hd; if (fread(&hd, sizeof hd, 1, f) != 1) return -1;
-        vp_rec_seg *sg = hd.nseg ? malloc(hd.nseg * sizeof *sg) : NULL; if (hd.nseg && (!sg || fread(sg, sizeof *sg, hd.nseg, f) != hd.nseg)) { free(sg); return -1; }
+        vp_rec_seg *sg = hd.nseg && sf_left(f, hd.nseg, sizeof *sg) ? malloc(hd.nseg * sizeof *sg) : NULL; if (hd.nseg && (!sg || fread(sg, sizeof *sg, hd.nseg, f) != hd.nseg)) { free(sg); return -1; }
         uint8_t *base = (uint8_t *)(uintptr_t)hd.base; const pool_t *o = (const pool_t *)(uintptr_t)hd.pool;
         vp_lock(); int dup = vpool_of(o) != NULL; vp_unlock(); if (dup) { free(sg); continue; }
         struct vpool *v = vpool_new(o, base, hd.len);
@@ -7584,25 +7584,29 @@ int hle_snap_restore(FILE *f) {
     uint32_t mg; if (hs_r(f, &mg, 4) || mg != 0x31534C48u) return -1;
     hle_snap_win_clock_restored();
     pthread_mutex_lock(&g_dpool_mu);
-    int nt, ns; int e = hs_r(f, &nt, 4);
+    int nt = 0, ns = 0; int e = hs_r(f, &nt, 4) || nt < 0 || !sf_left(f, (uint64_t)nt, sizeof *g_tpb) ? -1 : 0;   // 负的个数转成 size_t 是极大值
     while (!e && g_cap_tpb < nt) e |= dpool_grow(&g_tpb, &g_cap_tpb) ? -1 : 0;
-    e |= e ? -1 : hs_r(f, g_tpb, sizeof *g_tpb * (size_t)nt); g_ntpb = nt;
-    e |= hs_r(f, &ns, 4);
+    e |= e ? -1 : hs_r(f, g_tpb, sizeof *g_tpb * (size_t)nt); g_ntpb = e ? 0 : nt;
+    e |= hs_r(f, &ns, 4) || ns < 0 || !sf_left(f, (uint64_t)ns, sizeof *g_spb) ? -1 : 0;
     while (!e && g_cap_spb < ns) e |= dpool_grow(&g_spb, &g_cap_spb) ? -1 : 0;
-    e |= e ? -1 : hs_r(f, g_spb, sizeof *g_spb * (size_t)ns); g_nspb = ns;
+    e |= e ? -1 : hs_r(f, g_spb, sizeof *g_spb * (size_t)ns); g_nspb = e ? 0 : ns;
     e |= hs_r(f, &g_tnext, 4) | hs_r(f, &g_snext, 4);
     pthread_mutex_unlock(&g_dpool_mu);
     if (e) return -1;
     e |= hs_r(f, &g_frame, 8);
     pthread_mutex_lock(&g_vi_mu); e |= hs_r(f, g_vi_crop, sizeof g_vi_crop); pthread_mutex_unlock(&g_vi_mu);
-    e |= hs_r(f, &g_snap_nft, 8); g_snap_ft_ser = malloc(8 * (g_snap_nft ? g_snap_nft : 1)); e |= hs_r(f, g_snap_ft_ser, 8 * g_snap_nft);
-    if (e) return -1;
+    e |= hs_r(f, &g_snap_nft, 8) || !sf_left(f, g_snap_nft, 8) || !(g_snap_ft_ser = malloc(8 * (g_snap_nft ? g_snap_nft : 1))) || hs_r(f, g_snap_ft_ser, 8 * g_snap_nft) ? -1 : 0;
+    if (e) { free(g_snap_ft_ser); g_snap_ft_ser = NULL; g_snap_nft = 0; return -1; }
     pthread_mutex_lock(&g_sh_mu);
     shl_cache_clear_locked();   // 先让无锁快查失效，再重映射命令块、重建录制（同 sh_shutdown）：读到旧条目的 CALL 不会跳进正被改写的块
-    int nch; e |= hs_r(f, g_sh_free, sizeof g_sh_free) | hs_r(f, &nch, 4);
-    if (!e && nch > g_sh_cchunk) { g_sh_chunk = realloc(g_sh_chunk, sizeof *g_sh_chunk * (size_t)nch); g_sh_cchunk = nch; }
-    e |= e ? -1 : hs_r(f, g_sh_chunk, sizeof *g_sh_chunk * (size_t)nch); g_sh_nchunk = nch;
+    int nch = 0; e |= hs_r(f, g_sh_free, sizeof g_sh_free) | hs_r(f, &nch, 4); if (!e && (nch < 0 || !sf_left(f, (uint64_t)nch, sizeof *g_sh_chunk))) e = -1;
+    if (!e && nch > g_sh_cchunk) { schunk *t = realloc(g_sh_chunk, sizeof *g_sh_chunk * (size_t)nch); if (t) { g_sh_chunk = t; g_sh_cchunk = nch; } else e = -1; }
+    e |= e ? -1 : hs_r(f, g_sh_chunk, sizeof *g_sh_chunk * (size_t)nch); g_sh_nchunk = e ? 0 : nch;
     e |= hs_r(f, g_sh_carving, sizeof g_sh_carving);
+    // 块的档位 / 已切数、各档正在切的块号（从 1 数，0 = 没有）之后直接当移位数与下标用（sh_blk_get、下面补映射）
+    for (int i = 0; !e && i < g_sh_nchunk; i++) if (g_sh_chunk[i].cls >= SH_NCLS || g_sh_chunk[i].carved > SH_CHUNK >> (SH_CLS0 + g_sh_chunk[i].cls)) e = -1;
+    for (int c = 0; !e && c < SH_NCLS; c++) if (g_sh_carving[c] < 0 || g_sh_carving[c] > g_sh_nchunk) e = -1;
+    if (e) memset(g_sh_carving, 0, sizeof g_sh_carving);
     // 快照只导出每块已切出的部分（s2a_hle_cmdshadow_list，按页取整）；块的其余部分 B 里还没映射，接着切会落空：按块补映射尾部（只映射未导出的那段，不碰写回的内容）
     int ntail = 0;
     for (int i = 0; !e && i < g_sh_nchunk; i++) {
@@ -7620,7 +7624,7 @@ int hle_snap_restore(FILE *f) {
         r->blk = (sblk *)(uintptr_t)q[0]; r->last = (sblk *)(uintptr_t)q[1]; r->niv = (uint32_t)q[2]; r->open = (uint32_t)q[3]; r->glo = (uintptr_t)q[4];
         r->bytes = q[5]; r->rbytes = q[6]; r->frame = q[7]; r->begin = (uint8_t *)(uintptr_t)q[8]; r->dev0 = (uintptr_t)q[9]; void *owner = (void *)(uintptr_t)q[10];
         if (r->niv <= 2) { r->iv = r->ivs; r->civ = 2; } else { r->iv = malloc(sizeof *r->iv * r->niv); r->civ = r->niv; }
-        if (hs_r(f, r->iv, sizeof *r->iv * r->niv)) { e = -1; break; }
+        if (!r->iv || hs_r(f, r->iv, sizeof *r->iv * r->niv)) { e = -1; break; }
         r->prev = g_sh_all.prev; r->next = &g_sh_all; g_sh_all.prev->next = r; g_sh_all.prev = r; g_sh_nlive++; g_sh_live_bytes += r->bytes;
         if (r->open) { if (owner) { ((cmd_t *)owner)->rec = r;
                 if (hle_snap_saving()) { pthread_mutex_lock(&g_snap_rec_mu); nvn_hm_put(&g_snap_rec_owner, &r, owner); pthread_mutex_unlock(&g_snap_rec_mu); } }   // 恢复局里再存时要能找到归属

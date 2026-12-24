@@ -3253,7 +3253,7 @@ int s2a_snap_kernel_load(FILE *f, int (*skip)(uint32_t h, uint32_t kind)) {
     uint32_t nread = 0;
     for (;;) {
         int rc = sfr_rec(&hr); if (rc == 0) break; if (rc < 0) { e = -1; break; }
-        nread++;
+        if (++nread >= MAX_H) { e = -1; break; }   // 一格至多一条（0 号格不用）；evm / thm 按 MAX_H 分配，多出来的是坏文件
         uint32_t idx = (uint32_t)sfr_u64(&hr, 1, 0), kind = (uint32_t)sfr_u64(&hr, 2, 0); uint16_t g = (uint16_t)sfr_u64(&hr, 3, 0); uint64_t obj = sfr_u64(&hr, 4, 0), cookie = sfr_u64(&hr, 5, 0);
         if (!idx || idx >= MAX_H) { e = -1; break; }
         uint32_t kk = kind & 15, h = ((uint32_t)g << 15) | idx;
@@ -3285,8 +3285,9 @@ int s2a_snap_kernel_load(FILE *f, int (*skip)(uint32_t h, uint32_t kind)) {
     }
     sfr_done(&hr); nh = nread;
     // 线程记录
-    if (!e && sr(f, &nt, 4)) e = -1;
+    if (!e && (sr(f, &nt, 4) || !sf_left(f, nt, 5))) { nt = 0; e = -1; }   // 每条线程记录至少 5 字节（标记 + 字段数）
     if (!e) { g_snap_thr = calloc(nt ? nt : 1, sizeof *g_snap_thr); g_snap_t = calloc(nt ? nt : 1, sizeof *g_snap_t); g_snap_nthr = nt;
+              if (!g_snap_thr || !g_snap_t) { LOG("【红】即时存档恢复：线程记录分配失败（%u 条）", nt); g_snap_nthr = 0; e = -1; }
               sfr tr; int rc = sfr_sec(&tr, f, "threads", 1);
               if (rc == -2) { LOG("【红】即时存档恢复：线程记录格式版本 %u 比本版新（旧版不读新快照）", tr.ver); e = -1; }
               else if (rc) { LOG("【红】即时存档恢复：线程记录段读不了"); e = -1; }
@@ -3325,11 +3326,11 @@ static int snap_last_create_cs(uint32_t h) { for (int i = g_nrhlog - 1; i >= 0; 
 void s2a_snap_kernel_fresh(void) { glock(); g_gen = 0; g_gen_async = 0; g_nhlog = 0; hseq_clear(); atomic_store(&g_snap_lastseq, -1); pthread_mutex_unlock(&G); }
 void s2a_snap_hlog_continue(void) { glock(); hlog_take_restored(); pthread_mutex_unlock(&G); }
 int s2a_snap_hlog_load(FILE *f) {
-    if (fread(&g_nrhlog, sizeof g_nrhlog, 1, f) != 1 || g_nrhlog < 0) return -1;
-    g_rhlog = malloc(sizeof *g_rhlog * (size_t)(g_nrhlog ? g_nrhlog : 1));
+    if (fread(&g_nrhlog, sizeof g_nrhlog, 1, f) != 1 || g_nrhlog < 0 || !sf_left(f, (uint64_t)g_nrhlog, sizeof *g_rhlog)
+        || !(g_rhlog = malloc(sizeof *g_rhlog * (size_t)(g_nrhlog ? g_nrhlog : 1)))) { g_nrhlog = 0; return -1; }
     if (g_nrhlog && fread(g_rhlog, sizeof *g_rhlog, (size_t)g_nrhlog, f) != (size_t)g_nrhlog) return -1;
     glock(); g_hlog_taken = 0; pthread_mutex_unlock(&G);
-    g_rforce = malloc(sizeof *g_rforce * (size_t)(g_nrhlog ? g_nrhlog : 1));
+    g_rforce = malloc(sizeof *g_rforce * (size_t)(g_nrhlog ? g_nrhlog : 1)); if (!g_rforce) return -1;
     int ncs_req = 0, ncs_out = 0, nguest = 0, ncl = 0;
     for (int i = 0; i < g_nrhlog; i++) { snap_hlog_t *x = &g_rhlog[i]; if (x->op) ncl++; else if (!x->cs) nguest++; else if (x->ctx >= 0) ncs_req++; else ncs_out++; }
     LOG("即时存档恢复：句柄日志 %d 项（服务请求里建 %d、服务层请求外建 %d、游戏系统调用建 %d、关 %d）", g_nrhlog, ncs_req, ncs_out, nguest, ncl);

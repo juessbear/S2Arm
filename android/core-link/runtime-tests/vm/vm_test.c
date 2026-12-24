@@ -1145,12 +1145,13 @@ static int maps_line(void *address, char *out, size_t cap) {
 // 一个变体：mask = 物理页 16 KB 宿主页内要映射的 4 KB 子页位；page16 = 宿主页大小按 16 KB（fake_page16，plat_page_size 与背板映射都走它）；
 //   expect_n / exp_off / exp_size = 恢复时对这页发出的背板映射（手写：相邻置位合成一次）；
 //   save4k = 存档进程按 4 KB 宿主页存（page16 只管恢复进程）：合并后的子页段不按 16 KB 对齐，恢复必须打红回 -1、不中止
-typedef struct { const char *name; unsigned mask; int page16; int expect_n; unsigned exp_off[4], exp_size[4]; int save4k; } snap_variant;
+typedef struct { const char *name; unsigned mask; int page16; int expect_n; unsigned exp_off[4], exp_size[4]; int save4k; int bad_ix; } snap_variant;   // bad_ix：把存下的物理页号改成别名区页数（刚好多一页），恢复必须回 -1
 static const snap_variant g_snap_variants[]={
     {"snap-load-backing",0x5,0,2,{0,0x2000},{0x1000,0x1000}},          // 子页 0、2：两次 4 KB
     {"snap-load-backing-16k",0xF,1,1,{0},{0x4000}},                    // 16 KB 宿主页整页：一次 0x4000
     {"snap-load-backing-sparse",0xA,0,2,{0x1000,0x3000},{0x1000,0x1000}},   // 子页 1、3：两次 4 KB，0、2 不放开
     {"snap-load-backing-4k-to-16k",0xA,1,0,{0},{0},1},                  // 4 KB 机存（子页 1、3）、16 KB 机恢复：回 -1，物理页不发背板映射
+    {"snap-load-bad-page-index",0xF,1,0,{0},{0},0,1},                   // 坏文件：物理页号 = 别名区页数（2 MB / 16 KB = 128，合法 0–127）
 };
 static int snap_backing_fixture(void *window,uint64_t total,int page16) {
     fake_page16=page16;
@@ -1168,6 +1169,12 @@ static int snap_backing_save(void *window,uint64_t total,const char *path,const 
     if (page16) { assert(!call(0x2C,(uintptr_t)phys,0x4000,0,0,0)); memset(phys,0x6b,0x4000); }
     else for (int i=0;i<4;i++) if (v->mask>>i&1) { assert(!call(0x2C,(uintptr_t)phys+i*0x1000,0x1000,0,0,0)); phys[i*0x1000]=0x6b; }
     FILE *f=fopen(path,"wb"); assert(f); assert(!s2a_snap_svcmem_save(f)); assert(!fclose(f));
+    if (v->bad_ix) {   // 物理页记录：'R'、字段数 3、{50, 8 字节, 5}、{1, 8 字节, 页号}（snapfmt.h 的 sfw 格式）
+        static const uint8_t pat[]={'R',3,0,0,0,50,0,8,0,0,0,5,0,0,0,0,0,0,0,1,0,8,0,0,0}; uint8_t b[1<<16]; uint64_t ix=(2u<<20)/0x4000; int hit=0;
+        f=fopen(path,"r+b"); assert(f); size_t n=fread(b,1,sizeof b,f); assert(n<sizeof b);
+        for (size_t i=0;i+sizeof pat+8<=n;i++) if (!memcmp(b+i,pat,sizeof pat)) { hit++; assert(!fseek(f,(long)(i+sizeof pat),SEEK_SET) && fwrite(&ix,8,1,f)==1); }
+        assert(hit==1 && !fclose(f));
+    }
     return 0;
 }
 static int snap_backing_load(void *window,uint64_t total,const char *path,const snap_variant *v) {
@@ -1181,6 +1188,10 @@ static int snap_backing_load(void *window,uint64_t total,const char *path,const 
         if (mmap_log_n) FAIL_CASE("页大小不同的快照仍对物理页发了 %d 次背板映射",mmap_log_n);
         printf("PASS %s: 4 KB 存、16 KB 恢复回 -1，没有中止，物理页没发背板映射\n",v->name);
         return 0;
+    }
+    if (v->bad_ix) {
+        if (rc!=-1) FAIL_CASE("物理页号越界的快照 s2a_snap_svcmem_load rc=%d，期望 -1",rc);
+        printf("PASS %s: 物理页号超出别名区，拒绝恢复\n",v->name); return 0;
     }
     if (rc) FAIL_CASE("s2a_snap_svcmem_load rc=%d",rc);
     char line[512]; uint8_t *phys=arena_alias+0x10000;

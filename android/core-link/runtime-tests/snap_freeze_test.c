@@ -206,6 +206,22 @@ static void case_guest_return_life(void) {
     CHECK(left_frozen, "guest-return-life：期望 即时存档冻结中离开回客体停放（冻结还在、冻结方还没回）→ 实 没离开到冻结结束");
     CHECK(atomic_load(&g_rc) >= 0 && atomic_load(&g_st) == SNAP_T_ENTRY, "guest-return-life：期望 下一个入口按入口停、冻结到齐 → 实 回值 %d、状态 %d", atomic_load(&g_rc), atomic_load(&g_st));
 }
+// 坏快照：个数从文件读出，损坏时要回 -1、不越界（run_snap_engine.py 另按 ASan 编一份跑这几例）
+static void bad_load(const char *name, int which) {
+    FILE *f = tmpfile(); if (!f) { CHECK(0, "%s：建不了临时文件", name); return; }
+    int rc;
+    if (which == 2) { int n = INT_MAX; fwrite(&n, sizeof n, 1, f); fwrite("0123456789", 1, 10, f); rewind(f); rc = s2a_snap_hlog_load(f); }
+    else {
+        uint32_t mg = 0x324E524Bu, nt = which == 1 ? UINT32_MAX : 0; sfw w; fwrite(&mg, 4, 1, f);
+        sfw_sec(&w, f, "kernel", 1); sfw_rec(&w); sfw_u64(&w, 1, 0); sfw_end_rec(&w); sfw_end(&w);
+        sfw_sec(&w, f, "handles", 1);
+        for (int i = 0; which == 0 && i < 3 * MAX_H; i++) { sfw_rec(&w); sfw_u64(&w, 1, 100); sfw_u64(&w, 2, S2A_OBJ_THREAD); sfw_end_rec(&w); }   // 同一格重复 3 × MAX_H 条
+        sfw_end(&w); fwrite(&nt, 4, 1, f);
+        sfw_sec(&w, f, "threads", 1); if (which == 1) { sfw_rec(&w); sfw_end_rec(&w); } sfw_end(&w);
+        rewind(f); rc = s2a_snap_kernel_load(f, NULL);
+    }
+    CHECK(rc == -1, "%s：期望 -1 → 实 %d", name, rc); fclose(f);
+}
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "用法：%s mem-entry|nested|nested-life|sigurg-guest|sigurg-host-cb|sigurg-no-gstack|gate-life|gate-snap|guest-return-life [冻结时限毫秒]\n", argv[0]); return 2; }
     if (argc > 2) g_timeout_ms = atoi(argv[2]);
@@ -223,6 +239,9 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "gate-life")) case_gate_life();
     else if (!strcmp(argv[1], "gate-snap")) case_gate_snap();
     else if (!strcmp(argv[1], "guest-return-life")) case_guest_return_life();
+    else if (!strcmp(argv[1], "bad-handles")) bad_load(argv[1], 0);   // 句柄记录比句柄表多
+    else if (!strcmp(argv[1], "bad-threads")) bad_load(argv[1], 1);   // 线程条数 2^32 - 1，内容只有 1 条
+    else if (!strcmp(argv[1], "bad-hlog")) bad_load(argv[1], 2);      // 句柄日志项数 2^31 - 1，内容只有 10 字节
     else { fprintf(stderr, "认不得用例 %s\n", argv[1]); return 2; }
     if (!fails) printf("PASS %s\n", argv[1]);
     return fails ? 1 : 0;

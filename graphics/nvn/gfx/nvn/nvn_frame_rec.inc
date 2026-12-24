@@ -176,6 +176,7 @@ static int fr_w_tex(FILE *f, fr_tex_hd *hd, const void *p, uint64_t n) {
 }
 static int fr_skip_tex(FILE *f, const fr_tex_hd *hd) { return fseeko(f, (off_t)(hd->pad ? hd->pad : hd->bytes), SEEK_CUR) == 0; }
 static int fr_r_tex(FILE *f, const fr_tex_hd *hd, void *dst) {
+    if (hd->nplane > 2 || (hd->pad && hd->pad < 4)) return 0;   // 坏文件：pl[] 只有 2 项（fr_blit_planes_enc 按 nplane 取）；压缩体开头 4 字节是块数
     if (!hd->pad) return fr_r(f, dst, hd->bytes);
     uint8_t *body = malloc(hd->pad); if (!body || !fr_r(f, body, hd->pad)) { free(body); return 0; }
     uint32_t nc; memcpy(&nc, body, 4); uint64_t need = (hd->bytes + FR_CHUNK - 1) / FR_CHUNK;
