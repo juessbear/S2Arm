@@ -11,9 +11,16 @@ mkdir -p "$out/src/android/native/runtime/platform" "$out/src/android/tests" "$o
 cp "$repo/android/native/runtime/platform/selfcheck_android.inc" "$out/src/android/native/runtime/platform/"
 cp "$repo/android/tests/npdm_selfcheck_test.c" "$out/src/android/tests/"
 cp "$repo/android/native/runtime/runtime.c" "$repo/android/app/src/main/java/org/s2arm/android/PlayerError.java" "$out/"
+# selfcheck_android.inc 弱引用即时存档的地址账（s2a_snap_addr_report），本夹具不链存档层：两种宿主上都解析成空、走「没有存档层」那一支。
+#   Linux 链接器放过没定义的弱引用；macOS 的 ld64 照样报缺，放行名单只从源码派生（tools/weak_link_decl.py），真缺的强符号仍然链接失败。
+weak=()
+if [ "$(uname -s)" = Darwin ]; then
+    read -r -a weak <<< "$(python3 "$repo/tools/weak_link_decl.py" flags npdmselfcheck)"
+    [ "${#weak[@]}" -gt 0 ] || { echo "✗ npdm_selfcheck_test：放行集 npdmselfcheck 为空（tools/weak_link_decl.py）" >&2; exit 1; }
+fi
 run() {   # 编译并跑夹具，再核日志行
   ${CC:-cc} -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror -I "$repo/runtime/src" -I "$repo/runtime/include" \
-    "$out/src/android/tests/npdm_selfcheck_test.c" -o "$out/t" || return 1
+    "$out/src/android/tests/npdm_selfcheck_test.c" ${weak[@]+"${weak[@]}"} -o "$out/t" || return 1
   "$out/t" "$out/npdm" 2> "$out/log" || return 1   # 负对照在 && 里跑、set -e 不管用：每步显式返回
   grep -q '指令集 AArch32｜地址空间类型 2（32 位无保留区）' "$out/log" || { echo "【红】日志里没有读到的指令集与地址空间类型"; cat "$out/log"; return 1; }
 }

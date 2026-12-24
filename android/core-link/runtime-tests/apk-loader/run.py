@@ -90,8 +90,11 @@ def main():
         obj = out / (str(index) + ".o")
         run(cflags(source) + ["-c", source, "-o", obj], "compile-" + str(index))
         objects.append(obj)
+    # module.c 弱引用即时存档的模块映像区（s2a_mod_arena_take / _has），本夹具不链存档层：解析成空，映像照旧匿名映射。
+    # ld64 不放过没定义的弱引用，放行名单只从源码派生；真缺的强符号仍然链接失败。
+    weak = subprocess.check_output([sys.executable, str(ROOT / "tools/weak_link_decl.py"), "flags", "apkloader"], text=True).split()
     binary = out / "loader-memory"
-    run([args.cc, *objects, *rw_libs, "-Wl,-dead_strip", "-pthread", "-o", binary], "link")
+    run([args.cc, *objects, *rw_libs, *weak, "-Wl,-dead_strip", "-pthread", "-o", binary], "link")
     nro = out / "synth.nro"
     run([sys.executable, ROOT / "android/tests/synth_nro.py", nro], "synth-nro")
     passing = ("widen", "widen-policy", "cpatch", "wsp", "wsp-off", "valid", "missing", "weak", "empty-gates", "tail-gate", "zero-bias", "nro")
@@ -172,7 +175,7 @@ def main():
             run(cflags(source) + ["-I" + str(source.parent), "-c", mutated, "-o", obj], "compile-" + tag)
             objs.append(obj)
         bad = out / ("loader-" + tag)
-        run([args.cc, *objs, *rw_libs, "-Wl,-dead_strip", "-pthread", "-o", bad], "link-" + tag)
+        run([args.cc, *objs, *rw_libs, *weak, "-Wl,-dead_strip", "-pthread", "-o", bad], "link-" + tag)
         env = None
         if cache:
             env = dict(S2A_TEST_NRO=str(nro), S2A_TEST_FILES=str(rt_files(tag)))
