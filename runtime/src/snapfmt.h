@@ -20,8 +20,10 @@ static inline void sfw_sec(sfw *w, FILE *f, const char *name, uint32_t ver) {
 }
 static inline void sfw_rec(sfw *w) { char t = 'R'; uint32_t z = 0; sf_w(w, &t, 1); w->at = ftell(w->f); sf_w(w, &z, 4); w->nf = 0; }
 static inline void sfw_end_rec(sfw *w) {
-    if (w->err || w->at < 0) return; long here = ftell(w->f);
-    if (fseek(w->f, w->at, SEEK_SET) || fwrite(&w->nf, 4, 1, w->f) != 1 || fseek(w->f, here, SEEK_SET)) w->err = 1; w->at = -1;
+    if (w->err || w->at < 0) return;
+    long here = ftell(w->f);
+    if (fseek(w->f, w->at, SEEK_SET) || fwrite(&w->nf, 4, 1, w->f) != 1 || fseek(w->f, here, SEEK_SET)) w->err = 1;
+    w->at = -1;
 }
 static inline void sfw_blob(sfw *w, uint16_t id, const void *p, uint32_t n) { sf_w(w, &id, 2); sf_w(w, &n, 4); if (n) sf_w(w, p, n); w->nf++; }
 static inline void sfw_u64(sfw *w, uint16_t id, uint64_t v) { sfw_blob(w, id, &v, 8); }
@@ -84,7 +86,7 @@ static __attribute__((unused)) int sfp_printf(const char *fmt, ...) {
 //   成员偏移重叠的嵌套记录是联合，整段按原样字节处理。提取完自检（按偏移有序、不重叠、不出界），不过就标「布局不明」，这个结构只能照旧拒绝
 enum { SL_REC = 0, SL_SINT, SL_UINT, SL_FLT, SL_PTR, SL_RAW };
 typedef struct { char path[128]; char type[64]; uint32_t off, size, end; uint16_t width; uint8_t kind, known, bits, approx; } snap_fld;
-typedef struct snap_lay { uint32_t size, n, cap; int bad; snap_fld *f; char why[96]; } snap_lay;   // why：布局不明的原因（第一处）
+typedef struct snap_lay { uint32_t size, n, cap; int bad; snap_fld *f; char why[128]; } snap_lay;   // why：布局不明的原因（第一处），只进日志、不进快照；最长一句「字段 … 与 … 重叠」119 字节
 typedef struct { uint64_t fp; const snap_lay *lay; uint32_t magic; } snap_fp;   // magic：住在游戏内存里、首字段是 magic 的对象填它的值（布局变了按它在恢复的内存里找对象原地转），其余 0
 typedef void (*snap_fp_cb)(const char *name, snap_fp fp);
 
@@ -182,7 +184,8 @@ static __attribute__((unused)) void sl_finish(snap_lay *L, uint32_t size) {
         uint32_t j = i, cnt = 0; uint64_t h = 1469598103934665603ull;
         for (; j < L->n; j++) { if (!SL_LEAF(j)) continue; if (L->f[j].known) break; cnt++;
             for (const char *t = L->f[j].path; *t; t++) h = (h ^ (uint8_t)*t) * 0x100000001b3ull;
-            for (const char *t = L->f[j].type; *t; t++) h = (h ^ (uint8_t)*t) * 0x100000001b3ull; h = (h ^ L->f[j].width) * 0x100000001b3ull; }
+            for (const char *t = L->f[j].type; *t; t++) h = (h ^ (uint8_t)*t) * 0x100000001b3ull;
+            h = (h ^ L->f[j].width) * 0x100000001b3ull; }
         int p = (int)i - 1; while (p >= 0 && !SL_LEAF(p)) p--;
         uint32_t hi = j < L->n ? L->f[j].off : size;
         snap_fld *keep = &L->f[i]; uint32_t lo;
@@ -203,9 +206,12 @@ static __attribute__((unused)) void sl_finish(snap_lay *L, uint32_t size) {
         snap_fld *r = &L->f[i]; if (r->kind != SL_REC) continue;
         uint32_t lo = UINT32_MAX, hi = 0, prev_end = 0; int over = 0, first = 1; uint64_t h = 1469598103934665603ull;
         for (uint32_t k = i + 1; k < r->end && k < L->n; k++) { snap_fld *c = &L->f[k]; if (c->kind == SL_REC || c->kind == 0xff) continue;
-            if (!first && c->off < prev_end) over = 1; first = 0;
-            if (c->off < lo) lo = c->off; uint32_t e = c->off + (c->approx ? 0 : c->size); if (e > hi) hi = e; if (e > prev_end) prev_end = e;
-            for (const char *s = c->path; *s; s++) h = (h ^ (uint8_t)*s) * 0x100000001b3ull; for (const char *s = c->type; *s; s++) h = (h ^ (uint8_t)*s) * 0x100000001b3ull; }
+            if (!first && c->off < prev_end) over = 1;
+            first = 0;
+            if (c->off < lo) lo = c->off;
+            uint32_t e = c->off + (c->approx ? 0 : c->size); if (e > hi) hi = e; if (e > prev_end) prev_end = e;
+            for (const char *s = c->path; *s; s++) h = (h ^ (uint8_t)*s) * 0x100000001b3ull;
+            for (const char *s = c->type; *s; s++) h = (h ^ (uint8_t)*s) * 0x100000001b3ull; }
         if (!over) continue;
         char t[64]; snprintf(t, sizeof t, "%.40s#%016llx", r->type, (unsigned long long)h); snprintf(r->type, sizeof r->type, "%s", t);
         r->kind = SL_RAW; r->known = 1; r->off = lo; r->size = hi - lo;
@@ -243,7 +249,8 @@ static inline int snap_lay_write(FILE *f, const char *name, const snap_lay *L) {
 // 读一条：成功回 1（name 填名字，L 由调用方 snap_lay_free），文件尾回 0，坏回 -1
 static inline int snap_lay_read(FILE *f, char *name, size_t ncap, snap_lay *L) {
     uint16_t nl; memset(L, 0, sizeof *L); if (fread(&nl, 2, 1, f) != 1) return 0;
-    if (nl >= ncap || fread(name, 1, nl, f) != nl) return -1; name[nl] = 0;
+    if (nl >= ncap || fread(name, 1, nl, f) != nl) return -1;
+    name[nl] = 0;
     uint8_t bad; uint32_t n; if (fread(&L->size, 4, 1, f) != 1 || fread(&bad, 1, 1, f) != 1 || fread(&n, 4, 1, f) != 1 || n > (1u << 20)) return -1;
     L->bad = bad; L->f = (snap_fld *)calloc(n ? n : 1, sizeof *L->f); if (!L->f) return -1; L->cap = n;
     for (uint32_t i = 0; i < n; i++) { snap_fld *x = &L->f[i]; uint8_t pl, tl;
