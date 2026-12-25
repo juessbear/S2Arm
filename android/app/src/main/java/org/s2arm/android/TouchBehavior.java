@@ -167,6 +167,17 @@ final class TouchBehavior {
         return false;
     }
 
+    /** The left stick has its own action (floating, dodge, swipe area, radial wheel) somewhere: keep it, offer no appear-on-touch. */
+    boolean leftStickSpecial() {
+        Stick all = stick("left", null);
+        if (all.floating || special(all)) return true;
+        for (Page p : pages) {
+            Stick s = stick("left", p.id);
+            if (s.floating || special(s)) return true;
+        }
+        return false;
+    }
+
     private static boolean special(Stick s) {
         return s.pulseMs > 0 || s.swipeArea != null || s.radialSectors >= 2;
     }

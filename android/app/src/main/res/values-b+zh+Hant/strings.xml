@@ -179,6 +179,9 @@
     <string name="warm_eta_minutes">，約 %d 分鐘</string>
     <string name="warm_first">\u0020+ 首遇 %d</string>
     <string name="touch_menu_edit_positions">編輯按鍵位置</string>
+    <string name="touch_left_stick_fixed">左搖桿：固定（點一下改為按下出現）</string>
+    <string name="touch_left_stick_follow">左搖桿：按下出現（點一下改為固定）</string>
+    <string name="touch_left_stick_save_failed">這款的左搖桿設定沒存下來。</string>
     <string name="touch_camera_stick">視角操作：右搖桿（點一下改為滑動螢幕）</string>
     <string name="touch_camera_swipe">視角操作：滑動螢幕（點一下改為右搖桿）</string>
     <string name="touch_camera_sensitivity">滑動靈敏度</string>

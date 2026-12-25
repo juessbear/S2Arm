@@ -1847,6 +1847,7 @@ public class MainActivity extends Activity
         }
         touchPad.setBehavior(behavior);
         applyCameraControl();
+        applyLeftStick();
         int opacity = behavior != null && behavior.opacityPercent != null ? behavior.opacityPercent : 100;
         touchPad.setOpacityPercent(getSharedPreferences(PREFS, MODE_PRIVATE)
             .getInt("touch_opacity_percent", opacity));
@@ -1898,6 +1899,36 @@ public class MainActivity extends Activity
         } catch (java.io.IOException error) {
             Log.w("S2Arm", "Camera control not saved for " + cameraTitleId(), error);
             android.widget.Toast.makeText(this, R.string.touch_camera_save_failed,
+                android.widget.Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private Boolean leftStick;   // true = appears on touch; null = not read yet, then memory wins over the file
+
+    /** No title id (diagnostic app), or the preset gives the left stick its own action: no choice to offer. */
+    private boolean leftStickAvailable() {
+        TouchBehavior behavior = touchPad.behavior();
+        return LeftStickMode.file(getFilesDir(), cameraTitleId()) != null
+            && (behavior == null || !behavior.leftStickSpecial());
+    }
+
+    private boolean leftStick() {
+        if (leftStick == null) leftStick = LeftStickMode.read(getFilesDir(), cameraTitleId());
+        return leftStick;
+    }
+
+    private void applyLeftStick() {
+        touchPad.setLeftStickFollow(leftStickAvailable() && leftStick());
+    }
+
+    private void chooseLeftStick(boolean next) {
+        leftStick = next;
+        applyLeftStick();
+        try {
+            LeftStickMode.write(getFilesDir(), cameraTitleId(), next);
+        } catch (java.io.IOException error) {
+            Log.w("S2Arm", "Left stick mode not saved for " + cameraTitleId(), error);
+            android.widget.Toast.makeText(this, R.string.touch_left_stick_save_failed,
                 android.widget.Toast.LENGTH_LONG).show();
         }
     }
@@ -2008,6 +2039,11 @@ public class MainActivity extends Activity
             }
         }
         labels.add(getString(R.string.touch_menu_edit_positions)); actions.add(this::beginTouchEdit);
+        if (leftStickAvailable()) {   // fixed or appears on touch, saved per game
+            boolean follow = leftStick();
+            labels.add(getString(follow ? R.string.touch_left_stick_follow : R.string.touch_left_stick_fixed));
+            actions.add(() -> chooseLeftStick(!follow));
+        }
         if (cameraControlAvailable()) {   // right stick or swipe, saved per game
             CameraControl camera = cameraControl();
             labels.add(getString(camera.swipe ? R.string.touch_camera_swipe : R.string.touch_camera_stick));

@@ -389,11 +389,14 @@ s2a_gate_step java -cp "$out/java" org.s2arm.android.SwipeCameraTest
 # 预设触屏行为（预设 JSON 的 behavior：浮动 / 满推 / 脉冲摇杆、最短按住、分页、画面小块判据）：按声明算的期望值，不按款
 s2a_gate_step java -cp "$out/java" org.s2arm.android.TouchBehaviorTest "$android_dir/app/src/main/assets" \
     "$repo_dir/ios/layouts/classic-reference.json"
-# 视角操作方式（右摇杆 / 滑屏，按款存）：取值与按款文件读写；接线顺序（在行为之后、布局之前套用；先生效再存）与六语文案
+# 视角操作方式（右摇杆 / 滑屏）与左摇杆方式（固定 / 按下出现），都按款存：取值与按款文件读写；接线顺序（在行为之后、布局之前套用；先生效再存）与六语文案
 s2a_gate_step javac -encoding UTF-8 -d "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/CameraControl.java" \
-    "$android_dir/tests/CameraControlTest.java"
+    "$android_dir/app/src/main/java/org/s2arm/android/LeftStickMode.java" \
+    "$android_dir/tests/CameraControlTest.java" \
+    "$android_dir/tests/LeftStickModeTest.java"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.CameraControlTest
+s2a_gate_step java -cp "$out/java" org.s2arm.android.LeftStickModeTest
 s2a_gate_step "$PY" "$android_dir/tests/camera_control_wiring_test.py"
 # 触屏菜单文案：英文默认和 values-zh 必须成对，MainActivity 不再硬编码（#528 第 11 项）
 s2a_gate_step "$PY" "$android_dir/tests/touch_strings_test.py"
@@ -973,6 +976,7 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" -cp "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/HudRule.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/SwipeCamera.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/CameraControl.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/LeftStickMode.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/GameMetadata.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/GameSession.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/RuntimeLibrary.java" \

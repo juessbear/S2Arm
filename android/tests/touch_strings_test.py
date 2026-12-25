@@ -47,6 +47,9 @@ KEYS = [
     "touch_camera_sensitivity",
     "touch_camera_sensitivity_item",
     "touch_camera_save_failed",
+    "touch_left_stick_fixed",
+    "touch_left_stick_follow",
+    "touch_left_stick_save_failed",
 ]
 OLD_LITERALS = [
     '"Touch controls"',

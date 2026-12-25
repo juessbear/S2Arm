@@ -179,6 +179,9 @@
     <string name="warm_eta_minutes">, environ %d min</string>
     <string name="warm_first">\u0020+ %d à la première utilisation</string>
     <string name="touch_menu_edit_positions">Modifier la position des boutons</string>
+    <string name="touch_left_stick_fixed">Stick gauche : fixe (toucher pour apparition au contact)</string>
+    <string name="touch_left_stick_follow">Stick gauche : apparaît au contact (toucher pour fixe)</string>
+    <string name="touch_left_stick_save_failed">Impossible d’enregistrer le réglage du stick gauche pour ce jeu.</string>
     <string name="touch_camera_stick">Caméra : stick droit (toucher pour glisser)</string>
     <string name="touch_camera_swipe">Caméra : glisser sur l’écran (toucher pour stick droit)</string>
     <string name="touch_camera_sensitivity">Sensibilité du glissement</string>

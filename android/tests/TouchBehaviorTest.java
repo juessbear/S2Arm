@@ -71,6 +71,7 @@ public final class TouchBehaviorTest {
         hapticKeysAndSwipeOnly(reference);
         rejections();
         rightStickSpecial();
+        leftStickSpecial();
         System.out.println(failures == 0 ? "TouchBehavior: " + checks + " checks, ok" : "TouchBehavior: " + failures + " of " + checks + " failed");
         System.exit(failures == 0 ? 0 : 1);
     }
@@ -120,6 +121,7 @@ public final class TouchBehaviorTest {
         store.save(layout.copyAs("mine", "Mine"));
         check(store.loadBehavior() != null && store.load().identifier.equals("mine"), "saved geometry, preset behaviour");
         check(b.rightStickSpecial(), "a preset with a swipe dodge keeps the right stick");
+        check(b.leftStickSpecial(), "a preset with a floating left stick keeps it");
         TouchLayoutStore other = new TouchLayoutStore(dir.toFile(), "0100000000010000", fromAssets);
         check(other.loadBehavior() == null, "a game without a preset has no behaviour");
     }
@@ -136,6 +138,21 @@ public final class TouchBehaviorTest {
 
     private static boolean special(String behaviorJson) {
         return TouchBehavior.parse(Json.parseStrict(behaviorJson)).rightStickSpecial();
+    }
+
+    /** Whether the preset gives the left stick its own action (then no appear-on-touch choice is offered). */
+    private static void leftStickSpecial() {
+        check(leftSpecial("{\"sticks\":{\"left\":{\"floating\":true}}}"), "a floating left stick");
+        check(leftSpecial("{\"sticks\":{\"left\":{\"pulseMs\":140}}}"), "pulse on the left stick");
+        check(leftSpecial("{\"sticks\":{\"left\":{\"radialSectors\":8}}}"), "radial wheel on the left stick");
+        check(!leftSpecial("{\"sticks\":{\"left\":{\"fullTilt\":true}}}"), "full tilt alone is still a plain left stick");
+        check(!leftSpecial("{\"sticks\":{\"right\":{\"floating\":true,\"pulseMs\":140}}}"), "only the right stick is declared");
+        check(leftSpecial("{\"pages\":[{\"id\":\"a\"},{\"id\":\"b\",\"sticks\":{\"left\":{\"floating\":true}}}]}"),
+                "one page floats the left stick");
+    }
+
+    private static boolean leftSpecial(String behaviorJson) {
+        return TouchBehavior.parse(Json.parseStrict(behaviorJson)).leftStickSpecial();
     }
 
     private static void floating(String reference) {

@@ -179,6 +179,9 @@
     <string name="warm_eta_minutes">、あと約 %d 分</string>
     <string name="warm_first">\u0020+ 初回使用 %d</string>
     <string name="touch_menu_edit_positions">ボタン位置を編集</string>
+    <string name="touch_left_stick_fixed">左スティック：固定（タップでタッチ位置に表示へ切替）</string>
+    <string name="touch_left_stick_follow">左スティック：タッチ位置に表示（タップで固定に切替）</string>
+    <string name="touch_left_stick_save_failed">このゲームの左スティック設定を保存できませんでした。</string>
     <string name="touch_camera_stick">カメラ操作：右スティック（タップで画面スワイプに切替）</string>
     <string name="touch_camera_swipe">カメラ操作：画面スワイプ（タップで右スティックに切替）</string>
     <string name="touch_camera_sensitivity">スワイプ感度</string>

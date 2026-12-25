@@ -201,6 +201,9 @@
     <!-- In-game gear (top left) that opens this menu; accessibility name only (iOS common.settings) -->
     <string name="ingame_settings">Settings</string>
     <string name="touch_menu_edit_positions">Edit button positions</string>
+    <string name="touch_left_stick_fixed">Left stick: fixed (tap for appear on touch)</string>
+    <string name="touch_left_stick_follow">Left stick: appears on touch (tap for fixed)</string>
+    <string name="touch_left_stick_save_failed">Could not save the left stick setting for this game.</string>
     <string name="touch_camera_stick">Camera: right stick (tap for swipe)</string>
     <string name="touch_camera_swipe">Camera: swipe the screen (tap for right stick)</string>
     <string name="touch_camera_sensitivity">Swipe sensitivity</string>

@@ -752,7 +752,8 @@ shuffle as a cross-check), the per-side motor levels and the source routing.
   layout (`TouchLayout`, the iOS `ios/layouts/layout.schema.json` format)
   projected into that box: the built-in one is `TouchLayout.androidDefault`, and
   the four direction keys form one D-pad disc. Unlike iOS, Android sticks are
-  fixed at the centre of their activation region.
+  fixed at the centre of their activation region (the left one can be set to
+  appear on touch, see below).
 - **Touch menu (no adb):** hold four fingers for 1.5 s. *Edit button positions*
   dims the game and lets every key, the D-pad and both sticks be dragged; a key
   touched there also gets its own size, opacity and hidden switch (F01 `keyStyles`,
@@ -774,6 +775,23 @@ swipe zone comes before *Touch passthrough*: while the pad is shown, touches in 
 do not reach the game.
 The rows are not offered without a title id (the diagnostic app), or when the
 game's preset gives the right stick its own action (swipe dodge or radial wheel).
+
+**Left stick that appears on touch.** The touch menu can switch a game's left
+stick between fixed (default) and appearing under the finger. With it on, a
+finger that lands on empty space in the left half of the pad box (off every key
+and the right stick) becomes the left stick, centred where it landed; the fixed
+stick's own spot counts as empty space. Keys win: a finger that lands on a key
+stays a key press. Once held, the finger stays the stick even over keys or past
+the middle. Inside the ring the base stays put; past it the base trails the
+finger, so turning back responds at once. The stick is drawn only while held,
+and one finger holds it at a time. The layout editor still shows it at its fixed
+position. The choice is remembered per game: an empty file
+`files/left_stick/<title id>` means appear on touch, no file means fixed. The
+stick zone comes before *Touch passthrough*: while the pad is shown, touches in
+it do not reach the game.
+The row is not offered, and the stick keeps the preset's behaviour, without a
+title id (the diagnostic app) or when the game's preset gives the left stick its
+own action (floating, pulse, swipe area or radial wheel, on any page).
 
 The Activity merges the pad with a physical controller before publishing through
 `s2a_vpad_read`: buttons are OR'ed, and each stick comes from whichever is
