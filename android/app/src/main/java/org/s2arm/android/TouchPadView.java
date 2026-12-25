@@ -121,6 +121,13 @@ final class TouchPadView extends View {
         pad.setLayoutTrace(enabled ? line -> android.util.Log.i("S2Arm", line) : null);
     }
 
+    /** Swipe the right half to turn the camera (replaces the right stick). Releases held contacts first. */
+    void setSwipeCamera(boolean on, int sensitivityPercent) {
+        release();
+        pad.setSwipeCamera(on, getResources().getDisplayMetrics().density, sensitivityPercent);
+        invalidate();
+    }
+
     boolean gameTouchEnabled() { return gameTouch.enabled(); }
     boolean controlsVisible() { return controlsVisible; }
     void setControlsVisible(boolean visible) {
@@ -457,7 +464,7 @@ final class TouchPadView extends View {
         }
         lastButtons = pad.buttons();
         listener.onTouchPad(true);
-        if (behavior != null) schedulePadTick();
+        schedulePadTick();   // nothing pending: only removes the callback
         invalidate();
         return true;
     }
@@ -621,7 +628,7 @@ final class TouchPadView extends View {
         if (!controlsVisible && !editing) return;
         if (editing) canvas.drawColor(0x66000000);   // the game dims; every control can be dragged
         for (TouchPad.Control c : pad.controls()) {
-            if (c.kind == TouchPad.STICK && c.feel.swipeOnly && !editing) continue;
+            if (c.kind == TouchPad.STICK && (c.feel.swipeOnly || pad.replacedBySwipe(c)) && !editing) continue;
             float shown = visibility(c);
             boolean picked = editing && (c == dragging || c.id.equals(selected));
             ring.setColor(appearanceColor(0x99FFFFFF, shown));

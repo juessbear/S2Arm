@@ -19,6 +19,7 @@ with tempfile.TemporaryDirectory(prefix='touch-appearance-') as tmp:
         out = temp / name
         out.mkdir()
         sources = [package / 'Json.java', pad, package / 'TouchBehavior.java', package / 'HudRule.java',
+                   package / 'SwipeCamera.java',
                    model, root / 'android/tests/TouchAppearanceModelTest.java']
         subprocess.run([javac, '--release', '11', '-encoding', 'UTF-8', '-Xlint:all', '-Werror',
                         '-d', str(out), *map(str, sources)], check=True, timeout=60)

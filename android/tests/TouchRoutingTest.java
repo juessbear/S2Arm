@@ -50,6 +50,20 @@ public final class TouchRoutingTest {
                 }
             }
         }
+        // 滑屏转视角：右半屏空白处归手柄（第二指也是），左半屏照旧归游戏画面。
+        for (boolean swipe : new boolean[] {true, false}) {
+            TouchPad pad = new TouchPad();
+            pad.layout(0, 0, 2400, 1080);
+            pad.setSwipeCamera(swipe, 1, 100);
+            GameTouch game = new GameTouch((points, count, flags, time) -> 0);
+            game.enable(true);
+            game.viewport(1, 1, 0, 0, 2400, 1080);
+            TouchRouting.down(pad, game, true, 1, 1500, 540);
+            TouchRouting.down(pad, game, true, 2, 1600, 300);
+            TouchRouting.down(pad, game, true, 3, 1100, 540);
+            check(game.owns(1) == !swipe && game.owns(2) == !swipe, "swipe zone routing " + swipe);
+            check(game.owns(3), "left half stays with the game " + swipe);
+        }
         System.out.println("TouchRouting: ok");
     }
 }

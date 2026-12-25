@@ -965,6 +965,7 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" -cp "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/TouchLayoutStore.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/TouchBehavior.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/HudRule.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/SwipeCamera.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/GameMetadata.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/GameSession.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/RuntimeLibrary.java" \

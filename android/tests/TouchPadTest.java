@@ -123,8 +123,123 @@ public final class TouchPadTest {
                 && lines.get(lines.size() - 1).endsWith(" generation=3"), "reopening trace arms the current layout");
     }
 
+    private static long now;
+
+    /** 右半屏滑动转视角：布局 2400x1080、密度 1，时间由测试推进。 */
+    private static TouchPad swiper() {
+        TouchPad pad = new TouchPad();
+        pad.layout(0, 0, 2400, 1080);
+        now = 1_000_000_000L;
+        pad.setClock(() -> now);
+        pad.setSwipeCamera(true, 1, 100);
+        return pad;
+    }
+
+    private static void drag(TouchPad pad, int id, float x, float y) {
+        now += 10_000_000L;
+        pad.move(id, x, y);
+    }
+
+    private static boolean turned(TouchPad pad) { return Math.abs(pad.rightX() - 19660) <= 200 && pad.rightY() == 0; }
+    private static boolean still(TouchPad pad) { return pad.rightX() == 0 && pad.rightY() == 0; }
+
+    private static void swipeCamera() {
+        TouchPad pad = swiper();
+        for (TouchPad.Control c : pad.controls()) check(!c.hit(1500, 540), "swipe: blank point is off every control");
+        TouchPad.Control a = find(pad, TouchPad.BUTTON, "A", 0);
+        TouchPad.Control left = find(pad, TouchPad.STICK, "", 0), right = find(pad, TouchPad.STICK, "", 1);
+        check(pad.swipeCamera(), "swipe: on");
+
+        // swipeTurns; a lift keeps the last deflection until the window ends.
+        pad.down(1, 1500, 540);
+        drag(pad, 1, 1517.2f, 540);
+        check(turned(pad) && pad.deadline() != 0, "swipe turns");
+        pad.up(1);
+        check(turned(pad), "swipe: flick survives the lift");
+        now += 33_000_000L;
+        pad.tick();
+        check(still(pad) && pad.deadline() == 0, "swipe: centres after the window");
+
+        // The old right stick place is just part of the swipe zone.
+        pad.down(1, right.x, right.y);
+        check(still(pad) && !right.pressed, "swipe: old stick place does not push");
+        drag(pad, 1, right.x + 17.2f, right.y);
+        check(turned(pad), "swipe: old stick place swipes");
+        pad.cancel();
+
+        pad.down(1, 1500, 540);
+        drag(pad, 1, a.x, a.y);
+        check(pad.buttons() == 0, "swipe across a key presses nothing");
+        pad.up(1);
+        check(pad.buttons() == 0, "swipe across a key, lifted");
+        pad.cancel();
+
+        pad.down(1, a.x, a.y);
+        drag(pad, 1, 1500, 540);
+        drag(pad, 1, 1600, 540);
+        check(still(pad), "a key finger never turns");
+        pad.cancel();
+
+        pad.down(1, 1100, 540);
+        drag(pad, 1, 1150, 540);
+        check(still(pad), "left half does not turn");
+        pad.cancel();
+
+        pad.down(1, left.x, left.y);
+        drag(pad, 1, left.x + left.radius, left.y);
+        pad.down(2, a.x, a.y);
+        pad.down(3, 1500, 540);
+        drag(pad, 3, 1517.2f, 540);
+        check(pad.leftX() == 32767 && pad.buttons() == 1 && turned(pad), "left stick + A + swipe");
+        pad.cancel();
+
+        // Second finger: ignored, presses nothing, and does not take over after the first lifts.
+        pad.down(1, 1500, 540);
+        drag(pad, 1, 1517.2f, 540);
+        int before = pad.rightX();
+        check(pad.hit(1600, 300), "swipe zone stays captured while a finger swipes");
+        pad.down(2, 1600, 300);
+        drag(pad, 2, 1700, 300);
+        check(pad.rightX() == before && pad.rightY() == 0, "second finger does not steer");
+        pad.move(2, a.x, a.y);
+        check(pad.buttons() == 0, "second finger presses nothing");
+        pad.up(2);
+        check(pad.rightX() == before, "second finger lift leaves the camera");
+        now += 40_000_000L;
+        drag(pad, 1, 1534.4f, 540);
+        check(pad.rightX() > 0, "first finger still steers after the second lifts");
+        pad.down(2, 1600, 300);
+        pad.up(1);
+        now += 40_000_000L;
+        drag(pad, 2, 1700, 300);
+        check(still(pad), "second finger does not take over");
+        pad.cancel();
+
+        // cancel / relayout / switching off: centred at once, and the same finger is dead.
+        Runnable[] stops = {pad::cancel, () -> pad.layout(0, 0, 2400, 1080), () -> pad.setSwipeCamera(false, 1, 100)};
+        for (int i = 0; i < stops.length; i++) {
+            pad.setSwipeCamera(true, 1, 100);
+            pad.down(1, 1500, 540);
+            drag(pad, 1, 1517.2f, 540);
+            check(turned(pad), "swipe before stop " + i);
+            stops[i].run();
+            check(still(pad) && pad.deadline() == 0, "stop " + i + " centres");
+            drag(pad, 1, 1550, 540);
+            check(still(pad), "stop " + i + " drops the finger");
+        }
+
+        // Off: the right stick is a stick again.
+        check(!pad.swipeCamera(), "swipe: off");
+        right = find(pad, TouchPad.STICK, "", 1);
+        pad.down(1, right.x, right.y);
+        drag(pad, 1, right.x + right.radius, right.y);
+        check(pad.rightX() == 32767 && pad.deadline() == 0, "off: unchanged");
+        pad.cancel();
+    }
+
     public static void main(String[] args) throws Exception {
         layoutTrace();
+        swipeCamera();
         startupLayoutLogLoss();
         TouchPad pad = new TouchPad();
         pad.layout(0, 0, 2400, 1080);
