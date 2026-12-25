@@ -146,6 +146,9 @@ final class TouchPad {
 
     boolean swipeCamera() { return swipeCamera; }
 
+    /** Whether this finger is the one turning the camera. */
+    boolean turning(int id) { return id == cameraPointer; }
+
     private void dropSwipes() {
         swipers.clear();
         cameraPointer = -1;

@@ -14,6 +14,14 @@ final class TouchRouting {
         else pad.move(id, x, y);
     }
 
+    /**
+     * A batched historical point. The camera finger skips it: the pad stamps moves with the processing time, so a
+     * batch would skew the speed window, and the final position already carries the whole displacement.
+     */
+    static void history(TouchPad pad, GameTouch game, int id, float x, float y) {
+        if (!pad.turning(id)) move(pad, game, id, x, y);
+    }
+
     static void up(TouchPad pad, GameTouch game, int id) {
         pad.up(id);
         game.up(id);

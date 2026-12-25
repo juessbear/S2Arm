@@ -428,7 +428,7 @@ final class TouchPadView extends View {
             case MotionEvent.ACTION_MOVE:
                 for (int h = 0; gameTouch.enabled() && h < e.getHistorySize(); h++) {
                     for (int i = 0; i < e.getPointerCount(); i++)
-                        movePointer(e.getPointerId(i), e.getHistoricalX(i, h), e.getHistoricalY(i, h));
+                        TouchRouting.history(pad, gameTouch, e.getPointerId(i), e.getHistoricalX(i, h), e.getHistoricalY(i, h));
                     gameTouch.publish(e.getHistoricalEventTime(h) * 1_000_000L);
                 }
                 for (int i = 0; i < e.getPointerCount(); i++) movePointer(e.getPointerId(i), e.getX(i), e.getY(i));

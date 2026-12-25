@@ -150,10 +150,18 @@ public final class TouchPadTest {
         TouchPad.Control left = find(pad, TouchPad.STICK, "", 0), right = find(pad, TouchPad.STICK, "", 1);
         check(pad.swipeCamera(), "swipe: on");
 
-        // swipeTurns; a lift keeps the last deflection until the window ends.
+        // swipeTurns: a finger that stops centres after the window, still down.
         pad.down(1, 1500, 540);
         drag(pad, 1, 1517.2f, 540);
         check(turned(pad) && pad.deadline() != 0, "swipe turns");
+        now += 33_000_000L;
+        pad.tick();
+        check(still(pad) && pad.deadline() == 0, "swipe: a stopped finger centres");
+        pad.up(1);
+
+        // A lift keeps the last deflection until the window ends.
+        pad.down(1, 1500, 540);
+        drag(pad, 1, 1517.2f, 540);
         pad.up(1);
         check(turned(pad), "swipe: flick survives the lift");
         now += 33_000_000L;
@@ -237,8 +245,41 @@ public final class TouchPadTest {
         pad.cancel();
     }
 
+    private static TouchBehavior behavior(String json) {
+        return TouchBehavior.parse(Json.parseStrict(json));
+    }
+
+    private static void swipeWithBehavior() {
+        // A page change waits for the camera finger and applies on lift.
+        TouchPad pad = swiper();
+        pad.setBehavior(behavior("{\"pages\":[{\"id\":\"one\",\"hide\":[\"L\"]}]}"));
+        pad.layout(0, 0, 2400, 1080);
+        pad.down(1, 1500, 540);
+        check(!pad.setPage("one") && pad.control("L") != null, "page waits for the camera finger");
+        drag(pad, 1, 1517.2f, 540);
+        check(turned(pad) && pad.control("L") != null, "camera still turns while the page waits");
+        pad.up(1);
+        check(pad.control("L") == null, "page applies on lift");
+
+        // A floating left stick area that reaches into the right half is not swipe zone.
+        pad = swiper();
+        pad.setBehavior(behavior("{\"sticks\":{\"left\":{\"floating\":true}}}"));
+        pad.setLayout(TouchLayout.androidDefault(2400, 1080).withStick("left", 0.3, 0.3, 0.35, 0.4, 0.145));
+        pad.layout(0, 0, 2400, 1080);
+        TouchPad.Control left = find(pad, TouchPad.STICK, "", 0);
+        pad.down(1, 1500, 540);
+        check(left.x == 1500 && left.y == 540, "floating left stick takes the right-half finger");
+        drag(pad, 1, 1600, 540);
+        check(pad.leftX() > 0 && still(pad), "floating area does not turn");
+        pad.down(2, 1260, 540);   // off the stick's disc, inside its area; the stick is taken: still not the camera's
+        drag(pad, 2, 1277.2f, 540);
+        check(still(pad), "second finger in the floating area does not turn");
+        pad.cancel();
+    }
+
     public static void main(String[] args) throws Exception {
         layoutTrace();
+        swipeWithBehavior();
         swipeCamera();
         startupLayoutLogLoss();
         TouchPad pad = new TouchPad();

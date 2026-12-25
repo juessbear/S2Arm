@@ -6,6 +6,48 @@ public final class TouchRoutingTest {
         if (!value) throw new AssertionError(message);
     }
 
+    /** 直通开启时 View 逐批重放历史点：滑屏指只认当前点（历史点都盖处理时刻，会把测速窗口算歪），别的手指照旧收。 */
+    private static void batchedHistory() {
+        TouchPad pad = new TouchPad();
+        pad.layout(0, 0, 2400, 1080);
+        long[] now = {1_000_000_000L};
+        pad.setClock(() -> now[0] += 5_000);   // 同一批里两次调用只差几微秒
+        pad.setSwipeCamera(true, 1, 100);
+        int[] seen = new int[2];
+        GameTouch game = new GameTouch((points, count, flags, time) -> {
+            if (count > 0) { seen[0] = points[1]; seen[1] = points[2]; }
+            return 0;
+        });
+        game.enable(true);
+        game.viewport(1, 1, 0, 0, 2400, 1080);
+        TouchRouting.down(pad, game, true, 1, 1300, 300);
+        long start = now[0];
+        float[] jitterMs = {1.5f, -1.5f, 0, 1.5f, 1.5f, -1.5f, -1.5f, 0.7f, -0.9f, 0};
+        for (int batch = 1; batch <= 60; batch++) {   // 60 Hz 批、120 Hz 触屏、400 dp/s
+            now[0] = start + batch * 16_666_667L + (long) (jitterMs[batch % jitterMs.length] * 1_000_000L);
+            float x = 1300 + 400 * batch / 60f;
+            TouchRouting.history(pad, game, 1, x - 400 / 120f, 300);
+            TouchRouting.move(pad, game, 1, x, 300);
+            float push = pad.rightX() / 32767f;
+            if (batch >= 5) check(Math.abs(push - 0.6f) <= 0.06f, "steady swipe, batch " + batch + ": " + push);
+        }
+        TouchRouting.up(pad, game, 1);
+
+        TouchPad.Control a = null, b = null;
+        for (TouchPad.Control c : pad.controls()) {
+            if (c.kind == TouchPad.BUTTON && c.bit == 0) a = c;
+            if (c.kind == TouchPad.BUTTON && c.bit == 1) b = c;
+        }
+        TouchRouting.down(pad, game, true, 2, a.x, a.y);
+        TouchRouting.history(pad, game, 2, b.x, b.y);
+        check(pad.buttons() == 1 << 1, "key finger receives history");
+        TouchRouting.down(pad, game, true, 3, 900, 540);
+        TouchRouting.history(pad, game, 3, 950, 560);
+        game.publish(1);
+        check(game.owns(3) && seen[0] == Math.round(950 / 2400f * 65535) && seen[1] == Math.round(560 / 1080f * 65535),
+                "game finger receives history");
+    }
+
     public static void main(String[] args) {
         for (boolean enabled : new boolean[] {false, true}) {
             for (boolean viewport : new boolean[] {false, true}) {
@@ -64,6 +106,7 @@ public final class TouchRoutingTest {
             check(game.owns(1) == !swipe && game.owns(2) == !swipe, "swipe zone routing " + swipe);
             check(game.owns(3), "left half stays with the game " + swipe);
         }
+        batchedHistory();
         System.out.println("TouchRouting: ok");
     }
 }
