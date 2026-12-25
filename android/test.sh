@@ -375,14 +375,17 @@ s2a_gate_step javac -encoding UTF-8 -d "$out/java" -cp "$out/java" \
     "$android_dir/app/src/main/java/org/s2arm/android/TouchBehavior.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/HudRule.java" \
     "$android_dir/app/src/main/java/org/s2arm/android/TouchRouting.java" \
+    "$android_dir/app/src/main/java/org/s2arm/android/SwipeCamera.java" \
     "$android_dir/tests/TouchPadTest.java" \
     "$android_dir/tests/TouchPadDpadEdgeTest.java" \
     "$android_dir/tests/TouchRoutingTest.java" \
+    "$android_dir/tests/SwipeCameraTest.java" \
     "$android_dir/tests/TouchBehaviorTest.java"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.TouchPadTest "$repo_dir/ios/layouts/classic-reference.json" \
     "$android_dir/app/src/main/assets"
 s2a_gate_step java -cp "$out/java" org.s2arm.android.TouchPadDpadEdgeTest
 s2a_gate_step java -cp "$out/java" org.s2arm.android.TouchRoutingTest
+s2a_gate_step java -cp "$out/java" org.s2arm.android.SwipeCameraTest
 # 预设触屏行为（预设 JSON 的 behavior：浮动 / 满推 / 脉冲摇杆、最短按住、分页、画面小块判据）：按声明算的期望值，不按款
 s2a_gate_step java -cp "$out/java" org.s2arm.android.TouchBehaviorTest "$android_dir/app/src/main/assets" \
     "$repo_dir/ios/layouts/classic-reference.json"
