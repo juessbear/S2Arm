@@ -128,6 +128,13 @@ final class TouchPadView extends View {
         invalidate();
     }
 
+    /** The left stick appears under the finger in the left half and follows it. Releases held contacts first. */
+    void setLeftStickFollow(boolean on) {
+        release();
+        pad.setLeftStickFollow(on);
+        invalidate();
+    }
+
     boolean gameTouchEnabled() { return gameTouch.enabled(); }
     boolean controlsVisible() { return controlsVisible; }
     void setControlsVisible(boolean visible) {
@@ -629,6 +636,7 @@ final class TouchPadView extends View {
         if (editing) canvas.drawColor(0x66000000);   // the game dims; every control can be dragged
         for (TouchPad.Control c : pad.controls()) {
             if (c.kind == TouchPad.STICK && (c.feel.swipeOnly || pad.replacedBySwipe(c)) && !editing) continue;
+            if (!editing && !c.pressed && pad.followsFinger(c)) continue;
             float shown = visibility(c);
             boolean picked = editing && (c == dragging || c.id.equals(selected));
             ring.setColor(appearanceColor(0x99FFFFFF, shown));

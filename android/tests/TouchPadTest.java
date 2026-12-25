@@ -277,10 +277,186 @@ public final class TouchPadTest {
         pad.cancel();
     }
 
+    private static TouchPad follower() {
+        TouchPad pad = new TouchPad();
+        pad.layout(0, 0, 2400, 1080);
+        pad.setLeftStickFollow(true);
+        return pad;
+    }
+
+    private static TouchPad.Control leftStick(TouchPad pad) { return find(pad, TouchPad.STICK, "", 0); }
+    private static boolean push(int got, int want) { return Math.abs(got - want) <= 4; }
+    private static boolean centred(TouchPad pad) { return pad.leftX() == 0 && pad.leftY() == 0; }
+    private static boolean at(TouchPad.Control c, float x, float y) { return Math.abs(c.x - x) <= 0.5 && Math.abs(c.y - y) <= 0.5; }
+    private static boolean home(TouchPad.Control c) { return c.x == c.homeX && c.y == c.homeY; }
+
+    /** 左摇杆按下出现：左半屏空白处按下就是摇杆中心，滑出圈后底座跟着手指。空白点 P = (900, 540)。 */
+    private static void leftStickFollow() {
+        TouchPad pad = follower();
+        for (TouchPad.Control c : pad.controls()) check(!c.hit(900, 540) && !c.hit(900, 300), "follow: blank points are off every control");
+        TouchPad.Control left = leftStick(pad), l = pad.control("L");
+        float r = left.radius;
+
+        // appears
+        pad.down(1, 900, 540);
+        check(at(left, 900, 540) && left.pressed && centred(pad), "appears under the finger, centred");
+        pad.move(1, 900 + r / 2, 540);
+        check(push(pad.leftX(), 16384) && at(left, 900, 540), "appears: inside the ring the base stays");
+        pad.cancel();
+
+        // follows, lift
+        pad.down(1, 900, 540);
+        pad.move(1, 900 + 3 * r, 540);
+        check(push(pad.leftX(), 32767) && at(left, 900 + 2 * r, 540), "follows: base trails the finger");
+        pad.tick();
+        check(push(pad.leftX(), 32767) && at(left, 900 + 2 * r, 540), "follows: a tick does not move the base");
+        pad.move(1, 900 + 1.5f * r, 540);
+        check(push(pad.leftX(), -16384) && at(left, 900 + 2 * r, 540), "follows: turning back acts at once");
+        pad.up(1);
+        check(centred(pad) && home(left) && !left.pressed, "lift: centred, back home");
+
+        // followsUp
+        pad.down(1, 900, 540);
+        pad.move(1, 900, 540 - 3 * r);
+        check(push(pad.leftY(), 32767) && at(left, 900, 540 - 2 * r), "followsUp");
+        pad.cancel();
+
+        // oldPlace
+        pad.down(1, left.homeX + 50, left.homeY);
+        check(at(left, left.homeX + 50, left.homeY) && centred(pad), "oldPlace: centre is the touched point");
+        pad.cancel();
+
+        // keyFirst
+        pad.down(1, l.x, l.y);
+        check(pad.buttons() == 1 << l.bit && centred(pad), "keyFirst: only L");
+        pad.move(1, 900, 540);
+        check(pad.buttons() == 0 && centred(pad), "keyFirst: a key finger never becomes the stick");
+        pad.cancel();
+
+        // acrossKey
+        pad.down(1, 900, 540);
+        pad.move(1, l.x, l.y);
+        check(pad.buttons() == 0 && !centred(pad), "acrossKey: still the stick");
+        pad.cancel();
+
+        // secondFinger
+        pad.down(1, 900, 540);
+        pad.move(1, 900 + r, 540);
+        pad.down(2, 900, 300);
+        check(push(pad.leftX(), 32767) && pad.leftY() == 0 && pad.buttons() == 0, "secondFinger: down changes nothing");
+        pad.move(2, l.x, l.y);
+        check(push(pad.leftX(), 32767) && pad.leftY() == 0 && pad.buttons() == 0, "secondFinger: over a key changes nothing");
+        pad.up(1);
+        check(centred(pad) && pad.buttons() == 0, "secondFinger: first lifts");
+        pad.move(2, 900, 300);
+        check(centred(pad) && pad.buttons() == 0, "secondFinger: does not take over");
+        pad.cancel();
+
+        // rightHalf
+        pad.down(1, 1500, 540);
+        pad.move(1, 1600, 540);
+        check(centred(pad) && home(left), "rightHalf: not the stick");
+        pad.cancel();
+
+        // rightStickOnLeft
+        pad.setLayout(TouchLayout.androidDefault(2400, 1080).withStick("right", 0.38, 0.28, 0.04, 0.04, 0.12));
+        pad.layout(0, 0, 2400, 1080);
+        TouchPad.Control right = find(pad, TouchPad.STICK, "", 1);
+        check(right.x < 1200, "rightStickOnLeft: right stick is in the left half");
+        pad.down(1, right.x, right.y);
+        pad.move(1, right.x + right.radius, right.y);
+        check(pad.rightX() == 32767 && pad.leftX() == 0, "rightStickOnLeft: right stick keeps its finger");
+        pad.down(2, right.x, right.y + right.radius / 2);
+        pad.move(2, right.x, right.y + right.radius);
+        check(centred(pad) && pad.rightX() == 32767, "rightStickOnLeft: its taken ring is not the left stick's zone");
+        pad.cancel();
+
+        // baseDoesNotBlockSwipe
+        pad = swiper();
+        pad.setLeftStickFollow(true);
+        pad.down(1, 900, 540);
+        drag(pad, 1, 900 + 3 * r, 540);
+        pad.down(2, 1300, 540);
+        drag(pad, 2, 1317.2f, 540);
+        check(turned(pad) && push(pad.leftX(), 32767), "baseDoesNotBlockSwipe");
+        pad.cancel();
+
+        // stops
+        TouchPad stopped = follower();
+        Runnable[] stops = {stopped::cancel, () -> stopped.layout(0, 0, 2400, 1080), () -> stopped.setLeftStickFollow(false)};
+        for (int i = 0; i < stops.length; i++) {
+            stopped.setLeftStickFollow(true);
+            stopped.down(1, 900, 540);
+            stopped.move(1, 900 + 3 * r, 540);
+            check(push(stopped.leftX(), 32767), "follow before stop " + i);
+            left = leftStick(stopped);
+            stops[i].run();
+            check(centred(stopped) && home(leftStick(stopped)) && (i == 1 || home(left)), "follow stop " + i + " centres");
+            stopped.move(1, 900 + 2 * r, 540);
+            check(centred(stopped) && home(leftStick(stopped)), "follow stop " + i + " drops the finger");
+        }
+
+        // pageKeepsBase
+        pad = new TouchPad();
+        pad.setBehavior(behavior("{\"pages\":[{\"id\":\"one\",\"hide\":[\"L\"]}]}"));
+        pad.layout(0, 0, 2400, 1080);
+        pad.setLeftStickFollow(true);
+        pad.down(1, 900, 540);
+        pad.move(1, 900 + 3 * r, 540);
+        pad.move(1, 900 + 2.5f * r, 540);
+        left = leftStick(pad);
+        float baseX = left.x, baseY = left.y;
+        int pushed = pad.leftX();
+        check(push(pushed, 16384), "pageKeepsBase: pushed before the page");
+        check(pad.setPage("one"), "pageKeepsBase: applies while the stick is held");
+        left = leftStick(pad);
+        check(at(left, baseX, baseY) && pad.leftX() == pushed, "pageKeepsBase: base and push survive");
+        pad.up(1);
+        check(centred(pad) && home(left), "pageKeepsBase: lift goes home");
+
+        // radialStaysFixed
+        float[] wheel = {0, (float) (Math.PI / 2), (float) Math.PI, (float) (-Math.PI / 2)};
+        pad = follower();
+        left = leftStick(pad);
+        pad.setRadialWheelAngles("left", wheel, -1);
+        check(!pad.followsFinger(left), "radialStaysFixed: a wheel does not follow");
+        pad.down(1, 900, 540);
+        check(centred(pad) && home(left) && !left.pressed, "radialStaysFixed: blank space does nothing");
+        pad.up(1);
+        pad.down(1, left.homeX + r, left.homeY);
+        check(pad.leftX() == 32767 && home(left), "radialStaysFixed: used at its own place");
+        pad.cancel();
+
+        // The game shows and drops a wheel while the finger is held: never left off-home.
+        for (boolean lift : new boolean[] {true, false}) {
+            pad.clearRadialWheelAngles("left");
+            pad.down(1, 900, 540);
+            pad.move(1, 900 + 3 * r, 540);
+            check(at(left, 900 + 2 * r, 540), "wheel mid-hold: following before it");
+            pad.setRadialWheelAngles("left", wheel, -1);
+            check(home(left), "wheel mid-hold: back home");
+            pad.clearRadialWheelAngles("left");
+            pad.move(1, 900 + 2 * r, 540);
+            check(pad.followsFinger(left) && !home(left), "wheel mid-hold: follows again");
+            if (lift) pad.up(1); else pad.cancel();
+            check(centred(pad) && home(left), "wheel mid-hold: home after the finger is gone");
+        }
+
+        // offIsUnchanged
+        pad = new TouchPad();
+        pad.layout(0, 0, 2400, 1080);
+        left = leftStick(pad);
+        pad.down(1, 900, 540);
+        pad.move(1, 1000, 540);
+        check(centred(pad) && home(left) && !pad.followsFinger(left), "offIsUnchanged");
+        pad.cancel();
+    }
+
     public static void main(String[] args) throws Exception {
         layoutTrace();
         swipeWithBehavior();
         swipeCamera();
+        leftStickFollow();
         startupLayoutLogLoss();
         TouchPad pad = new TouchPad();
         pad.layout(0, 0, 2400, 1080);

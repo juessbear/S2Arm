@@ -106,6 +106,23 @@ public final class TouchRoutingTest {
             check(game.owns(1) == !swipe && game.owns(2) == !swipe, "swipe zone routing " + swipe);
             check(game.owns(3), "left half stays with the game " + swipe);
         }
+        // 左摇杆按下出现：左半屏空白处归手柄（第二指也是），右半屏照旧归游戏画面，底座拖过中线也一样。
+        for (boolean follow : new boolean[] {true, false}) {
+            TouchPad pad = new TouchPad();
+            pad.layout(0, 0, 2400, 1080);
+            pad.setLeftStickFollow(follow);
+            GameTouch game = new GameTouch((points, count, flags, time) -> 0);
+            game.enable(true);
+            game.viewport(1, 1, 0, 0, 2400, 1080);
+            TouchRouting.down(pad, game, true, 1, 900, 540);
+            TouchRouting.down(pad, game, true, 2, 900, 300);
+            TouchRouting.down(pad, game, true, 3, 1500, 540);
+            check(game.owns(1) == !follow && game.owns(2) == !follow, "stick zone routing " + follow);
+            check(game.owns(3), "right half stays with the game " + follow);
+            TouchRouting.move(pad, game, 1, 1370, 540);
+            TouchRouting.down(pad, game, true, 4, 1300, 540);
+            check(game.owns(4), "a base dragged over the middle takes no touches " + follow);
+        }
         batchedHistory();
         System.out.println("TouchRouting: ok");
     }

@@ -14,6 +14,7 @@ import java.util.function.Consumer;
  * so a finger can slide between face buttons as on a physical pad.
  * A game's preset may add TouchBehavior (floating / full-tilt / pulse sticks, minimum press time, pages);
  * without one every path below behaves as before.
+ * With left stick follow on, empty space in the left half is the left stick: centred on the touch, its base trails the finger.
  * With the swipe camera on, empty space in the right half turns the camera (SwipeCamera) instead of a right stick.
  */
 final class TouchPad {
@@ -109,17 +110,17 @@ final class TouchPad {
     private boolean buttonHapticPending;
     private final SwipeCamera camera = new SwipeCamera();
     private final float[] cameraAxes = new float[2];
-    private boolean swipeCamera;
+    private boolean swipeCamera, leftStickFollow;
     private int cameraPointer = -1;                                            // the finger turning the camera
-    private final java.util.Set<Integer> swipers = new java.util.HashSet<>();  // fingers born in the swipe zone: no keys
+    private final java.util.Set<Integer> swipers = new java.util.HashSet<>();  // fingers born in the swipe zone or a taken stick zone: no keys
 
     List<Control> controls() { return controls; }
 
     boolean hit(float x, float y) {
-        if (inSwipeZone(x, y)) return true;
+        if (inSwipeZone(x, y) || followZone(x, y) != null) return true;
         for (Control c : controls) {
             if (replacedBySwipe(c)) continue;
-            boolean direct = !(c.kind == STICK && c.feel.swipeOnly) && c.hit(x, y);
+            boolean direct = !(c.kind == STICK && c.feel.swipeOnly) && !followsFinger(c) && c.hit(x, y);
             if (direct || inFloatingArea(c, x, y) || inSwipeArea(c, x, y)) return true;
         }
         return false;
@@ -133,7 +134,7 @@ final class TouchPad {
         if (!swipeCamera || x < box[0] + box[2] / 2 || x > box[0] + box[2]
                 || y < box[1] || y > box[1] + box[3] || overKey(x, y)) return false;
         for (Control c : controls)
-            if (c.kind == STICK && c.bit == 0 && (!c.feel.swipeOnly && c.hit(x, y) || inFloatingArea(c, x, y))) return false;
+            if (c.kind == STICK && c.bit == 0 && (!c.feel.swipeOnly && !followsFinger(c) && c.hit(x, y) || inFloatingArea(c, x, y))) return false;
         return true;
     }
 
@@ -146,6 +147,29 @@ final class TouchPad {
 
     boolean swipeCamera() { return swipeCamera; }
 
+    /** The left stick appears where the left half is touched and trails the finger; off by default. Drops held contacts. */
+    void setLeftStickFollow(boolean on) {
+        cancel();
+        leftStickFollow = on;
+    }
+
+    /** A stick with no fixed place: not drawn until held. A radial wheel stays where the layout puts it. */
+    boolean followsFinger(Control c) { return leftStickFollow && c.kind == STICK && c.bit == 0 && c.radialAngles == null; }
+
+    /** The following left stick if this point is its zone (left half of the pad box, off every key and the right stick), else null. */
+    private Control followZone(float x, float y) {
+        if (!leftStickFollow || x < box[0] || x >= box[0] + box[2] / 2
+                || y < box[1] || y > box[1] + box[3] || overKey(x, y)) return null;
+        Control left = null;
+        for (Control c : controls) {
+            if (followsFinger(c)) left = c;
+            else if (c.kind == STICK && c.bit == 1 && !replacedBySwipe(c)
+                    && (!c.feel.swipeOnly && c.hit(x, y) || inFloatingArea(c, x, y) || inSwipeArea(c, x, y)
+                        || c.radialAngles != null && inActivation(c, x, y))) return null;
+        }
+        return left;
+    }
+
     /** Whether this finger is the one turning the camera. */
     boolean turning(int id) { return id == cameraPointer; }
 
@@ -156,8 +180,11 @@ final class TouchPad {
     }
 
     private static boolean inFloatingArea(Control c, float x, float y) {
-        return c.kind == STICK && c.feel.floating
-                && x >= c.areaLeft && x <= c.areaRight && y >= c.areaTop && y <= c.areaBottom;
+        return c.kind == STICK && c.feel.floating && inActivation(c, x, y);
+    }
+
+    private static boolean inActivation(Control c, float x, float y) {
+        return x >= c.areaLeft && x <= c.areaRight && y >= c.areaTop && y <= c.areaBottom;
     }
 
     private static boolean inSwipeArea(Control c, float x, float y) {
@@ -442,7 +469,7 @@ final class TouchPad {
                 float[] p = pointers.get(e.getKey());
                 if (p == null) continue;
                 Control c = e.getValue();
-                saved.add(new SavedStick(e.getKey(), p[0], p[1], c.id, c.feel.floating, c.x, c.y));
+                saved.add(new SavedStick(e.getKey(), p[0], p[1], c.id, c.feel.floating || followsFinger(c), c.x, c.y));
             }
         }
         pointers.clear();
@@ -501,7 +528,7 @@ final class TouchPad {
             for (SavedStick s : saved) {
                 for (Control c : controls) {
                     if (c.kind == STICK && c.id.equals(s.stickId)) {
-                        if (s.wasFloating && c.feel.floating) { c.x = s.anchorX; c.y = s.anchorY; }
+                        if (s.wasFloating && (c.feel.floating || followsFinger(c))) { c.x = s.anchorX; c.y = s.anchorY; }
                         pointers.put(s.pointerId, new float[] {s.px, s.py});
                         sticks.put(s.pointerId, c);
                         break;
@@ -590,12 +617,12 @@ final class TouchPad {
         pointers.put(id, new float[] {x, y});
         Control grabbed = null;
         for (Control c : controls)
-            if (c.kind == STICK && !replacedBySwipe(c) && !c.feel.floating && !c.feel.swipeOnly && c.hit(x, y)
+            if (c.kind == STICK && !replacedBySwipe(c) && !followsFinger(c) && !c.feel.floating && !c.feel.swipeOnly && c.hit(x, y)
                     && !sticks.containsValue(c)) { grabbed = c; break; }
         if (grabbed == null && !overKey(x, y))
             for (Control c : controls)
                 if (c.kind == STICK && !replacedBySwipe(c) && c.radialAngles != null && !sticks.containsValue(c)
-                        && x >= c.areaLeft && x <= c.areaRight && y >= c.areaTop && y <= c.areaBottom) {
+                        && inActivation(c, x, y)) {
                     grabbed = c; break;
                 }
         // Floating sticks (iOS order): keys and the D-pad first, then the activation region, centred on the finger.
@@ -606,6 +633,8 @@ final class TouchPad {
         if (grabbed == null && !overKey(x, y))
             for (Control c : controls)
                 if (!replacedBySwipe(c) && inSwipeArea(c, x, y) && !sticks.containsValue(c)) { grabbed = c; swiping = true; c.x = x; c.y = y; break; }
+        Control follow = grabbed == null ? followZone(x, y) : null;
+        if (follow != null && !sticks.containsValue(follow)) { grabbed = follow; follow.x = x; follow.y = y; }
         if (grabbed != null) {
             grabbed.fired = false;
             grabbed.swiping = swiping;
@@ -616,6 +645,8 @@ final class TouchPad {
                 pulseUntil[grabbed.bit] = 0;
             }
             sticks.put(id, grabbed);
+        } else if (follow != null) {
+            swipers.add(id);   // the stick is taken: this finger does nothing until lifted
         } else if (inSwipeZone(x, y)) {
             swipers.add(id);
             if (cameraPointer < 0) {
@@ -644,6 +675,11 @@ final class TouchPad {
         if (p == null) return;
         p[0] = x; p[1] = y;
         if (id == cameraPointer) camera.move(x, y, clock.getAsLong());
+        Control stick = sticks.get(id);
+        if (stick != null && followsFinger(stick)) {   // past the ring the base trails, keeping the finger on its edge
+            float dx = x - stick.x, dy = y - stick.y, d = (float) Math.hypot(dx, dy);
+            if (d > stick.radius) { stick.x = x - dx * stick.radius / d; stick.y = y - dy * stick.radius / d; }
+        }
         update();
     }
 
@@ -669,7 +705,7 @@ final class TouchPad {
                 int other = 1 - stick.bit;
                 firePulse(stick, facing[2 * other], facing[2 * other + 1], now);
             }
-            if (stick.feel.floating || stick.swiping) { stick.x = stick.homeX; stick.y = stick.homeY; }
+            if (stick.feel.floating || stick.swiping || followsFinger(stick)) { stick.x = stick.homeX; stick.y = stick.homeY; }
         }
         update();
         applyPendingPage();
@@ -677,7 +713,7 @@ final class TouchPad {
 
     void cancel() {
         pointers.clear();
-        for (Control c : sticks.values()) if (c.feel.floating || c.swiping) { c.x = c.homeX; c.y = c.homeY; }
+        for (Control c : sticks.values()) if (c.feel.floating || c.swiping || followsFinger(c)) { c.x = c.homeX; c.y = c.homeY; }
         sticks.clear();
         dropSwipes();
         java.util.Arrays.fill(holdUntil, 0); java.util.Arrays.fill(pulseUntil, 0);
