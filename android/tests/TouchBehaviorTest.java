@@ -70,6 +70,7 @@ public final class TouchBehaviorTest {
         radialWheel(reference);
         hapticKeysAndSwipeOnly(reference);
         rejections();
+        rightStickSpecial();
         System.out.println(failures == 0 ? "TouchBehavior: " + checks + " checks, ok" : "TouchBehavior: " + failures + " of " + checks + " failed");
         System.exit(failures == 0 ? 0 : 1);
     }
@@ -118,8 +119,23 @@ public final class TouchBehaviorTest {
         // A saved player layout keeps the game's behaviour.
         store.save(layout.copyAs("mine", "Mine"));
         check(store.loadBehavior() != null && store.load().identifier.equals("mine"), "saved geometry, preset behaviour");
+        check(b.rightStickSpecial(), "a preset with a swipe dodge keeps the right stick");
         TouchLayoutStore other = new TouchLayoutStore(dir.toFile(), "0100000000010000", fromAssets);
         check(other.loadBehavior() == null, "a game without a preset has no behaviour");
+    }
+
+    /** Whether the preset gives the right stick its own action (then no swipe camera is offered). */
+    private static void rightStickSpecial() {
+        check(special("{\"sticks\":{\"right\":{\"pulseMs\":140}}}"), "pulse on the right stick");
+        check(special("{\"sticks\":{\"right\":{\"radialSectors\":8}}}"), "radial wheel on the right stick");
+        check(!special("{\"sticks\":{\"right\":{\"floating\":true}}}"), "a floating right stick is still a stick");
+        check(!special("{\"sticks\":{\"left\":{\"pulseMs\":140,\"swipeArea\":[0,0,0.5,1]}}}"), "only the left stick is declared");
+        check(special("{\"pages\":[{\"id\":\"a\"},{\"id\":\"b\",\"sticks\":{\"right\":{\"radialSectors\":8}}}]}"),
+                "one page gives the right stick a radial wheel");
+    }
+
+    private static boolean special(String behaviorJson) {
+        return TouchBehavior.parse(Json.parseStrict(behaviorJson)).rightStickSpecial();
     }
 
     private static void floating(String reference) {

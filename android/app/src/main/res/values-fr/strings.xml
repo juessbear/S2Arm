@@ -179,6 +179,11 @@
     <string name="warm_eta_minutes">, environ %d min</string>
     <string name="warm_first">\u0020+ %d à la première utilisation</string>
     <string name="touch_menu_edit_positions">Modifier la position des boutons</string>
+    <string name="touch_camera_stick">Caméra : stick droit (toucher pour glisser)</string>
+    <string name="touch_camera_swipe">Caméra : glisser sur l’écran (toucher pour stick droit)</string>
+    <string name="touch_camera_sensitivity">Sensibilité du glissement</string>
+    <string name="touch_camera_sensitivity_item">Sensibilité du glissement : %1$d%%</string>
+    <string name="touch_camera_save_failed">Impossible d’enregistrer le réglage de la caméra pour ce jeu.</string>
     <string name="touch_menu_restore_default">Rétablir la disposition par défaut</string>
     <string name="touch_global_following">Ce jeu : disposition par défaut de tous les jeux</string>
     <string name="touch_global_own">Ce jeu : sa propre disposition</string>

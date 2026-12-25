@@ -127,6 +127,11 @@
     <!-- 游戏内左上角齿轮（开这个菜单）的无障碍名，同 iOS common.settings -->
     <string name="ingame_settings">设置</string>
     <string name="touch_menu_edit_positions">编辑按键位置</string>
+    <string name="touch_camera_stick">视角操作：右摇杆（点一下改为滑动屏幕）</string>
+    <string name="touch_camera_swipe">视角操作：滑动屏幕（点一下改为右摇杆）</string>
+    <string name="touch_camera_sensitivity">滑动灵敏度</string>
+    <string name="touch_camera_sensitivity_item">滑动灵敏度：%1$d%%</string>
+    <string name="touch_camera_save_failed">这款的视角设置没存下来。</string>
     <string name="touch_menu_restore_default">恢复默认布局</string>
     <string name="touch_global_following">本款：跟着全部游戏的默认布局</string>
     <string name="touch_global_own">本款：单独的布局</string>

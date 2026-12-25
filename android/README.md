@@ -763,6 +763,18 @@ shuffle as a cross-check), the per-side motor levels and the source routing.
   it is listed only in builds with `-Ps2arm.experimentalTouch=true` (the native
   transport is off by default).
 
+**Swipe to turn the camera.** The touch menu can switch a game between the right
+stick (default) and swiping the screen. With swipe on, the right stick is not
+drawn, and a finger that lands on empty space in the right half of the pad box
+(off every key and the left stick) turns the camera: the swipe speed becomes
+right-stick deflection, and holding still or lifting recentres it. A second menu
+row sets the swipe sensitivity (50 / 75 / 100 / 150 / 200 %). The choice and
+sensitivity are remembered per game (`files/camera_control/<title id>`). The
+swipe zone comes before *Touch passthrough*: while the pad is shown, touches in it
+do not reach the game.
+The rows are not offered without a title id (the diagnostic app), or when the
+game's preset gives the right stick its own action (swipe dodge or radial wheel).
+
 The Activity merges the pad with a physical controller before publishing through
 `s2a_vpad_read`: buttons are OR'ed, and each stick comes from whichever is
 deflected more. In `auto` mode the pad hides while a physical gamepad is

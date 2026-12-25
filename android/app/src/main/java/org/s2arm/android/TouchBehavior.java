@@ -160,6 +160,17 @@ final class TouchBehavior {
         return sticks.getOrDefault(id, Stick.PLAIN);
     }
 
+    /** The right stick has its own action (dodge, swipe area, radial wheel) somewhere: keep it, offer no swipe camera. */
+    boolean rightStickSpecial() {
+        if (special(stick("right", null))) return true;
+        for (Page p : pages) if (special(stick("right", p.id))) return true;
+        return false;
+    }
+
+    private static boolean special(Stick s) {
+        return s.pulseMs > 0 || s.swipeArea != null || s.radialSectors >= 2;
+    }
+
     static TouchBehavior parse(Object json) {
         Map<String, Object> o = fields(json, "behavior", "opacityPercent", "minPressMs", "hapticKeys", "sticks", "pages", "autoPage", "hud");
         Integer opacity = o.containsKey("opacityPercent") ? integer(o.get("opacityPercent"), 0, 100) : null;

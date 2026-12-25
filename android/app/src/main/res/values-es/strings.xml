@@ -179,6 +179,11 @@
     <string name="warm_eta_minutes">, unos %d min</string>
     <string name="warm_first">\u0020+ %d de primer uso</string>
     <string name="touch_menu_edit_positions">Editar posición de los botones</string>
+    <string name="touch_camera_stick">Cámara: stick derecho (toca para deslizar)</string>
+    <string name="touch_camera_swipe">Cámara: deslizar la pantalla (toca para stick derecho)</string>
+    <string name="touch_camera_sensitivity">Sensibilidad al deslizar</string>
+    <string name="touch_camera_sensitivity_item">Sensibilidad al deslizar: %1$d%%</string>
+    <string name="touch_camera_save_failed">No se pudo guardar el ajuste de cámara de este juego.</string>
     <string name="touch_menu_restore_default">Restaurar disposición predeterminada</string>
     <string name="touch_global_following">Este juego: usa el diseño predeterminado de todos los juegos</string>
     <string name="touch_global_own">Este juego: su propio diseño</string>

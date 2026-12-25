@@ -42,6 +42,11 @@ KEYS = [
     "touch_key_hint",
     "touch_layout_load_failed",
     "touch_layout_save_failed",
+    "touch_camera_stick",
+    "touch_camera_swipe",
+    "touch_camera_sensitivity",
+    "touch_camera_sensitivity_item",
+    "touch_camera_save_failed",
 ]
 OLD_LITERALS = [
     '"Touch controls"',

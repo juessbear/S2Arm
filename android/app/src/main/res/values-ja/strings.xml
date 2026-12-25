@@ -179,6 +179,11 @@
     <string name="warm_eta_minutes">、あと約 %d 分</string>
     <string name="warm_first">\u0020+ 初回使用 %d</string>
     <string name="touch_menu_edit_positions">ボタン位置を編集</string>
+    <string name="touch_camera_stick">カメラ操作：右スティック（タップで画面スワイプに切替）</string>
+    <string name="touch_camera_swipe">カメラ操作：画面スワイプ（タップで右スティックに切替）</string>
+    <string name="touch_camera_sensitivity">スワイプ感度</string>
+    <string name="touch_camera_sensitivity_item">スワイプ感度：%1$d%%</string>
+    <string name="touch_camera_save_failed">このゲームのカメラ設定を保存できませんでした。</string>
     <string name="touch_menu_restore_default">デフォルトレイアウトに戻す</string>
     <string name="touch_global_following">このゲーム：全ゲーム共通の既定レイアウト</string>
     <string name="touch_global_own">このゲーム：個別のレイアウト</string>

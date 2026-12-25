@@ -1846,6 +1846,7 @@ public class MainActivity extends Activity
             Log.e("S2Arm", "Touch behavior ignored: " + error.getMessage());
         }
         touchPad.setBehavior(behavior);
+        applyCameraControl();
         int opacity = behavior != null && behavior.opacityPercent != null ? behavior.opacityPercent : 100;
         touchPad.setOpacityPercent(getSharedPreferences(PREFS, MODE_PRIVATE)
             .getInt("touch_opacity_percent", opacity));
@@ -1864,6 +1865,54 @@ public class MainActivity extends Activity
                 android.widget.Toast.LENGTH_LONG).show();
             touchPad.setLayout(null);
         }
+    }
+
+    private CameraControl cameraControl;   // this game's choice: once read or chosen, memory wins over the file
+
+    private String cameraTitleId() {
+        return getIntent() != null ? getIntent().getStringExtra(GameActivity.TITLE_EXTRA) : null;
+    }
+
+    /** No title id (diagnostic app), or the preset uses the right stick for something else: no choice to offer. */
+    private boolean cameraControlAvailable() {
+        TouchBehavior behavior = touchPad.behavior();
+        return CameraControl.file(getFilesDir(), cameraTitleId()) != null
+            && (behavior == null || !behavior.rightStickSpecial());
+    }
+
+    private CameraControl cameraControl() {
+        if (cameraControl == null) cameraControl = CameraControl.read(getFilesDir(), cameraTitleId());
+        return cameraControl;
+    }
+
+    private void applyCameraControl() {
+        CameraControl c = cameraControlAvailable() ? cameraControl() : CameraControl.DEFAULT;
+        touchPad.setSwipeCamera(c.swipe, c.sensitivity);
+    }
+
+    private void chooseCameraControl(CameraControl next) {
+        cameraControl = next;
+        applyCameraControl();
+        try {
+            CameraControl.write(getFilesDir(), cameraTitleId(), next);
+        } catch (java.io.IOException error) {
+            Log.w("S2Arm", "Camera control not saved for " + cameraTitleId(), error);
+            android.widget.Toast.makeText(this, R.string.touch_camera_save_failed,
+                android.widget.Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void showCameraSensitivity() {
+        int current = cameraControl().sensitivity;
+        String[] items = new String[CameraControl.STEPS.length];
+        for (int i = 0; i < items.length; i++) items[i] = CameraControl.STEPS[i] + "%";
+        new android.app.AlertDialog.Builder(this).setTitle(R.string.touch_camera_sensitivity)
+            .setSingleChoiceItems(items, java.util.Arrays.binarySearch(CameraControl.STEPS, current), (dialog, which) -> {
+                dialog.dismiss();
+                if (CameraControl.STEPS[which] != current)
+                    chooseCameraControl(new CameraControl(true, CameraControl.STEPS[which]));
+            })
+            .setNegativeButton(android.R.string.cancel, null).show();
     }
 
     private String passthroughKey() { return PREF_TOUCH_PASSTHROUGH + touchLayouts.file().getName(); }
@@ -1959,6 +2008,15 @@ public class MainActivity extends Activity
             }
         }
         labels.add(getString(R.string.touch_menu_edit_positions)); actions.add(this::beginTouchEdit);
+        if (cameraControlAvailable()) {   // right stick or swipe, saved per game
+            CameraControl camera = cameraControl();
+            labels.add(getString(camera.swipe ? R.string.touch_camera_swipe : R.string.touch_camera_stick));
+            actions.add(() -> chooseCameraControl(new CameraControl(!camera.swipe, camera.sensitivity)));
+            if (camera.swipe) {
+                labels.add(getString(R.string.touch_camera_sensitivity_item, camera.sensitivity));
+                actions.add(this::showCameraSensitivity);
+            }
+        }
         TouchBehavior.PageState touchPages = touchPad.pages();
         if (touchPages != null) {   // the game's preset declares pages: auto / each page, one tap each
             String tag = java.util.Locale.getDefault().toLanguageTag();
